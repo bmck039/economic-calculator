@@ -386,6 +386,17 @@ def test_unaffordable_rent_means_moving_somewhere_cheaper():
     assert moved
 
 
+def test_country_data_carries_its_renting_rules():
+    from econsim import params
+
+    store = DataStore()
+    if store.earnings_profiles.empty:
+        pytest.skip("needs the built data")
+    germany, country_data = params.renting("DEU"), store.country("DEU")
+    assert country_data.tenure_discount == pytest.approx(germany.tenure_discount.value)
+    assert country_data.rent_factor_per_child == pytest.approx(list(germany.child_factors.value))
+
+
 def test_renting_differs_by_country():
     from econsim import params
 
@@ -402,9 +413,6 @@ def test_renting_differs_by_country():
         assert rules is not None and 0.0 < rules.tenure_discount.value < 0.03, iso3
         one_child, two_children = rules.child_factors.value
         assert 1.0 <= one_child <= two_children < 1.5, iso3  # market tenants need more room
-    store_country = DataStore().country("DEU")
-    assert store_country.tenure_discount == pytest.approx(germany.tenure_discount.value)
-    assert store_country.rent_factor_per_child == pytest.approx(list(germany.child_factors.value))
     # fewer moves: the rent stays closer to what you pay now
     country_data = country()
     slow = simulate(plan(rent=1000.0), replace(country_data, renter_moves=0.2)).years
