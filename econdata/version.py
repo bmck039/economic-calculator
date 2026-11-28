@@ -40,4 +40,6 @@ from __future__ import annotations
 #  15: spending levels refitted with the renting rule (stay or move; rent ^0.4 with income).
 #  16: rent factors for children move to econsim/params/renting.csv (at the same income,
 #      market tenants); spending levels refitted with each country's tenure discount.
-DATA_VERSION = "16"
+#  17: wellbeing over time (happiness, poverty at $28/day PPP, depression, addiction
+#      deaths, suicide) in context_series.
+DATA_VERSION = "17"

@@ -850,6 +850,7 @@ bred
 breed
 brew
 brews
+brfss
 briar
 bribe
 brick
@@ -1076,6 +1077,7 @@ cavil
 caw
 cawed
 caws
+cdc
 ce
 cease
 cedar
@@ -2014,6 +2016,7 @@ egis
 ego
 egos
 egret
+ehis
 eider
 eight
 eitc
@@ -4510,6 +4513,7 @@ naves
 navy
 nay
 nays
+nchs
 near
 nears
 neat
@@ -7394,6 +7398,7 @@ vow
 vowed
 vowel
 vows
+vsrr
 vulva
 vying
 wack

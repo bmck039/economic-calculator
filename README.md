@@ -33,6 +33,13 @@ them with the same birth years later on.
   career-average pay and the OECD replacement rate, and savings drawn down slowly.
 - **Comparison.** The same plan in up to three places, with net worth, saving, wages and
   prices over time, and 🏠 where each household buys.
+- **Wellbeing over time** (Context tab), for each place compared: happiness (World
+  Happiness Report), poverty at one cost-of-living standard ($28 a day at 2021 PPP, World
+  Bank), depression (Eurostat EHIS; US: CDC BRFSS), deaths from alcohol and drugs
+  (Eurostat; US: CDC overdose deaths) and suicide (WHO). Depression and addiction come
+  from national surveys and registers on different definitions, so compare them over
+  time within a country; no country publishes yearly addiction prevalence on a common
+  definition.
 - **Your own inflation.** A cost index of the household's own basket, with your rent or
   mortgage, next to the CPI.
 - **Shareable.** Settings are kept in your browser. "🔗 Share this plan" gives a link that
@@ -718,7 +725,7 @@ rebuild.
 | `econdata/build.py` | The builder's command line: every source, the derived tables, writing, the summary |
 | `econdata/fetch.py`, `clients.py`, `tidy.py` | HTTP with a disk cache and retries; clients for Eurostat, OECD, FRED, World Bank and StatCan; the tidy row layout |
 | `econdata/config.py`, `version.py`, `references.py` | Countries, currencies and comparability notes; `DATA_VERSION`; hand-curated reference values |
-| `econdata/sources/` | One function per source, grouped by topic (income, labour, cohorts, history, saving, prices, spending, housing, energy and health, life events, uncertainty) |
+| `econdata/sources/` | One function per source, grouped by topic (income, labour, cohorts, history, saving, prices, spending, housing, energy and health, life events, uncertainty, wellbeing) |
 | `econdata/derive/` | The derived tables, grouped by topic (earnings, budget, life events, tax, labour, wealth, macro, history, snapshot) |
 | `econsim/model.py` | `Sourced` (value + provenance), `CountryData`, `Plan` |
 | `econsim/data.py`, `params.py`, `params/*.csv` | Builds `CountryData` from the tables and the curated parameters (+ US state) |

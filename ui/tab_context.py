@@ -105,6 +105,62 @@ def render(choices) -> None:
         ]
     ):
         _context_chart(choices, places_iso3, indicator, title, ytitle, (left, right)[k % 2])
+    _wellbeing(choices, places_iso3)
+
+
+WELLBEING_CHARTS = (  # (indicator, title, axis, what it measures)
+    (
+        "life_evaluation",
+        "Happiness: life evaluation",
+        "0-10",
+        "How people rate their life on a ladder from 0 (worst possible) to 10 (best), "
+        "Gallup World Poll as in the World Happiness Report: comparable across countries.",
+    ),
+    (
+        "poverty_prosperity_line",
+        "Poverty at the cost of living",
+        "% of people",
+        "People living on less than $28 a day each (the World Bank's prosperity standard, "
+        "at 2021 PPP: what money buys in each country, not exchange rates). Unlike official "
+        "rates (60% of each country's median, or the US line), it is one standard of living "
+        "for every country; years between surveys, and since the last one, are the World Bank's "
+        "estimates.",
+    ),
+    (
+        "depression",
+        "Depression",
+        "% of people",
+        "National surveys, comparable over time within a country but not across them. "
+        "Europe: current depressive symptoms, ages 15+ (EHIS, 2014 and 2019). US: adults "
+        "ever told they have a form of depression (BRFSS), a broader question.",
+    ),
+    (
+        "addiction_deaths",
+        "Addiction: deaths from alcohol and drugs",
+        "per 100,000",
+        "Age-standardised. Europe: deaths from alcohol and drug use disorders (ICD-10 "
+        "F10-F19). US: drug overdose deaths, the way US drug deaths are recorded; it leaves "
+        "out alcohol, so it is not the same measure. No country publishes how many people "
+        "are addicted each year on a common definition.",
+    ),
+    (
+        "suicide_rate",
+        "Suicide rate",
+        "per 100,000",
+        "Age-standardised, both sexes (WHO): the most comparable yearly measure of mental "
+        "health across countries.",
+    ),
+)
+
+
+def _wellbeing(choices, places_iso3) -> None:
+    """Wellbeing over time: happiness, poverty, depression, addiction and suicide."""
+    st.subheader("Wellbeing")
+    left, right = st.columns(2)
+    for k, (indicator, title, axis, explanation) in enumerate(WELLBEING_CHARTS):
+        column = (left, right)[k % 2]
+        _context_chart(choices, places_iso3, indicator, title, axis, column)
+        column.caption(explanation)
 
 
 def _percent(value):

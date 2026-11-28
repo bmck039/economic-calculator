@@ -42,6 +42,11 @@ CONTEXT = [  # (indicator, measure, statistic regex, age_band regex or None)
     ("world_uncertainty_index", "uncertainty", "^wui", None),
     ("political_stability", "uncertainty", "political_stability", None),
     ("house_price_index", "housing", "house_price_index", None),
+    ("life_evaluation", "wellbeing", "^life_evaluation$", None),
+    ("poverty_prosperity_line", "wellbeing", "^poverty_prosperity_line$", None),
+    ("depression", "wellbeing", "^depression$", None),
+    ("addiction_deaths", "wellbeing", "^addiction_deaths$", None),
+    ("suicide_rate", "wellbeing", "^suicide_rate$", None),
 ]
 
 

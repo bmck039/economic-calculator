@@ -241,6 +241,15 @@ from econdata.sources.spending import (
     spending_us_ce,
 )
 from econdata.sources.uncertainty import uncertainty_wgi, uncertainty_wui
+from econdata.sources.wellbeing import (
+    addiction_deaths_europe,
+    addiction_deaths_us,
+    depression_europe,
+    depression_us,
+    happiness_world_report,
+    poverty_prosperity_line,
+    suicide_who,
+)
 from econdata.tidy import TIDY_COLUMNS
 from econdata.version import DATA_VERSION
 from econsim.calibrate import write_levels
@@ -344,6 +353,15 @@ MODULES: dict[str, list[tuple[str, Callable]]] = {
         ("EU-SILC emergencies", emergency_eu),
     ],
     "uncertainty": [("WUI", uncertainty_wui), ("WGI", uncertainty_wgi)],
+    "wellbeing": [
+        ("World Happiness Report", happiness_world_report),
+        ("World Bank PIP poverty", poverty_prosperity_line),
+        ("WHO suicide rates", suicide_who),
+        ("Eurostat EHIS depression", depression_europe),
+        ("CDC BRFSS depression", depression_us),
+        ("Eurostat alcohol and drug deaths", addiction_deaths_europe),
+        ("CDC overdose deaths", addiction_deaths_us),
+    ],
 }
 
 

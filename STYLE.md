@@ -149,6 +149,8 @@ python -m tools.golden check && python -m tools.app_golden check && python -m to
 | `bis` | Bank for International Settlements |
 | `bls` | US Bureau of Labor Statistics |
 | `boe` | Bank of England |
+| `brfss` | CDC Behavioral Risk Factor Surveillance System |
+| `cdc` | US Centers for Disease Control and Prevention |
 | `ce` | BLS Consumer Expenditure Survey |
 | `cmhc` | Canada Mortgage and Housing Corporation |
 | `coicop`, `cp` | UN classification of household spending; `cp04` = COICOP division 04 (housing, energy) |
@@ -161,6 +163,7 @@ python -m tools.golden check && python -m tools.app_golden check && python -m to
 | `dwa` | ECB Distributional Wealth Accounts |
 | `eag` | OECD Education at a Glance |
 | `ecb` | European Central Bank |
+| `ehis` | European Health Interview Survey |
 | `eitc` | US earned income tax credit |
 | `eu` | European Union |
 | `eurostat` | the EU statistical office |
@@ -196,6 +199,7 @@ python -m tools.golden check && python -m tools.app_golden check && python -m to
 | `mfj` | US married filing jointly |
 | `mpc` | marginal propensity to consume |
 | `naag` | OECD National Accounts at a Glance |
+| `nchs` | US National Center for Health Statistics |
 | `nrr` | net replacement rate (OECD): net income out of work, or in retirement, as a share of net income in work |
 | `nuts` | EU regions (Nomenclature of Territorial Units for Statistics) |
 | `oecd` | Organisation for Economic Co-operation and Development |
@@ -204,6 +208,7 @@ python -m tools.golden check && python -m tools.app_golden check && python -m to
 | `pce` | BEA personal consumption expenditures |
 | `pct` | percent (0–100) |
 | `pdf` | Portable Document Format |
+| `pip` | World Bank Poverty and Inequality Platform |
 | `pmi` | US private mortgage insurance |
 | `ppp` | purchasing power parity |
 | `pps` | purchasing power standard (Eurostat) |
@@ -223,5 +228,6 @@ python -m tools.golden check && python -m tools.app_golden check && python -m to
 | `us`, `usa`, `uk` | the countries |
 | `usd`, `eur` | currencies |
 | `venv` | a Python virtual environment |
+| `vsrr` | CDC Vital Statistics Rapid Release |
 | `wgi` | World Bank Worldwide Governance Indicators |
 | `wui` | World Uncertainty Index |
