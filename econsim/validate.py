@@ -24,7 +24,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .assumptions import SW_EDU
+from .assumptions import START_WEALTH_EDUCATION
 from .cohort import CohortData, fit_all
 from .data import DataStore
 from .engine import simulate
@@ -35,109 +35,145 @@ from .model import Earner, Plan
 @dataclass
 class AgeCheck:
     age: int
-    edu: str
+    education: str
     pay_model: list  # pay ratio to year 0, relative to economy-wide wages
     pay_brackets: list  # today's brackets (full-time year-round)
     pay_cohort: list  # brackets + lasting gap
-    unemp_model: list  # %
-    unemp_survey: list  # % (March, same ages, today)
-    nw_model: list  # net worth (today's money)
-    nw_survey: list  # median of couples at those ages now (+ cohort gap)
+    unemployment_model: list  # %
+    unemployment_survey: list  # % (March, same ages, today)
+    net_worth_model: list  # net worth (today's money)
+    net_worth_survey: list  # median of couples at those ages now (+ cohort gap)
     buy_age: float | None
     own50_age: float | None
 
 
-def _economy(y: pd.DataFrame, g_real: float) -> np.ndarray:
-    return (1 + g_real / 100) ** y["t"].to_numpy() * y["price_factor"].to_numpy()
+def _economy(years: pd.DataFrame, real_wage_growth: float) -> np.ndarray:
+    return (1 + real_wage_growth / 100) ** years["t"].to_numpy() * years["price_factor"].to_numpy()
 
 
-def check_age(cd, age: int, edu: str, years: int = 6, **plan_kw) -> AgeCheck:
-    coh: CohortData = cd.cohort
-    p = Plan(
-        cd.iso3,
-        (Earner(age, education=edu), Earner(age, education=edu)),
+def check_age(country_data, age: int, education: str, years: int = 6, **plan_options) -> AgeCheck:
+    cohort: CohortData = country_data.cohort
+    plan = Plan(
+        country_data.iso3,
+        (Earner(age, education=education), Earner(age, education=education)),
         unemployment_risk=True,
-        **plan_kw,
+        **plan_options,
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        r = simulate(p, cd)
-    y = r.years.iloc[:years]
-    W = _economy(y, r.inputs["real_wage_growth"]["value"])
-    g = y["gross1"].to_numpy() / W
-    pay_model = list(g / g[0]) if g[0] > 0 else [np.nan] * years
-    br = coh.path("earn_ftyr", edu, age, years, "off")
-    co = coh.path("earn_ftyr", edu, age, years, "history")
-    pay_br = list(np.exp(br - br[0]))
-    pay_co = list(np.exp(co - co[0]))
-    um = (
-        [100 * float(x) for x in r.career[0].unemployment[:years]]
-        if getattr(r, "career", None)
+        result = simulate(plan, country_data)
+    years_table = result.years.iloc[:years]
+    economy = _economy(years_table, result.inputs["real_wage_growth"]["value"])
+    gross_real = years_table["gross1"].to_numpy() / economy
+    pay_model = list(gross_real / gross_real[0]) if gross_real[0] > 0 else [np.nan] * years
+    brackets_path = cohort.path("earn_ftyr", education, age, years, "off")
+    cohort_path = cohort.path("earn_ftyr", education, age, years, "history")
+    pay_brackets = list(np.exp(brackets_path - brackets_path[0]))
+    pay_cohort = list(np.exp(cohort_path - cohort_path[0]))
+    unemployment_model = (
+        [100 * float(x) for x in result.career[0].unemployment[:years]]
+        if getattr(result, "career", None)
         else [np.nan] * years
     )
-    s = coh.get("unemp", edu)
-    us = []
-    for h in range(years):
-        a = age + h
-        lv = s.level[-1] if s is not None else None
-        us.append(
-            100 * float(np.interp(a, s.ages[~np.isnan(lv)], lv[~np.isnan(lv)]))
-            if s is not None
+    unemployment_series = cohort.get("unemp", education)
+    unemployment_survey = []
+    for years_on in range(years):
+        age_then = age + years_on
+        latest_level = unemployment_series.level[-1] if unemployment_series is not None else None
+        unemployment_survey.append(
+            100
+            * float(
+                np.interp(
+                    age_then,
+                    unemployment_series.ages[~np.isnan(latest_level)],
+                    latest_level[~np.isnan(latest_level)],
+                )
+            )
+            if unemployment_series is not None
             else np.nan
         )
-    P = y["price_factor"].to_numpy()
-    nw = (
-        (y["liquid"] + y["retirement_account"] + y["home_value"] - y["mortgage_balance"]) / P
+    price_level = years_table["price_factor"].to_numpy()
+    net_worth_model = (
+        (
+            years_table["liquid"]
+            + years_table["retirement_account"]
+            + years_table["home_value"]
+            - years_table["mortgage_balance"]
+        )
+        / price_level
     ).to_numpy()
-    nws = []
-    e_sw = SW_EDU.get(edu, "all")
-    for h in range(years):
-        v = start_wealth_value(cd, "networth", age + h, edu)
-        if v is None:
-            nws.append(np.nan)
+    net_worth_survey = []
+    wealth_education = START_WEALTH_EDUCATION.get(education, "all")
+    for years_on in range(years):
+        found = start_wealth_value(country_data, "networth", age + years_on, education)
+        if found is None:
+            net_worth_survey.append(np.nan)
             continue
-        adj = coh.adjustment("networth", e_sw, age, h, "history")
-        nws.append(v[0] * float(np.exp(adj)))
-    ev = [e for e in r.events if e["event"] == "House purchase"]
-    buy = ev[0]["age"] if ev else (age if r.years["owned"].iloc[0] else None)
-    own = cd.start_wealth
-    o = own[
+        cohort_shift = cohort.adjustment("networth", wealth_education, age, years_on, "history")
+        net_worth_survey.append(found[0] * float(np.exp(cohort_shift)))
+    purchases = [e for e in result.events if e["event"] == "House purchase"]
+    buy = purchases[0]["age"] if purchases else (age if result.years["owned"].iloc[0] else None)
+    own = country_data.start_wealth
+    owner_rows = own[
         (own["statistic"] == "scf_own")
-        & (own["education"] == e_sw)
+        & (own["education"] == wealth_education)
         & (own["household_type"] == "couple")
     ].sort_values("age")
-    v = o.set_index("age")["value"]
+    found = owner_rows.set_index("age")["value"]
     own50 = next(
-        (float(a) for a in v.index if all(v.get(a + k, 0) >= 0.5 for k in range(3))), None
+        (
+            float(age_then)
+            for age_then in found.index
+            if all(found.get(age_then + k, 0) >= 0.5 for k in range(3))
+        ),
+        None,
     )
-    ret = r.inputs["retirement_age"]["value"]
-    pay_model = [x if age + h < ret else np.nan for h, x in enumerate(pay_model)]
-    return AgeCheck(age, edu, pay_model, pay_br, pay_co, um, us, list(nw), nws, buy, own50)
+    retirement_age = result.inputs["retirement_age"]["value"]
+    pay_model = [
+        x if age + years_on < retirement_age else np.nan for years_on, x in enumerate(pay_model)
+    ]
+    return AgeCheck(
+        age,
+        education,
+        pay_model,
+        pay_brackets,
+        pay_cohort,
+        unemployment_model,
+        unemployment_survey,
+        list(net_worth_model),
+        net_worth_survey,
+        buy,
+        own50,
+    )
 
 
 def sweep(
-    cd, ages=range(20, 65), edus=("bachelor", "upper_secondary"), years=6, **plan_kw
+    country_data,
+    ages=range(20, 65),
+    educations=("bachelor", "upper_secondary"),
+    years=6,
+    **plan_options,
 ) -> pd.DataFrame:
     rows = []
-    for e in edus:
-        for a in ages:
-            c = check_age(cd, a, e, years, **plan_kw)
-            for h in range(years):
+    for education in educations:
+        for age in ages:
+            check = check_age(country_data, age, education, years, **plan_options)
+            for years_on in range(years):
                 rows.append(
                     {
-                        "edu": e,
-                        "age0": a,
-                        "h": h,
-                        "age": a + h,
-                        "pay_model": c.pay_model[h],
-                        "pay_brackets": c.pay_brackets[h],
-                        "pay_cohort": c.pay_cohort[h],
-                        "unemp_model": c.unemp_model[h],
-                        "unemp_survey": c.unemp_survey[h],
-                        "nw_model": c.nw_model[h],
-                        "nw_survey": c.nw_survey[h],
-                        "buy_age": c.buy_age,
-                        "own50_age": c.own50_age,
+                        "edu": education,
+                        "age0": age,
+                        "h": years_on,
+                        "age": age + years_on,
+                        "pay_model": check.pay_model[years_on],
+                        "pay_brackets": check.pay_brackets[years_on],
+                        "pay_cohort": check.pay_cohort[years_on],
+                        "unemp_model": check.unemployment_model[years_on],
+                        "unemp_survey": check.unemployment_survey[years_on],
+                        "nw_model": check.net_worth_model[years_on],
+                        "nw_survey": check.net_worth_survey[years_on],
+                        "buy_age": check.buy_age,
+                        "own50_age": check.own50_age,
                     }
                 )
     return pd.DataFrame(rows)
@@ -146,55 +182,55 @@ def sweep(
 def backtest(table: pd.DataFrame, measure: str, cut: int, horizons=(5, 8, 10)) -> list[dict]:
     """Estimate on surveys up to `cut`, forecast the cohorts' level h years on, compare
     with what the surveys then showed. Errors in the statistic's relative units."""
-    t = table[table["measure"] == measure]
-    fits = fit_all(t, max_year=cut)
-    past = CohortData.from_table(t, fits=fits, max_year=cut)
-    full = CohortData.from_table(t, fits=fits)
+    rows = table[table["measure"] == measure]
+    fits = fit_all(rows, max_year=cut)
+    past = CohortData.from_table(rows, fits=fits, max_year=cut)
+    full = CohortData.from_table(rows, fits=fits)
     out = []
-    for h in horizons:
-        if cut + h > t["year"].max():
+    for horizon in horizons:
+        if cut + horizon > rows["year"].max():
             continue
-        err_c, err_x = [], []
-        for (m, e), s_past in past.series.items():
-            s_all = full.series[(m, e)]
-            for a in range(20, 65 - h):
-                now = s_past.r(a + h, cut)
-                actual = s_all.r(a + h, cut + h)
-                adj = past.adjustment(m, e, a, h, "history")
+        errors_cohort, errors_brackets = [], []
+        for (statistic, education), past_series in past.series.items():
+            full_series = full.series[(statistic, education)]
+            for age in range(20, 65 - horizon):
+                now = past_series.relative_at(age + horizon, cut)
+                actual = full_series.relative_at(age + horizon, cut + horizon)
+                cohort_shift = past.adjustment(statistic, education, age, horizon, "history")
                 if now == now and actual == actual:
-                    err_c.append(actual - (now + adj))
-                    err_x.append(actual - now)
-        if err_c:
+                    errors_cohort.append(actual - (now + cohort_shift))
+                    errors_brackets.append(actual - now)
+        if errors_cohort:
             out.append(
                 {
                     "measure": measure,
                     "cut": cut,
-                    "h": h,
-                    "n": len(err_c),
-                    "rmse_cohort": float(np.sqrt(np.mean(np.square(err_c)))),
-                    "rmse_brackets": float(np.sqrt(np.mean(np.square(err_x)))),
-                    "phi": past.phi(measure, h),
+                    "h": horizon,
+                    "n": len(errors_cohort),
+                    "rmse_cohort": float(np.sqrt(np.mean(np.square(errors_cohort)))),
+                    "rmse_brackets": float(np.sqrt(np.mean(np.square(errors_brackets)))),
+                    "phi": past.phi(measure, horizon),
                 }
             )
     return out
 
 
-def report(cd, table: pd.DataFrame | None = None) -> str:
-    sw = sweep(cd)
+def report(country_data, table: pd.DataFrame | None = None) -> str:
+    checks = sweep(country_data)
     lines = ["# Cohort validation", ""]
-    for e, g in sw.groupby("edu"):
-        g1 = g[g["h"].between(1, 3)]
-        dev_b = (g1["pay_model"] / g1["pay_brackets"] - 1).abs()
-        dev_c = (g1["pay_model"] / g1["pay_cohort"] - 1).abs()
+    for education, rows in checks.groupby("edu"):
+        early = rows[rows["h"].between(1, 3)]
+        error_brackets = (early["pay_model"] / early["pay_brackets"] - 1).abs()
+        error_cohort = (early["pay_model"] / early["pay_cohort"] - 1).abs()
         lines += [
-            f"## {e}",
+            f"## {education}",
             "",
             f"- pay, years 1-3: model vs today's brackets: median "
-            f"{dev_b.median():.1%} apart (max {dev_b.max():.1%}); vs cohort "
-            f"benchmark {dev_c.median():.1%} (max {dev_c.max():.1%})",
-            f"- unemployment: model {g['unemp_model'].mean():.1f}% vs survey "
-            f"{g['unemp_survey'].mean():.1f}% on average; largest gap "
-            f"{(g['unemp_model'] - g['unemp_survey']).abs().max():.1f} pp",
+            f"{error_brackets.median():.1%} apart (max {error_brackets.max():.1%}); vs cohort "
+            f"benchmark {error_cohort.median():.1%} (max {error_cohort.max():.1%})",
+            f"- unemployment: model {rows['unemp_model'].mean():.1f}% vs survey "
+            f"{rows['unemp_survey'].mean():.1f}% on average; largest gap "
+            f"{(rows['unemp_model'] - rows['unemp_survey']).abs().max():.1f} pp",
             "",
         ]
         lines.append("")
@@ -213,28 +249,28 @@ def report(cd, table: pd.DataFrame | None = None) -> str:
             "error (today's brackets) |",
             "|---|---|---|---|---|---|",
         ]
-        for m in ("earn_ftyr", "hh_income", "own", "fin_assets"):
+        for statistic in ("earn_ftyr", "hh_income", "own", "fin_assets"):
             for cut in (2014, 2016):
-                for b in backtest(table, m, cut):
+                for result in backtest(table, statistic, cut):
                     lines.append(
-                        f"| {m} | {cut} | {b['h']} | {b['phi']:.2f} | "
-                        f"{b['rmse_cohort']:.3f} | {b['rmse_brackets']:.3f} |"
+                        f"| {statistic} | {cut} | {result['h']} | {result['phi']:.2f} | "
+                        f"{result['rmse_cohort']:.3f} | {result['rmse_brackets']:.3f} |"
                     )
     return "\n".join(lines)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--country", default="USA")
-    ap.add_argument("--out")
-    a = ap.parse_args()
-    ds = DataStore()
-    cd = ds.country(a.country)
-    t = ds.cohort[ds.cohort["iso3"] == a.country]
-    txt = report(cd, t)
-    if a.out:
-        open(a.out, "w").write(txt)
-    print(txt)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--country", default="USA")
+    parser.add_argument("--out")
+    args = parser.parse_args()
+    store = DataStore()
+    country_data = store.country(args.country)
+    table = store.cohort[store.cohort["iso3"] == args.country]
+    text = report(country_data, table)
+    if args.out:
+        open(args.out, "w").write(text)
+    print(text)
 
 
 if __name__ == "__main__":

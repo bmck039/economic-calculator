@@ -6,7 +6,7 @@ import logging
 
 import pandas as pd
 
-from econdata.clients import EU_GEOS, eurostat, worldbank_indicators
+from econdata.clients import EU_EUROSTAT_CODES, eurostat, worldbank_indicators
 from econdata.config import COUNTRIES, NOTES
 from econdata.fetch import CachedFetcher, FetchError
 from econdata.tidy import frame
@@ -14,7 +14,7 @@ from econdata.tidy import frame
 log = logging.getLogger("econ")
 
 
-WB_PPP = {
+WORLD_BANK_PPP = {
     "PA.NUS.PRVT.PP": ("ppp_private_consumption", "LCU per international $"),
     "PA.NUS.PPP": ("ppp_gdp", "LCU per international $"),
     "PA.NUS.FCRF": ("exchange_rate", "LCU per USD"),
@@ -25,18 +25,20 @@ WB_PPP = {
 # as PPP (private consumption) / market exchange rate.
 
 
-def price_levels_worldbank(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def price_levels_worldbank(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     # one failed indicator must not take the whole module down
-    parts = worldbank_indicators(f, WB_PPP, list(COUNTRIES) + ["EMU"], since)
+    parts = worldbank_indicators(fetcher, WORLD_BANK_PPP, list(COUNTRIES) + ["EMU"], since)
     if not parts:
         raise FetchError("No World Bank PPP/FX indicators")
     df = pd.concat(parts)
-    piv = df.pivot_table(index=["iso3", "period"], columns="statistic", values="value")
-    if {"ppp_private_consumption", "exchange_rate"} <= set(piv.columns):
-        plr = (piv["ppp_private_consumption"] / piv["exchange_rate"]).dropna().reset_index()
-        plr.columns = ["iso3", "period", "value"]
+    wide = df.pivot_table(index=["iso3", "period"], columns="statistic", values="value")
+    if {"ppp_private_consumption", "exchange_rate"} <= set(wide.columns):
+        price_level_ratio = (
+            (wide["ppp_private_consumption"] / wide["exchange_rate"]).dropna().reset_index()
+        )
+        price_level_ratio.columns = ["iso3", "period", "value"]
         parts.append(
-            plr.assign(
+            price_level_ratio.assign(
                 statistic="price_level_ratio",
                 unit="PPP / market exchange rate",
                 estimated=False,
@@ -54,14 +56,14 @@ def price_levels_worldbank(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def price_levels_eurostat(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def price_levels_eurostat(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """PPPs (NAC per PPS) and price level indices (EU27=100) by consumption category."""
     df = eurostat(
-        f,
+        fetcher,
         "prc_ppp_ind",
         optional={"na_item": ["PPP_EU27_2020", "PLI_EU27_2020"]},
         since=since,
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
     out = pd.DataFrame(
         {

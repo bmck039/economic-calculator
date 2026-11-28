@@ -7,80 +7,98 @@ from types import SimpleNamespace
 import streamlit as st
 
 
-def render(v: SimpleNamespace) -> None:
-    res, disp, money_note = v.res, v.disp, v.money_note
-    st.title(f"🌍 A life in {v.cd.name}")
+def render(choices: SimpleNamespace) -> None:
+    result, display, money_note = choices.result, choices.display, choices.money_note
+    st.title(f"🌍 A life in {choices.country_data.name}")
     st.caption(
-        f"Couple aged {v.a1} & {v.a2}, {v.pct_lbl[v.p1]} / {v.pct_lbl[v.p2]} earners · "
+        f"Couple aged {choices.age1} & {choices.age2}, "
+        f"{choices.percentile_labels[choices.percentile1]} / "
+        f"{choices.percentile_labels[choices.percentile2]} earners · "
         f"{money_note}"
         " · hover any number's ⓘ for source · ⚠️ = estimate"
     )
-    for n in v.cd.notes:
+    for n in choices.country_data.notes:
         st.warning(n)
-    for w in res.warnings:
-        st.warning(w)
+    for warning in result.warnings:
+        st.warning(warning)
 
-    d0 = disp.iloc[0]
-    last = disp.iloc[-1]
-    kc = st.columns(5)
-    kc[0].metric(
+    first_year = display.iloc[0]
+    last = display.iloc[-1]
+    metric_columns = st.columns(5)
+    metric_columns[0].metric(
         "Household net income now",
-        f"{d0['net_income'] / 12:,.0f}/mo",
+        f"{first_year['net_income'] / 12:,.0f}/mo",
         help="After local income tax, social security and any US tax.",
     )
-    kc[1].metric("Spending now", f"{d0['expenses_recurring'] / 12:,.0f}/mo")
-    kc[2].metric(
-        "Saving now", f"{d0['saving'] / 12:,.0f}/mo", f"{d0['saving_rate'] * 100:.0f}% of net"
+    metric_columns[1].metric("Spending now", f"{first_year['expenses_recurring'] / 12:,.0f}/mo")
+    metric_columns[2].metric(
+        "Saving now",
+        f"{first_year['saving'] / 12:,.0f}/mo",
+        f"{first_year['saving_rate'] * 100:.0f}% of net",
     )
-    if res.summary.get("own_inflation") is not None:
-        hc = res.inputs.get("household_costs_5y")
+    if result.summary.get("own_inflation") is not None:
+        household_costs = result.inputs.get("household_costs_5y")
         st.caption(
-            f"Your own inflation over the next {res.summary['own_inflation_years']} years: "
-            f"{res.summary['own_inflation']:.2f}%/yr (your rent or mortgage and each budget line "
-            f"at its own price trend) vs {res.summary['cpi_inflation']:.2f}%/yr consumer prices."
+            f"Your own inflation over the next {result.summary['own_inflation_years']} years: "
+            f"{result.summary['own_inflation']:.2f}%/yr (your rent or mortgage and each budget "
+            "line "
+            f"at its own price trend) vs {result.summary['cpi_inflation']:.2f}%/yr consumer "
+            "prices."
             + (
                 f" Over the last 5 years what US households pay for housing and everything else "
-                f"rose {hc['value']:.1f}%/yr - see the inputs table."
-                if hc
+                f"rose {household_costs['value']:.1f}%/yr - see the inputs table."
+                if household_costs
                 else ""
             )
         )
-    conv = {"local": 1.0, "USD": v.cd.lcu_per_usd.value, "intl$": v.cd.lcu_per_intl.value}[v.cur]
-    S_ = res.summary
-    ra_ = S_.get("retirement_age", v.retire)
-    r_row = disp[disp["age1"] == ra_]
-    nw_ret = r_row["net_worth"].iloc[0] if not r_row.empty else last["net_worth"]
-    pen_m = (S_.get("pension_income_real", 0.0) / conv / 12) if v.real else None
-    kc[3].metric(
-        f"Net worth at retirement ({ra_})",
-        f"{nw_ret:,.0f}",
+    currency_rate = {
+        "local": 1.0,
+        "USD": choices.country_data.lcu_per_usd.value,
+        "intl$": choices.country_data.lcu_per_intl.value,
+    }[choices.currency]
+    summary = result.summary
+    retirement_age = summary.get("retirement_age", choices.retirement_age)
+    retirement_row = display[display["age1"] == retirement_age]
+    net_worth_at_retirement = (
+        retirement_row["net_worth"].iloc[0] if not retirement_row.empty else last["net_worth"]
+    )
+    pension_per_month = (
+        (summary.get("pension_income_real", 0.0) / currency_rate / 12)
+        if choices.real_terms
+        else None
+    )
+    metric_columns[3].metric(
+        f"Net worth at retirement ({retirement_age})",
+        f"{net_worth_at_retirement:,.0f}",
         (
-            f"pension {pen_m:,.0f}/mo"
+            f"pension {pension_per_month:,.0f}/mo"
             + (
-                f" ({S_['pension_vs_last_net']:.0%} of last pay)"
-                if S_.get("pension_vs_last_net")
+                f" ({summary['pension_vs_last_net']:.0%} of last pay)"
+                if summary.get("pension_vs_last_net")
                 else ""
             )
         )
-        if pen_m
+        if pension_per_month
         else None,
         delta_color="off",
         delta_arrow="off",
         help="Liquid savings + home equity + pension pots. Pension: both partners' "
         "career-average pay relative to the average wage x the OECD net "
         "replacement rate at that pay level (mandatory schemes, full career, "
-        f"legislated rules; {S_.get('pension_nrr', 0):.0f}% at the average wage), "
+        f"legislated rules; {summary.get('pension_nrr', 0):.0f}% at the average wage), "
         "today's money."
         + (
-            f" Savings run out at {S_['savings_run_out_age']}."
-            if S_.get("savings_run_out_age")
+            f" Savings run out at {summary['savings_run_out_age']}."
+            if summary.get("savings_run_out_age")
             else f" At {int(last['age1'])}: {last['net_worth']:,.0f}."
         ),
     )
-    kc[4].metric(
+    metric_columns[4].metric(
         "Avg tax rate now",
-        f"{d0['local_tax_rate'] * 100:.0f}%",
-        f"US residual {d0['us_tax'] / 12:,.0f}/mo" if v.us_cit and v.iso != "USA" else None,
+        f"{first_year['local_tax_rate'] * 100:.0f}%",
+        f"US residual {first_year['us_tax'] / 12:,.0f}/mo"
+        if choices.us_citizens and choices.iso3 != "USA"
+        else None,
         delta_color="off",
         delta_arrow="off",
     )

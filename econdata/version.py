@@ -38,4 +38,6 @@ from __future__ import annotations
 #  14: labour_market: US history back to 2015 (CPS, one month a quarter), Eurostat slack
 #      by age back-cast before 2021, underemployment (too few hours or over-qualified).
 #  15: spending levels refitted with the renting rule (stay or move; rent ^0.4 with income).
-DATA_VERSION = "15"
+#  16: rent factors for children move to econsim/params/renting.csv (at the same income,
+#      market tenants); spending levels refitted with each country's tenure discount.
+DATA_VERSION = "16"

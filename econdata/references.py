@@ -139,18 +139,18 @@ REFERENCE_VALUES: list[dict] = (
         # EUR/m2 (# = transaction price). City-weighted and new-build -> above typical
         # suburban resale prices. Rolled forward/back with Eurostat HPI by the script.
         dict(
-            iso3=c,
+            iso3=iso3,
             topic="house",
             item="new_dwelling_price_per_m2",
-            value=v,
+            value=value,
             unit="EUR/m2",
             as_of="2025",
             quality="B",
             source="Deloitte Property Index 2026",
             url="https://www.deloitte.com/content/dam/assets-zone2/at/de/docs/studien/2026/deloitte-property-index-2026.pdf",
-            note=n,
+            note=note,
         )
-        for c, v, n in [
+        for iso3, value, note in [
             ("LUX", 9160, "apartments only"),
             ("CZE", 5412, ""),
             ("DEU", 5200, ""),
@@ -176,18 +176,18 @@ REFERENCE_VALUES: list[dict] = (
         # Real-estate transfer tax paid by buyer (standard residential), PwC RETT
         # overview May 2023. Ranges -> midpoint used as value; check local rules.
         dict(
-            iso3=c,
+            iso3=iso3,
             topic="house",
             item="transfer_tax_pct",
-            value=v,
+            value=value,
             unit="%",
             as_of="2023",
             quality="B",
             source="PwC Real Estate Transfer Tax overview (May 2023)",
             url="https://www.pwc.com/gx/en/financial-services/publications/assets/pwc-real-estate-transfer-tax.pdf",
-            note=n,
+            note=note,
         )
-        for c, v, n in [
+        for iso3, value, note in [
             ("AUT", 3.5, ""),
             ("BEL", 12.25, "12-12.5% by region; reduced rates for own home"),
             ("DNK", 0.6, ""),
@@ -572,18 +572,18 @@ REFERENCE_VALUES: list[dict] = (
     ]
     + [
         dict(
-            iso3=c,
+            iso3=iso3,
             topic="expat_tax",
             item="us_totalization_agreement",
             value=1,
             unit="flag",
             as_of="2026-09",
             quality="A",
-            source=f"SSA totalization agreements (in force since {d})",
+            source=f"SSA totalization agreements (in force since {detail})",
             url="https://secure.ssa.gov/poms.Nsf/lnx/0201701005",
             note="Avoids paying social security in both countries.",
         )
-        for c, d in [
+        for iso3, detail in [
             ("AUT", "1991"),
             ("BEL", "1984"),
             ("CAN", "1984"),

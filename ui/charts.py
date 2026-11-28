@@ -61,12 +61,12 @@ GROUP_ORDER = [
 ]
 
 
-def group_of(col: str) -> str:
-    return GROUPS.get(col, "Leisure & other")
+def group_of(column: str) -> str:
+    return GROUPS.get(column, "Leisure & other")
 
 
-def base_layout(fig, title, ytitle):
-    fig.update_layout(
+def base_layout(figure, title, ytitle):
+    figure.update_layout(
         title=dict(text=title, x=0, font=dict(size=16)),
         height=430,
         margin=dict(l=10, r=10, t=50, b=10),
@@ -79,13 +79,13 @@ def base_layout(fig, title, ytitle):
         bargap=0.15,
         plot_bgcolor="rgba(0,0,0,0)",
     )
-    return fig
+    return figure
 
 
-def add_event_markers(fig, events, y=None):
+def add_event_markers(figure, events, y=None):
     for e in events:
-        fig.add_vline(x=e["age"], line=dict(color=MUTED, width=1, dash="dot"))
-        fig.add_annotation(
+        figure.add_vline(x=e["age"], line=dict(color=MUTED, width=1, dash="dot"))
+        figure.add_annotation(
             x=e["age"],
             y=1.02,
             yref="paper",

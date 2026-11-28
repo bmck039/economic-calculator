@@ -10,20 +10,20 @@ from econdata.fetch import CachedFetcher, FetchError
 from econdata.tidy import frame
 
 
-def uncertainty_wui(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def uncertainty_wui(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     parts = []
     for iso3 in COUNTRIES:
-        for sid, stat in ((f"WUIMA{iso3}", "wui_smoothed"), (f"WUI{iso3}", "wui")):
+        for series_id, statistic in ((f"WUIMA{iso3}", "wui_smoothed"), (f"WUI{iso3}", "wui")):
             try:
-                d = fred(f, sid)
+                rows = fred(fetcher, series_id)
             except FetchError:
                 continue
-            per = pd.to_datetime(d["date"])
+            per = pd.to_datetime(rows["date"])
             parts.append(
-                d.assign(
+                rows.assign(
                     iso3=iso3,
-                    statistic=stat,
-                    series=sid,
+                    statistic=statistic,
+                    series=series_id,
                     period=per.dt.year.astype(str) + "-Q" + per.dt.quarter.astype(str),
                 )
             )
@@ -43,16 +43,20 @@ def uncertainty_wui(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def uncertainty_wgi(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def uncertainty_wgi(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     try:
-        d = worldbank(f, "GOV_WGI_PV_EST", list(COUNTRIES), since, sources=(None, "3", "2"))
-        sid = "GOV_WGI_PV_EST"
+        rows = worldbank(
+            fetcher, "GOV_WGI_PV_EST", list(COUNTRIES), since, sources=(None, "3", "2")
+        )
+        series_id = "GOV_WGI_PV_EST"
     except FetchError:
-        d = worldbank(f, "PV.EST", list(COUNTRIES), since, sources=("3",))
-        sid = "PV.EST"
-    d = d.rename(columns={"date": "period"}).assign(statistic="political_stability", series=sid)
+        rows = worldbank(fetcher, "PV.EST", list(COUNTRIES), since, sources=("3",))
+        series_id = "PV.EST"
+    rows = rows.rename(columns={"date": "period"}).assign(
+        statistic="political_stability", series=series_id
+    )
     return frame(
-        d,
+        rows,
         measure="uncertainty",
         frequency="A",
         unit="estimate (-2.5..2.5)",

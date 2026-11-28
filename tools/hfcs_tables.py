@@ -94,7 +94,7 @@ COUNTRY_NAMES = {
     "Slovakia": "SVK",
     "Finland": "FIN",
 }
-VAL = re.compile(r"^(-?\d[\d,]*\.?\d*|M|N|<0\.1|-)$")
+VALUE_PATTERN = re.compile(r"^(-?\d[\d,]*\.?\d*|M|N|<0\.1|-)$")
 TITLE = re.compile(r"^\s*Table ([A-Z]\d+) (.+?)\s*$")
 
 
@@ -105,59 +105,59 @@ def text_pages(pdf: Path) -> list[str]:
     return out.split("\f")
 
 
-def _num(tok: str):
-    if tok in ("M", "N", "-"):
+def _number(token: str):
+    if token in ("M", "N", "-"):
         return None
-    if tok == "<0.1":
+    if token == "<0.1":
         return 0.0
-    return float(tok.replace(",", ""))
+    return float(token.replace(",", ""))
 
 
 def parse_tables(pages: list[str], wave: int) -> list[dict]:
-    rows, table, cols, group = [], None, None, None
-    pending_val = None
+    rows, table, columns, group = [], None, None, None
+    pending_values = None
     for page in pages:
         for line in page.splitlines():
             if "...." in line:  # table of contents
                 continue
-            m = TITLE.match(line)
-            if m:
-                table, cols, group, pending_val = m.group(1), None, None, None
+            match = TITLE.match(line)
+            if match:
+                table, columns, group, pending_values = match.group(1), None, None, None
                 continue
             if table not in TABLES:
                 continue
-            toks = line.split()
-            if not toks:
+            tokens = line.split()
+            if not tokens:
                 continue
-            codes = [t for t in toks if t in ISO2 and t != "EA"]
-            if len(codes) >= 4 and len(codes) >= len(toks) - 2:  # column header
-                cols = (["EA"] if "area" in toks else []) + codes
+            codes = [t for t in tokens if t in ISO2 and t != "EA"]
+            if len(codes) >= 4 and len(codes) >= len(tokens) - 2:  # column header
+                columns = (["EA"] if "area" in tokens else []) + codes
                 continue
-            if cols is None:
+            if columns is None:
                 continue
-            s = line.strip()
-            if s.startswith("("):  # standard errors of the row above
-                if pending_val is not None:
-                    ses = [t.strip("()") for t in s.split()]
-                    for r, se in zip(pending_val, ses):
+            stripped = line.strip()
+            if stripped.startswith("("):  # standard errors of the row above
+                if pending_values is not None:
+                    ses = [t.strip("()") for t in stripped.split()]
+                    for pending_row, standard_error in zip(pending_values, ses):
                         try:
-                            r["se"] = float(se)
+                            pending_row["se"] = float(standard_error)
                         except ValueError:
                             pass
-                pending_val = None
+                pending_values = None
                 continue
             line2 = line.replace("< 0.1", "<0.1")
-            toks = line2.split()
-            vals = []
-            while toks and VAL.match(toks[-1]) and len(vals) < len(cols):
-                vals.insert(0, toks.pop())
-            if len(vals) != len(cols):
-                pending_val = None
+            tokens = line2.split()
+            values = []
+            while tokens and VALUE_PATTERN.match(tokens[-1]) and len(values) < len(columns):
+                values.insert(0, tokens.pop())
+            if len(values) != len(columns):
+                pending_values = None
                 continue
-            label = line2[: len(line2.rstrip()) - len(" ".join(vals))]
+            label = line2[: len(line2.rstrip()) - len(" ".join(values))]
             # the label part: "Group   row" or "   row" (group carried on)
-            left = line2[: line2.find(vals[0]) if vals else len(line2)]
-            parts = [p for p in re.split(r"\s{2,}", left.strip()) if p]
+            left = line2[: line2.find(values[0]) if values else len(line2)]
+            parts = [part for part in re.split(r"\s{2,}", left.strip()) if part]
             if not parts:
                 continue
             indent = len(left) - len(left.lstrip())
@@ -170,21 +170,21 @@ def parse_tables(pages: list[str], wave: int) -> list[dict]:
             else:
                 row = parts[0]
             new = []
-            for c, v in zip(cols, vals):
+            for column, value in zip(columns, values):
                 new.append(
                     {
                         "wave": wave,
-                        "iso3": ISO2[c],
+                        "iso3": ISO2[column],
                         "table": table,
                         "indicator": TABLES[table],
                         "group": group,
                         "row": row,
-                        "value": _num(v),
+                        "value": _number(value),
                         "se": None,
                     }
                 )
             rows += new
-            pending_val = new
+            pending_values = new
             del label
     return rows
 
@@ -200,37 +200,40 @@ def parse_reference(pages: list[str], wave: int) -> list[dict]:
                 continue
             if not on:
                 continue
-            m = re.match(
+            match = re.match(
                 r"^\s*([A-Z][a-z]+(?: [A-Z][a-z]+)?)\s+(\d{2})/(\d{4})\s*[–-]?\s*"
                 r"(\d{2})/(\d{4})(.*)$",
                 line,
             )
-            if m and m.group(1) in COUNTRY_NAMES:
-                a = int(m.group(3)) + (int(m.group(2)) - 0.5) / 12
-                b = int(m.group(5)) + (int(m.group(4)) - 0.5) / 12
-                mid = (a + b) / 2
+            if match and match.group(1) in COUNTRY_NAMES:
+                fieldwork_from = int(match.group(3)) + (int(match.group(2)) - 0.5) / 12
+                fieldwork_to = int(match.group(5)) + (int(match.group(4)) - 0.5) / 12
+                fieldwork_midpoint = (fieldwork_from + fieldwork_to) / 2
                 # income: a stated calendar year (its middle), else the 12 months before
                 # the interview / the last calendar year
-                rest = re.split(r"\s{2,}", m.group(6).strip())
-                inc = rest[-1] if rest else ""
-                yrs = re.findall(r"\b(\d{4})\b", inc)
-                if yrs and "/" not in inc:
-                    iy = int(yrs[-1]) + 0.5
-                elif "calendar" in inc.lower():
-                    iy = int(mid) - 0.5
+                rest = re.split(r"\s{2,}", match.group(6).strip())
+                income_text = rest[-1] if rest else ""
+                years = re.findall(r"\b(\d{4})\b", income_text)
+                if years and "/" not in income_text:
+                    income_year = int(years[-1]) + 0.5
+                elif "calendar" in income_text.lower():
+                    income_year = int(fieldwork_midpoint) - 0.5
                 else:
-                    iy = mid - 0.5
-                iso = COUNTRY_NAMES[m.group(1)]
-                for ind, v in (("fieldwork_mid", mid), ("income_year_mid", iy)):
+                    income_year = fieldwork_midpoint - 0.5
+                iso3 = COUNTRY_NAMES[match.group(1)]
+                for indicator, value in (
+                    ("fieldwork_mid", fieldwork_midpoint),
+                    ("income_year_mid", income_year),
+                ):
                     rows.append(
                         {
                             "wave": wave,
-                            "iso3": iso,
+                            "iso3": iso3,
                             "table": "REF",
-                            "indicator": ind,
+                            "indicator": indicator,
                             "group": "",
                             "row": "",
-                            "value": round(v, 2),
+                            "value": round(value, 2),
                             "se": None,
                         }
                     )
@@ -240,29 +243,29 @@ def parse_reference(pages: list[str], wave: int) -> list[dict]:
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--pdf-dir", default=None)
-    ap.add_argument(
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--pdf-dir", default=None)
+    parser.add_argument(
         "--out", default=str(Path(__file__).resolve().parents[1] / "reference" / "hfcs_tables.csv")
     )
-    a = ap.parse_args()
-    d = Path(a.pdf_dir) if a.pdf_dir else Path.cwd() / "hfcs_pdf"
-    d.mkdir(parents=True, exist_ok=True)
+    args = parser.parse_args()
+    folder = Path(args.pdf_dir) if args.pdf_dir else Path.cwd() / "hfcs_pdf"
+    folder.mkdir(parents=True, exist_ok=True)
     rows = []
-    for wave, f in WAVES.items():
-        p = d / f
-        if not p.exists():
-            print("downloading", f, file=sys.stderr)
-            urllib.request.urlretrieve(BASE + f, p)
-        pages = text_pages(p)
+    for wave, file_name in WAVES.items():
+        path = folder / file_name
+        if not path.exists():
+            print("downloading", file_name, file=sys.stderr)
+            urllib.request.urlretrieve(BASE + file_name, path)
+        pages = text_pages(path)
         t = parse_tables(pages, wave)
-        r = parse_reference(pages, wave)
-        print(wave, len(t), "values,", len(r), "reference periods", file=sys.stderr)
-        rows += t + r
+        reference = parse_reference(pages, wave)
+        print(wave, len(t), "values,", len(reference), "reference periods", file=sys.stderr)
+        rows += t + reference
     df = pd.DataFrame(rows)
-    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(a.out, index=False)
-    print("wrote", a.out, len(df), file=sys.stderr)
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(args.out, index=False)
+    print("wrote", args.out, len(df), file=sys.stderr)
 
 
 if __name__ == "__main__":

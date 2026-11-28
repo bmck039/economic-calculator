@@ -11,6 +11,7 @@ need a data rebuild.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -18,123 +19,156 @@ import pandas as pd
 
 from .model import Sourced
 
-DIR = Path(__file__).resolve().parent / "params"
+PARAMS_FOLDER = Path(__file__).resolve().parent / "params"
 
 
-def _num(x, default=float("nan")) -> float:
+def _number(x, default=float("nan")) -> float:
     try:
-        v = float(x)
+        number = float(x)
     except (TypeError, ValueError):
         return default
-    return default if math.isnan(v) else v
+    return default if math.isnan(number) else number
 
 
 @lru_cache(maxsize=1)
 def _housing() -> pd.DataFrame:
-    return pd.read_csv(DIR / "housing.csv", comment="#")
+    return pd.read_csv(PARAMS_FOLDER / "housing.csv", comment="#")
 
 
 @lru_cache(maxsize=8)
 def _wide(name: str) -> pd.DataFrame:
-    return pd.read_csv(DIR / f"{name}.csv").set_index("iso3")
+    return pd.read_csv(PARAMS_FOLDER / f"{name}.csv").set_index("iso3")
 
 
 @lru_cache(maxsize=1)
-def _hh_sources() -> dict[str, tuple[str, str]]:
-    s = pd.read_csv(DIR / "household_sources.csv")
-    return {r.param: (r.source, r.quality) for r in s.itertuples()}
+def household_sources() -> dict[str, tuple[str, str]]:
+    sources = pd.read_csv(PARAMS_FOLDER / "household_sources.csv")
+    return {row.param: (row.source, row.quality) for row in sources.itertuples()}
 
 
 @lru_cache(maxsize=1)
 def us_states() -> pd.DataFrame:
-    return pd.read_csv(DIR / "us_states.csv").set_index("state")
+    return pd.read_csv(PARAMS_FOLDER / "us_states.csv").set_index("state")
 
 
 @lru_cache(maxsize=1)
 def us_state_tax() -> pd.DataFrame:
-    return pd.read_csv(DIR / "us_state_tax.csv", keep_default_na=False).set_index("state")
+    return pd.read_csv(PARAMS_FOLDER / "us_state_tax.csv", keep_default_na=False).set_index(
+        "state"
+    )
 
 
 def us_state_names() -> dict[str, str]:
-    s = us_states()
-    return {k: v for k, v in s["name"].items() if k != "US"}
+    states = us_states()
+    return {k: name for k, name in states["name"].items() if k != "US"}
 
 
 def housing_item(iso3: str, key: str) -> Sourced | None:
-    h = _housing()
-    r = h[(h["key"] == key) & (h["iso3"] == iso3)]
-    if r.empty:
-        r = h[(h["key"] == key) & (h["iso3"] == "*")]
-    if r.empty:
+    housing = _housing()
+    row = housing[(housing["key"] == key) & (housing["iso3"] == iso3)]
+    if row.empty:
+        row = housing[(housing["key"] == key) & (housing["iso3"] == "*")]
+    if row.empty:
         return None
-    r = r.iloc[0]
-    q = str(r["quality"])
+    row = row.iloc[0]
+    quality = str(row["quality"])
     return Sourced(
-        float(r["value"]),
-        str(r["unit"]),
-        str(r["source"]),
-        None if pd.isna(r["year"]) else str(int(r["year"])),
-        q == "C" or str(r["source"]).startswith("ESTIMATE"),
-        q,
-        "" if pd.isna(r["note"]) else str(r["note"]),
+        float(row["value"]),
+        str(row["unit"]),
+        str(row["source"]),
+        None if pd.isna(row["year"]) else str(int(row["year"])),
+        quality == "C" or str(row["source"]).startswith("ESTIMATE"),
+        quality,
+        "" if pd.isna(row["note"]) else str(row["note"]),
     )
 
 
 def lending(iso3: str) -> dict:
-    t = _wide("lending")
-    if iso3 not in t.index:
+    table = _wide("lending")
+    if iso3 not in table.index:
         return {}
-    r = t.loc[iso3]
-    out = {
-        k: (_num(v) if k not in ("dsti_basis", "source", "quality") else v) for k, v in r.items()
+    row = table.loc[iso3]
+    rules = {
+        k: (_number(value) if k not in ("dsti_basis", "source", "quality") else value)
+        for k, value in row.items()
     }
-    return out
+    return rules
 
 
-def renting(iso3: str) -> tuple[Sourced, float] | None:
-    """(new-lease rent elasticity vs income, renters' moves vs the US) - renting.csv,
-    written by tools/rent_research.py."""
-    t = _wide("renting")
-    if iso3 not in t.index:
+@dataclass(frozen=True)
+class RentingRules:
+    """How renting works in a country (renting.csv, written by tools/rent_research.py)."""
+
+    elasticity: Sourced  # new-lease rent vs permanent income
+    mover_scale: float  # renters' yearly moves vs the US at the same age
+    tenure_discount: Sourced  # fraction a year a sitting tenant falls behind the rent index
+    child_factors: Sourced  # value: (one child, two or more), new-lease rent vs no children
+
+
+def renting(iso3: str) -> RentingRules | None:
+    """The country's renting rules, or None where renting.csv has no row."""
+    table = _wide("renting")
+    if iso3 not in table.index:
         return None
-    r = t.loc[iso3]
-    el = Sourced(_num(r["rent_elasticity"]), "elasticity", str(r["source"]), None, False)
-    return el.with_value(el.value, quality=str(r["quality"])), _num(r["mover_scale"], 1.0)
+    row = table.loc[iso3]
+    quality = str(row["quality"])
+    return RentingRules(
+        elasticity=Sourced(
+            _number(row["rent_elasticity"]), "elasticity", str(row["source"]), None, False, quality
+        ),
+        mover_scale=_number(row["mover_scale"], 1.0),
+        tenure_discount=Sourced(
+            _number(row["tenure_discount"]),
+            "per year",
+            str(row["tenure_source"]),
+            None,
+            False,
+            quality,
+        ),
+        child_factors=Sourced(
+            (_number(row["child_factor_one"]), _number(row["child_factor_two"])),
+            "ratio",
+            str(row["child_source"]),
+            None,
+            False,
+            quality,
+        ),
+    )
 
 
 def household(iso3: str) -> dict[str, float]:
-    t = _wide("household")
-    if iso3 not in t.index:
+    table = _wide("household")
+    if iso3 not in table.index:
         return {}
-    return {k: _num(v) for k, v in t.loc[iso3].items()}
+    return {k: _number(value) for k, value in table.loc[iso3].items()}
 
 
 def household_sourced(iso3: str, key: str, unit: str = "") -> Sourced | None:
-    v = household(iso3).get(key, float("nan"))
-    if v != v:
+    value = household(iso3).get(key, float("nan"))
+    if value != value:
         return None
-    src, q = _hh_sources().get(key, ("", "C"))
-    return Sourced(v, unit, src, "2025", q == "C", q)
+    source, quality = household_sources().get(key, ("", "C"))
+    return Sourced(value, unit, source, "2025", quality == "C", quality)
 
 
-def parse_rate_brackets(s: str) -> list[tuple[float, float]]:
+def parse_rate_brackets(text: str) -> list[tuple[float, float]]:
     """'2:0;4:500' -> [(0.02, 0), (0.04, 500)] (rate %, lower threshold)."""
-    out = []
-    for part in str(s).split(";"):
+    brackets = []
+    for part in str(text).split(";"):
         if part.strip():
-            r, t = part.split(":")
-            out.append((float(r) / 100, float(t)))
-    return sorted(out, key=lambda x: x[1])
+            rate, threshold = part.split(":")
+            brackets.append((float(rate) / 100, float(threshold)))
+    return sorted(brackets, key=lambda x: x[1])
 
 
 @lru_cache(maxsize=1)
 def _student_debt() -> pd.DataFrame:
-    return pd.read_csv(DIR / "student_debt.csv")
+    return pd.read_csv(PARAMS_FOLDER / "student_debt.csv")
 
 
 def student_debt(iso3: str) -> dict[str, dict]:
     """Typical student debt at graduation by degree, for those who borrow (local money,
     in the stated year's prices). Only where borrowing is the norm and a national figure
     exists; elsewhere tuition is low and debt mostly small or absent."""
-    d = _student_debt()
-    return {r["education"]: r for r in d[d["iso3"] == iso3].to_dict("records")}
+    debts = _student_debt()
+    return {row["education"]: row for row in debts[debts["iso3"] == iso3].to_dict("records")}

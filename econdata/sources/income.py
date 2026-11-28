@@ -13,9 +13,9 @@ from datetime import datetime
 import pandas as pd
 
 from econdata.clients import (
-    EU_GEOS,
-    col_like,
-    dimcol,
+    EU_EUROSTAT_CODES,
+    column_like,
+    dimension_column,
     eurostat,
     fred,
     fred_annual_chained,
@@ -31,7 +31,7 @@ from econdata.tidy import frame
 log = logging.getLogger("econ")
 
 
-SES_STATS = {
+SES_STATISTICS = {
     "MED_E_EUR": ("median", "EUR/month"),
     "D1_E_EUR": ("p10", "EUR/month"),
     "D9_E_EUR": ("p90", "EUR/month"),
@@ -41,23 +41,23 @@ SES_STATS = {
 }
 
 
-def earnings_europe_ses(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def earnings_europe_ses(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = eurostat(
-        f,
+        fetcher,
         "earn_ses_monthly",
         required={"nace_r2": ["B-S_X_O"], "isco08": ["TOTAL"], "worktime": ["FT"], "sex": ["T"]},
-        optional={"indic_se": list(SES_STATS)},
+        optional={"indic_se": list(SES_STATISTICS)},
         since=since,
     )
-    df = df[df["indic_se"].isin(SES_STATS)]
+    df = df[df["indic_se"].isin(SES_STATISTICS)]
     out = pd.DataFrame(
         {
             "iso3": df["iso3"],
             "period": df["time"],
             "value": df["value"],
             "age_band": df["age"],
-            "statistic": df["indic_se"].map(lambda s: SES_STATS[s][0]),
-            "unit": df["indic_se"].map(lambda s: SES_STATS[s][1]),
+            "statistic": df["indic_se"].map(lambda statistic: SES_STATISTICS[statistic][0]),
+            "unit": df["indic_se"].map(lambda statistic: SES_STATISTICS[statistic][1]),
             "series": "earn_ses_monthly:" + df["indic_se"],
         }
     )
@@ -72,8 +72,8 @@ def earnings_europe_ses(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     # figures miss (annual / (monthly x 12) is 1.12 DE, 1.22 AT, 1.27 PT, 1.34 EL).
     # Kept as a separate measure and used as a per-country scaling factor.
     try:
-        a = eurostat(
-            f,
+        annual = eurostat(
+            fetcher,
             "earn_ses_annual",
             required={
                 "nace_r2": ["B-S_X_O"],
@@ -84,17 +84,17 @@ def earnings_europe_ses(f: CachedFetcher, since: int | None) -> pd.DataFrame:
             optional={"indic_se": ["MED_E_EUR", "D1_E_EUR", "D9_E_EUR"]},
             since=since,
         )
-        a = a[a["indic_se"].isin(["MED_E_EUR", "D1_E_EUR", "D9_E_EUR"])]
-        ann = frame(
+        annual = annual[annual["indic_se"].isin(["MED_E_EUR", "D1_E_EUR", "D9_E_EUR"])]
+        annual_rows = frame(
             pd.DataFrame(
                 {
-                    "iso3": a["iso3"],
-                    "period": a["time"],
-                    "value": a["value"],
-                    "age_band": a["age"],
-                    "statistic": a["indic_se"].map(lambda x: SES_STATS[x][0]),
+                    "iso3": annual["iso3"],
+                    "period": annual["time"],
+                    "value": annual["value"],
+                    "age_band": annual["age"],
+                    "statistic": annual["indic_se"].map(lambda x: SES_STATISTICS[x][0]),
                     "unit": "EUR/year",
-                    "series": "earn_ses_annual:" + a["indic_se"],
+                    "series": "earn_ses_annual:" + annual["indic_se"],
                 }
             ),
             measure="earnings_annual_ses",
@@ -103,7 +103,7 @@ def earnings_europe_ses(f: CachedFetcher, since: int | None) -> pd.DataFrame:
             comparability_note="Eurostat SES gross ANNUAL earnings incl. bonuses, full-time "
             "employees in employment the whole year.",
         )
-        ses = pd.concat([ses, ann], ignore_index=True)
+        ses = pd.concat([ses, annual_rows], ignore_index=True)
     except FetchError as e:
         log.warning("earn_ses_annual skipped: %s", e)
     return ses
@@ -123,7 +123,7 @@ ASHE6_DATASET = (
 ASHE6_FALLBACK = ["2026provisional", "2025revised"]
 
 
-ASHE_PCTS = {
+ASHE_PERCENTILES = {
     "10": "p10",
     "20": "p20",
     "25": "p25",
@@ -137,32 +137,32 @@ ASHE_PCTS = {
 }
 
 
-def ons_editions(f: CachedFetcher, dataset_uri: str) -> list[str]:
+def ons_editions(fetcher: CachedFetcher, dataset_uri: str) -> list[str]:
     """Edition URIs of an ONS dataset, newest first (e.g. .../2026provisional)."""
     try:
-        js = json.loads(
-            f.get(
+        document = json.loads(
+            fetcher.get(
                 ONS + dataset_uri + "/data",
                 label=f"ons:list:{dataset_uri[-30:]}",
                 validate=is_json,
             )
         )
-        return [d["uri"] for d in js.get("datasets", [])]
+        return [dataset["uri"] for dataset in document.get("datasets", [])]
     except (FetchError, ValueError, KeyError) as e:
         log.warning("ONS edition discovery failed for %s: %s", dataset_uri, e)
         return []
 
 
-def ons_edition_files(f: CachedFetcher, edition_uri: str) -> list[str]:
+def ons_edition_files(fetcher: CachedFetcher, edition_uri: str) -> list[str]:
     try:
-        js = json.loads(
-            f.get(
+        document = json.loads(
+            fetcher.get(
                 ONS + edition_uri + "/data",
                 label=f"ons:edition:{edition_uri[-30:]}",
                 validate=is_json,
             )
         )
-        return [edition_uri + "/" + d["file"] for d in js.get("downloads", [])]
+        return [edition_uri + "/" + download["file"] for download in document.get("downloads", [])]
     except (FetchError, ValueError, KeyError):
         return []
 
@@ -170,35 +170,44 @@ def ons_edition_files(f: CachedFetcher, edition_uri: str) -> list[str]:
 def parse_ashe_xlsx(content: bytes, year: str) -> pd.DataFrame:
     """Full-Time sheet of ASHE Table 6.1a: rows 'All employees', '16-17b', '18-21',
     '22-29', ..., '60+'; header row has Median and percentile columns 10..90."""
-    xl = pd.ExcelFile(io.BytesIO(content))
-    sheet = next((s for s in xl.sheet_names if s.strip().lower() == "full-time"), None)
-    if sheet is None:
-        raise FetchError(f"ASHE: no Full-Time sheet in {xl.sheet_names}")
-    grid = pd.read_excel(xl, sheet_name=sheet, header=None, dtype=str)
-    hdr_row = next(
-        i for i, r in grid.iterrows() if any(str(v).strip().lower() == "median" for v in r.values)
+    workbook = pd.ExcelFile(io.BytesIO(content))
+    sheet = next(
+        (
+            sheet_name
+            for sheet_name in workbook.sheet_names
+            if sheet_name.strip().lower() == "full-time"
+        ),
+        None,
     )
-    header = [re.sub(r"\.0$", "", str(v).strip()) for v in grid.iloc[hdr_row].values]
+    if sheet is None:
+        raise FetchError(f"ASHE: no Full-Time sheet in {workbook.sheet_names}")
+    grid = pd.read_excel(workbook, sheet_name=sheet, header=None, dtype=str)
+    header_row = next(
+        i
+        for i, row in grid.iterrows()
+        if any(str(cell).strip().lower() == "median" for cell in row.values)
+    )
+    header = [re.sub(r"\.0$", "", str(cell).strip()) for cell in grid.iloc[header_row].values]
     rows = []
-    for i in range(hdr_row + 1, len(grid)):
-        desc = str(grid.iat[i, 0]).strip()
-        if desc.lower().startswith("all employees"):
+    for i in range(header_row + 1, len(grid)):
+        label = str(grid.iat[i, 0]).strip()
+        if label.lower().startswith("all employees"):
             band = "total"
-        elif m := re.fullmatch(r"(\d{2})\s*-\s*(\d{2})[a-z]?", desc):
-            band = f"{m.group(1)}-{m.group(2)}"
-        elif m := re.fullmatch(r"(\d{2})\s*\+[a-z]?", desc):
-            band = f"{m.group(1)}+"
+        elif match := re.fullmatch(r"(\d{2})\s*-\s*(\d{2})[a-z]?", label):
+            band = f"{match.group(1)}-{match.group(2)}"
+        elif match := re.fullmatch(r"(\d{2})\s*\+[a-z]?", label):
+            band = f"{match.group(1)}+"
         else:
             continue
-        for j, col in enumerate(header):
-            stat = "median" if col.lower() == "median" else ASHE_PCTS.get(col)
-            if stat:
+        for j, column in enumerate(header):
+            statistic = "median" if column.lower() == "median" else ASHE_PERCENTILES.get(column)
+            if statistic:
                 rows.append(
                     {
                         "iso3": "GBR",
                         "period": year,
                         "age_band": band,
-                        "statistic": stat,
+                        "statistic": statistic,
                         "value": pd.to_numeric(grid.iat[i, j], errors="coerce"),
                     }
                 )
@@ -207,33 +216,37 @@ def parse_ashe_xlsx(content: bytes, year: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def earnings_uk_ashe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    editions = ons_editions(f, ASHE6_DATASET) or [ASHE6_DATASET + "/" + e for e in ASHE6_FALLBACK]
+def earnings_uk_ashe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    editions = ons_editions(fetcher, ASHE6_DATASET) or [
+        ASHE6_DATASET + "/" + e for e in ASHE6_FALLBACK
+    ]
     parts, seen_years = [], set()
     # newest first; one edition per year; only the 4 newest (older zips use other file
     # names and crawling them all trips ONS rate limits: HTTP 429)
-    for ed in editions[:4]:
-        year = re.search(r"/(\d{4})[a-z]*$", ed)
+    for edition in editions[:4]:
+        year = re.search(r"/(\d{4})[a-z]*$", edition)
         if not year or year.group(1) in seen_years or (since and int(year.group(1)) < since):
             continue
         year = year.group(1)
-        files = [u for u in ons_edition_files(f, ed) if u.endswith(".zip")] or [
-            f"{ed}/ashetable6{ed.rsplit('/', 1)[1]}.zip"
+        files = [uri for uri in ons_edition_files(fetcher, edition) if uri.endswith(".zip")] or [
+            f"{edition}/ashetable6{edition.rsplit('/', 1)[1]}.zip"
         ]
         try:
-            raw = f.get(ONS + "/file?uri=" + files[0], label=f"ons:ashe6:{year}", validate=is_zip)
-            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            raw = fetcher.get(
+                ONS + "/file?uri=" + files[0], label=f"ons:ashe6:{year}", validate=is_zip
+            )
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
                 name = next(
                     n
-                    for n in z.namelist()
+                    for n in archive.namelist()
                     if re.search(r"weekly pay\s*-\s*gross", n, re.I)
                     and n.lower().endswith(".xlsx")
                     and " cv" not in n.lower()
                 )
-                parts.append(parse_ashe_xlsx(z.read(name), year))
+                parts.append(parse_ashe_xlsx(archive.read(name), year))
                 seen_years.add(year)
         except (FetchError, StopIteration, zipfile.BadZipFile, ValueError) as e:
-            log.warning("ASHE %s skipped: %s", ed, e)
+            log.warning("ASHE %s skipped: %s", edition, e)
     if not parts:
         raise FetchError("ASHE: nothing parsed")
     df = pd.concat(parts).assign(unit="GBP/week", series="ASHE Table 6.1a Full-Time")
@@ -260,17 +273,21 @@ CPS_SERIES = {  # titles verified on FRED
 }
 
 
-def earnings_us_cps(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def earnings_us_cps(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     parts = []
-    for sid, (band, stat) in CPS_SERIES.items():
+    for series_id, (band, statistic) in CPS_SERIES.items():
         try:
-            d = fred(f, sid)
+            rows = fred(fetcher, series_id)
         except FetchError as e:
-            log.warning("FRED %s skipped: %s", sid, e)
+            log.warning("FRED %s skipped: %s", series_id, e)
             continue
         parts.append(
-            d.assign(
-                iso3="USA", period=d["date"].str[:4], age_band=band, statistic=stat, series=sid
+            rows.assign(
+                iso3="USA",
+                period=rows["date"].str[:4],
+                age_band=band,
+                statistic=statistic,
+                series=series_id,
             )
         )
     if not parts:
@@ -288,9 +305,9 @@ def earnings_us_cps(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def earnings_canada_lfs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    d = statcan(
-        f,
+def earnings_canada_lfs(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    rows = statcan(
+        fetcher,
         "14100417",
         "Canada",
         {
@@ -301,13 +318,13 @@ def earnings_canada_lfs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
             "age group": None,
         },
     )
-    age_col = next(c for c in d.columns if c.lower().startswith("age"))
+    age_column = next(column for column in rows.columns if column.lower().startswith("age"))
     out = pd.DataFrame(
         {
             "iso3": "CAN",
-            "period": d["REF_DATE"].str[:4],
-            "value": d["VALUE"],
-            "age_band": d[age_col],
+            "period": rows["REF_DATE"].str[:4],
+            "value": rows["VALUE"],
+            "age_band": rows[age_column],
             "statistic": "median",
             "series": "14-10-0417-01",
         }
@@ -332,19 +349,19 @@ SILC_UNITS = ["EUR", "PPS", "NAC"]
 SILC_MEDIAN = {"MED_EI", "MED_E"}
 
 
-SILC_STAT = {"MED_EI": "median", "MED_E": "median", "MEAN_EI": "mean", "MEI_E": "mean"}
+SILC_STATISTIC = {"MED_EI": "median", "MED_E": "median", "MEAN_EI": "mean", "MEI_E": "mean"}
 
 
 def _silc_rows(df: pd.DataFrame, **extra):
-    st = dimcol(df, "statinfo", "indic_il")
-    unit_col = dimcol(df, "unit", "currency")
+    st = dimension_column(df, "statinfo", "indic_il")
+    unit_column = dimension_column(df, "unit", "currency")
     out = pd.DataFrame(
         {
             "iso3": df["iso3"],
             "period": df["time"],
             "value": df["value"],
-            "statistic": df[st].map(SILC_STAT).fillna(df[st]),
-            "unit": df[unit_col] + "/year (equivalised)",
+            "statistic": df[st].map(SILC_STATISTIC).fillna(df[st]),
+            "unit": df[unit_column] + "/year (equivalised)",
             **extra,
         }
     )
@@ -352,19 +369,19 @@ def _silc_rows(df: pd.DataFrame, **extra):
 
 
 def _silc_median(df: pd.DataFrame) -> pd.DataFrame:
-    return df[df[dimcol(df, "statinfo", "indic_il")].isin(SILC_MEDIAN)]
+    return df[df[dimension_column(df, "statinfo", "indic_il")].isin(SILC_MEDIAN)]
 
 
-def income_silc_by_age(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def income_silc_by_age(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = eurostat(
-        f,
+        fetcher,
         "ilc_di03",
         optional={"statinfo": ["MED_EI"], "sex": ["T"], "unit": SILC_UNITS},
         since=since,
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
     df = _silc_median(df)  # mean kept out on purpose (outliers)
-    st = dimcol(df, "statinfo", "indic_il")
+    st = dimension_column(df, "statinfo", "indic_il")
     out = _silc_rows(df, age_band=df["age"], series="ilc_di03:" + df[st])
     return frame(
         out,
@@ -376,17 +393,21 @@ def income_silc_by_age(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def income_silc_by_household(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def income_silc_by_household(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = eurostat(
-        f,
+        fetcher,
         "ilc_di04",
         optional={"statinfo": ["MED_EI"], "unit": SILC_UNITS},
         since=since,
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
     df = _silc_median(df)
-    hh = dimcol(df, "hhcomp", "hhtyp")
-    out = _silc_rows(df, household_type=df[hh + "_label"], series="ilc_di04:" + df[hh])
+    household_column = dimension_column(df, "hhcomp", "hhtyp")
+    out = _silc_rows(
+        df,
+        household_type=df[household_column + "_label"],
+        series="ilc_di04:" + df[household_column],
+    )
     return frame(
         out,
         measure="household_income",
@@ -396,13 +417,13 @@ def income_silc_by_household(f: CachedFetcher, since: int | None) -> pd.DataFram
     )
 
 
-def income_silc_by_urbanisation(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def income_silc_by_urbanisation(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = eurostat(
-        f,
+        fetcher,
         "ilc_di17",
         optional={"statinfo": ["MED_EI"], "sex": ["T"], "unit": SILC_UNITS},
         since=since,
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
     df = _silc_median(df)
     out = _silc_rows(
@@ -421,36 +442,40 @@ def income_silc_by_urbanisation(f: CachedFetcher, since: int | None) -> pd.DataF
     )
 
 
-def income_silc_distribution(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def income_silc_distribution(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Percentile cut-offs (P1..P99, deciles, quartiles) of equivalised income:
     the closest thing to a raw distribution available for free."""
     df = eurostat(
-        f, "ilc_di01", optional={"statinfo": ["TC"], "unit": SILC_UNITS}, since=since, geo=EU_GEOS
+        fetcher,
+        "ilc_di01",
+        optional={"statinfo": ["TC"], "unit": SILC_UNITS},
+        since=since,
+        countries=EU_EUROSTAT_CODES,
     )
-    df = df[df[dimcol(df, "statinfo", "indic_il")] == "TC"]
-    unit_col = dimcol(df, "unit", "currency")
-    qcol = dimcol(df, "quant_inc", "quantile")
+    df = df[df[dimension_column(df, "statinfo", "indic_il")] == "TC"]
+    unit_column = dimension_column(df, "unit", "currency")
+    quantile_column = dimension_column(df, "quant_inc", "quantile")
 
-    def q2stat(q: str) -> str:
-        q = str(q).upper()
-        if m := re.fullmatch(r"P(\d{1,2})", q):
-            return f"p{int(m.group(1))}"
-        if m := re.fullmatch(r"D(\d)", q):
-            return f"p{int(m.group(1)) * 10}"
-        if m := re.fullmatch(r"Q(\d)", q):
-            return f"p{int(m.group(1)) * 25}"
-        if m := re.fullmatch(r"QU(\d)", q):
-            return f"p{int(m.group(1)) * 20}"
-        return q.lower()
+    def quantile_statistic(quantile: str) -> str:
+        quantile = str(quantile).upper()
+        if match := re.fullmatch(r"P(\d{1,2})", quantile):
+            return f"p{int(match.group(1))}"
+        if match := re.fullmatch(r"D(\d)", quantile):
+            return f"p{int(match.group(1)) * 10}"
+        if match := re.fullmatch(r"Q(\d)", quantile):
+            return f"p{int(match.group(1)) * 25}"
+        if match := re.fullmatch(r"QU(\d)", quantile):
+            return f"p{int(match.group(1)) * 20}"
+        return quantile.lower()
 
     out = pd.DataFrame(
         {
             "iso3": df["iso3"],
             "period": df["time"],
             "value": df["value"],
-            "statistic": df[qcol].map(q2stat),
-            "unit": df[unit_col] + "/year (equivalised)",
-            "series": "ilc_di01:TC:" + df[qcol],
+            "statistic": df[quantile_column].map(quantile_statistic),
+            "unit": df[unit_column] + "/year (equivalised)",
+            "series": "ilc_di01:TC:" + df[quantile_column],
         }
     )
     out = out.drop_duplicates(["iso3", "period", "statistic", "unit"])
@@ -464,7 +489,7 @@ def income_silc_distribution(f: CachedFetcher, since: int | None) -> pd.DataFram
     )
 
 
-IDD_DIMS = [
+IDD_DIMENSIONS = [
     "REF_AREA",
     "FREQ",
     "MEASURE",
@@ -477,12 +502,12 @@ IDD_DIMS = [
 ]
 
 
-def income_oecd_idd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    areas = [c for c in COUNTRIES if c in OECD_MEMBERS]
+def income_oecd_idd(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    areas = [iso3 for iso3 in COUNTRIES if iso3 in OECD_MEMBERS]
     df = oecd(
-        f,
+        fetcher,
         "OECD.WISE.INE,DSD_WISE_IDD@DF_IDD",
-        IDD_DIMS,
+        IDD_DIMENSIONS,
         {
             "REF_AREA": areas,
             "FREQ": ["A"],
@@ -494,9 +519,9 @@ def income_oecd_idd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
         df = df[df["METHODOLOGY"] == "METH2012"]
     if "DEFINITION" in df and (df["DEFINITION"] == "D_CUR").any():
         df = df[df["DEFINITION"] == "D_CUR"]
-    stat = df.get("STATISTICAL_OPERATION", pd.Series("", index=df.index)).fillna("")
-    meas = df["MEASURE"]
-    statistic = meas.where(meas != "INC_DISP", "INC_DISP_" + stat).str.lower()
+    operation = df.get("STATISTICAL_OPERATION", pd.Series("", index=df.index)).fillna("")
+    measure = df["MEASURE"]
+    statistic = measure.where(measure != "INC_DISP", "INC_DISP_" + operation).str.lower()
     statistic = statistic.replace(
         {
             "inc_disp_median": "median",
@@ -512,7 +537,7 @@ def income_oecd_idd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
             "statistic": statistic,
             "age_band": df.get("AGE", "total"),
             "unit": df.get("UNIT_MEASURE", "") + "/year (equivalised)",
-            "series": "IDD:" + meas,
+            "series": "IDD:" + measure,
         },
     )
     out = out[~out["statistic"].isin(["mean"])]  # medians & ratios only
@@ -526,7 +551,7 @@ def income_oecd_idd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-TW_DIMS = [
+TAXING_WAGES_DIMENSIONS = [
     "REF_AREA",
     "MEASURE",
     "UNIT_MEASURE",
@@ -537,12 +562,12 @@ TW_DIMS = [
 ]
 
 
-def net_income_taxing_wages(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    areas = [c for c in COUNTRIES if c in OECD_MEMBERS]
+def net_income_taxing_wages(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    areas = [iso3 for iso3 in COUNTRIES if iso3 in OECD_MEMBERS]
     df = oecd(
-        f,
+        fetcher,
         "OECD.CTP.TPS,DSD_TAX_WAGES_COMP@DF_TW_COMP",
-        TW_DIMS,
+        TAXING_WAGES_DIMENSIONS,
         {
             "REF_AREA": areas,
             "MEASURE": [
@@ -562,7 +587,7 @@ def net_income_taxing_wages(f: CachedFetcher, since: int | None) -> pd.DataFrame
         },
         since,
     )
-    hh = (
+    household_type = (
         df["HOUSEHOLD_TYPE"].fillna("")
         + "|"
         + df["INCOME_PRINCIPAL"].fillna("")
@@ -573,7 +598,7 @@ def net_income_taxing_wages(f: CachedFetcher, since: int | None) -> pd.DataFrame
         df,
         {
             "statistic": df["MEASURE"],
-            "household_type": hh,
+            "household_type": household_type,
             "unit": df["UNIT_MEASURE"],
             "series": "TW_COMP:" + df["MEASURE"],
         },
@@ -587,13 +612,13 @@ def net_income_taxing_wages(f: CachedFetcher, since: int | None) -> pd.DataFrame
     )
 
 
-def net_income_eurostat(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def net_income_eurostat(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = eurostat(
-        f,
+        fetcher,
         "earn_nt_net",
         optional={"currency": ["EUR", "NAC"], "estruct": ["GRS", "TAX", "SOC", "FAM", "NET"]},
         since=since,
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
     out = pd.DataFrame(
         {
@@ -615,7 +640,7 @@ def net_income_eurostat(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-AVW_DIMS = [
+AVERAGE_WAGE_DIMENSIONS = [
     "REF_AREA",
     "MEASURE",
     "UNIT_MEASURE",
@@ -626,9 +651,15 @@ AVW_DIMS = [
 ]
 
 
-def avg_wage_oecd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    areas = [c for c in COUNTRIES if c in OECD_MEMBERS]
-    df = oecd(f, "OECD.ELS.SAE,DSD_EARNINGS@AV_AN_WAGE", AVW_DIMS, {"REF_AREA": areas}, since)
+def average_wage_oecd(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    areas = [iso3 for iso3 in COUNTRIES if iso3 in OECD_MEMBERS]
+    df = oecd(
+        fetcher,
+        "OECD.ELS.SAE,DSD_EARNINGS@AV_AN_WAGE",
+        AVERAGE_WAGE_DIMENSIONS,
+        {"REF_AREA": areas},
+        since,
+    )
     if "SEX" in df and (df["SEX"] == "_T").any():
         df = df[df["SEX"].isin(["_T", "_Z"])]
     unit = df["UNIT_MEASURE"].fillna("") + "|" + df.get("PRICE_BASE", "").fillna("")
@@ -649,8 +680,8 @@ def avg_wage_oecd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def avg_salary_eurostat(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    df = eurostat(f, "nama_10_fte", since=since, geo=EU_GEOS)
+def average_salary_eurostat(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    df = eurostat(fetcher, "nama_10_fte", since=since, countries=EU_EUROSTAT_CODES)
     out = pd.DataFrame(
         {
             "iso3": df["iso3"],
@@ -670,47 +701,47 @@ def avg_salary_eurostat(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def cpi_worldbank(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    d = worldbank(f, "FP.CPI.TOTL", list(COUNTRIES), since)
-    d = d.rename(columns={"date": "period"}).assign(
+def cpi_worldbank(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    rows = worldbank(fetcher, "FP.CPI.TOTL", list(COUNTRIES), since)
+    rows = rows.rename(columns={"date": "period"}).assign(
         statistic="cpi_index", unit="2010=100", series="FP.CPI.TOTL"
     )
     out = frame(
-        d,
+        rows,
         measure="price_level",
         frequency="A",
         source="World Bank WDI",
         comparability_note="Consumer price index, national definitions.",
     )
     try:
-        out = pd.concat([out, cpi_us_gap_fill(f, out)], ignore_index=True)
+        out = pd.concat([out, cpi_us_gap_fill(fetcher, out)], ignore_index=True)
     except FetchError as e:
         log.warning("US CPI gap fill skipped: %s", e)
     return out
 
 
-def cpi_us_gap_fill(f: CachedFetcher, wb: pd.DataFrame) -> pd.DataFrame:
+def cpi_us_gap_fill(fetcher: CachedFetcher, world_bank: pd.DataFrame) -> pd.DataFrame:
     """The World Bank (IMF) has no 2025 CPI for the US: BLS never collected October 2025
     prices (federal shutdown), so there is no official 12-month average. Fill complete
     past years from the monthly CPI-U (FRED CPIAUCNS, average of the months published),
     chained to the World Bank index at the last year both have."""
-    u = wb[(wb["iso3"] == "USA")].set_index("year")["value"]
-    if u.empty:
-        return wb.iloc[0:0]
-    a, base, k = fred_annual_chained(f, "CPIAUCNS", u)
+    us_rows = world_bank[(world_bank["iso3"] == "USA")].set_index("year")["value"]
+    if us_rows.empty:
+        return world_bank.iloc[0:0]
+    annual, base, scale = fred_annual_chained(fetcher, "CPIAUCNS", us_rows)
     rows = [
         {
             "iso3": "USA",
             "period": str(y),
-            "value": a.loc[y, "mean"] * k,
+            "value": annual.loc[y, "mean"] * scale,
             "statistic": "cpi_index",
             "unit": "2010=100",
             "series": "CPIAUCNS",
-            "estimated": a.loc[y, "size"] < 12,
-            "method": f"BLS CPI-U, mean of {a.loc[y, 'size']} months, chained to WDI {base}",
+            "estimated": annual.loc[y, "size"] < 12,
+            "method": f"BLS CPI-U, mean of {annual.loc[y, 'size']} months, chained to WDI {base}",
         }
-        for y in a.index
-        if y > base and y < datetime.now().year and y not in u.index
+        for y in annual.index
+        if y > base and y < datetime.now().year and y not in us_rows.index
     ]
     return (
         frame(
@@ -721,11 +752,11 @@ def cpi_us_gap_fill(f: CachedFetcher, wb: pd.DataFrame) -> pd.DataFrame:
             comparability_note="Consumer price index, national definitions.",
         )
         if rows
-        else wb.iloc[0:0]
+        else world_bank.iloc[0:0]
     )
 
 
-WGT_SERIES = {  # verified on FRED (Atlanta Fed Wage Growth Tracker)
+WAGE_GROWTH_TRACKER_SERIES = {  # verified on FRED (Atlanta Fed Wage Growth Tracker)
     "FRBATLWGT12MMUMHGO": "overall",
     "FRBATLWGT12MMUMHWGJST": "job stayer",
     "FRBATLWGT12MMUMHWGJSW": "job switcher",
@@ -737,22 +768,22 @@ WGT_SERIES = {  # verified on FRED (Atlanta Fed Wage Growth Tracker)
 }
 
 
-def wage_growth_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def wage_growth_us(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     parts = []
-    for sid, group in WGT_SERIES.items():
+    for series_id, group in WAGE_GROWTH_TRACKER_SERIES.items():
         try:
-            d = fred(f, sid)
+            rows = fred(fetcher, series_id)
         except FetchError as e:
-            log.warning("WGT %s skipped: %s", sid, e)
+            log.warning("WGT %s skipped: %s", series_id, e)
             continue
         band = group.replace("age ", "") if group.startswith("age") else "total"
         parts.append(
-            d.assign(
+            rows.assign(
                 iso3="USA",
-                period=d["date"].str[:7],
+                period=rows["date"].str[:7],
                 statistic=group,
                 age_band=band,
-                series=sid,
+                series=series_id,
                 area_type=group if "metro" in group or "MSA" in group else pd.NA,
             )
         )
@@ -771,38 +802,51 @@ def wage_growth_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def income_transitions_eu(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    df = eurostat(f, "ilc_lvhl34", optional={"sex": ["T"]}, since=since, geo=EU_GEOS)
-    trans_col = next(
+def income_transitions_eu(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    df = eurostat(
+        fetcher, "ilc_lvhl34", optional={"sex": ["T"]}, since=since, countries=EU_EUROSTAT_CODES
+    )
+    transition_column = next(
         (
-            c
-            for c in df.columns
-            if not c.endswith("_label")
-            and c not in ("freq", "sex", "unit", "geo", "time", "value", "flag", "iso3")
-            and df[c].astype(str).str.contains(r"UP|DW|CHG|NONE", regex=True).any()
+            column
+            for column in df.columns
+            if not column.endswith("_label")
+            and column not in ("freq", "sex", "unit", "geo", "time", "value", "flag", "iso3")
+            and df[column].astype(str).str.contains(r"UP|DW|CHG|NONE", regex=True).any()
         ),
         None,
     )
-    q_col = next(
+    quantile_column = next(
         (
-            c
-            for c in df.columns
-            if not c.endswith("_label")
-            and c not in ("freq", "sex", "unit", "geo", "time", "value", "flag", "iso3", trans_col)
+            column
+            for column in df.columns
+            if not column.endswith("_label")
+            and column
+            not in (
+                "freq",
+                "sex",
+                "unit",
+                "geo",
+                "time",
+                "value",
+                "flag",
+                "iso3",
+                transition_column,
+            )
         ),
         None,
     )
-    if trans_col is None:
+    if transition_column is None:
         raise FetchError(f"ilc_lvhl34: transition dimension not found in {list(df.columns)}")
     out = pd.DataFrame(
         {
             "iso3": df["iso3"],
             "period": df["time"],
             "value": df["value"],
-            "statistic": df[trans_col + "_label"],
-            "category": df[q_col + "_label"] if q_col else "total",
+            "statistic": df[transition_column + "_label"],
+            "category": df[quantile_column + "_label"] if quantile_column else "total",
             "unit": "% of employees",
-            "series": "ilc_lvhl34:" + df[trans_col],
+            "series": "ilc_lvhl34:" + df[transition_column],
         }
     )
     return frame(
@@ -814,11 +858,11 @@ def income_transitions_eu(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def income_mobility_canada(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def income_mobility_canada(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     # 6.4M raw rows (42 regions x 4 income concepts x 35 groups x 28 statistics);
     # keep Canada, employment income, decile/age/couple groups, mobility statistics.
-    d = statcan(
-        f,
+    rows = statcan(
+        fetcher,
         "11100061",
         "Canada",
         {
@@ -837,16 +881,18 @@ def income_mobility_canada(f: CachedFetcher, since: int | None) -> pd.DataFrame:
         },
         since=since,
     )
-    gcol, scol = col_like(d, "groups"), col_like(d, "statistic")
+    group_column, statistic_column = column_like(rows, "groups"), column_like(rows, "statistic")
     out = pd.DataFrame(
         {
             "iso3": "CAN",
-            "period": d["REF_DATE"].str[-4:],
-            "value": d["VALUE"],
-            "statistic": d[scol],
-            "category": d[gcol],
-            "age_band": d[gcol].where(d[gcol].str.contains("years"), "total"),
-            "unit": d.get("UOM", ""),
+            "period": rows["REF_DATE"].str[-4:],
+            "value": rows["VALUE"],
+            "statistic": rows[statistic_column],
+            "category": rows[group_column],
+            "age_band": rows[group_column].where(
+                rows[group_column].str.contains("years"), "total"
+            ),
+            "unit": rows.get("UOM", ""),
             "series": "11-10-0061-01",
         }
     )

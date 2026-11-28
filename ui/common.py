@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-EDU_SHORT = {
+DEGREE_SHORT = {
     "all": "Not specified (all)",
     "below_upper_secondary": "No high-school diploma",
     "upper_secondary": "High school",
@@ -12,21 +12,21 @@ EDU_SHORT = {
 }
 
 
-def src(s, fmt="{:,.0f}") -> str:
+def source_label(sourced, number_format="{:,.0f}") -> str:
     """Help text for a sourced default."""
     try:
-        v = fmt.format(s.value)
+        value = number_format.format(sourced.value)
     except (TypeError, ValueError):
-        v = str(s.value)
-    est = " ⚠️ ESTIMATE" if s.estimated else ""
+        value = str(sourced.value)
+    estimate = " ⚠️ ESTIMATE" if sourced.estimated else ""
     return (
-        f"Default {v} {s.unit} — {s.source}"
-        + (f" ({s.year})" if s.year else "")
-        + (f", quality {s.quality}" if s.quality else "")
-        + est
-        + (f". {s.note}" if s.note else "")
+        f"Default {value} {sourced.unit} — {sourced.source}"
+        + (f" ({sourced.year})" if sourced.year else "")
+        + (f", quality {sourced.quality}" if sourced.quality else "")
+        + estimate
+        + (f". {sourced.note}" if sourced.note else "")
     )
 
 
-def flag(s) -> str:
-    return " ⚠️" if s.estimated else ""
+def flag(sourced) -> str:
+    return " ⚠️" if sourced.estimated else ""

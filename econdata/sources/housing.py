@@ -10,7 +10,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from econdata.clients import EU_GEOS, col_like, eurostat, fred, statcan
+from econdata.clients import EU_EUROSTAT_CODES, column_like, eurostat, fred, statcan
 from econdata.config import COUNTRIES, ISO2_TO_ISO3, NOTES, ROOT
 from econdata.fetch import CachedFetcher, FetchError, is_json
 from econdata.sources.labour import annual_from_monthly
@@ -19,30 +19,34 @@ from econdata.tidy import frame
 log = logging.getLogger("econ")
 
 
-def housing_costs_silc(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def housing_costs_silc(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     # tenure is now TOTAL/OWN/RENT (labels 'Owner'/'Tenant'); poverty status rskpovth
     df = eurostat(
-        f,
+        fetcher,
         "ilc_mded03",
         optional={
             "rskpovth": ["TOTAL"],
             "hhcomp": ["TOTAL", "A2", "A2_DCH1", "A2_DCH2", "A2_DCH_GE3"],
         },
         since=since,
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
-    ten = col_like(df, "tenure")
-    ten = ten if ten and not ten.endswith("_label") else None
-    hh = col_like(df, "hhtyp", "hhcomp")
-    hh = hh if hh and not hh.endswith("_label") else None
+    tenure_column = column_like(df, "tenure")
+    tenure_column = (
+        tenure_column if tenure_column and not tenure_column.endswith("_label") else None
+    )
+    household_column = column_like(df, "hhtyp", "hhcomp")
+    household_column = (
+        household_column if household_column and not household_column.endswith("_label") else None
+    )
     out = pd.DataFrame(
         {
             "iso3": df["iso3"],
             "period": df["time"],
             "value": df["value"],
             "statistic": "mean_total_housing_cost",
-            "category": df[ten + "_label"] if ten else "all tenures",
-            "household_type": df[hh + "_label"] if hh else "all",
+            "category": df[tenure_column + "_label"] if tenure_column else "all tenures",
+            "household_type": df[household_column + "_label"] if household_column else "all",
             "unit": (df["unit"] if "unit" in df else "PPS") + "/month",
             "series": "ilc_mded03",
         }
@@ -58,13 +62,13 @@ def housing_costs_silc(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def house_price_index_eu(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def house_price_index_eu(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = eurostat(
-        f,
+        fetcher,
         "prc_hpi_a",
         optional={"purchase": ["TOTAL"], "unit": ["I15_A_AVG"]},
         since=since,
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
     out = pd.DataFrame(
         {
@@ -78,37 +82,37 @@ def house_price_index_eu(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
     parts = [out]
     try:  # current year so far from the quarterly index (the annual one lags a year)
-        q = eurostat(
-            f,
+        quarterly = eurostat(
+            fetcher,
             "prc_hpi_q",
             optional={"purchase": ["TOTAL"], "unit": ["I15_Q"]},
             since=datetime.now().year - 1,
-            geo=EU_GEOS,
+            countries=EU_EUROSTAT_CODES,
         )
-        q = pd.DataFrame(
+        quarterly = pd.DataFrame(
             {
-                "iso3": q["iso3"],
-                "period": q["time"].astype(str),
-                "value": pd.to_numeric(q["value"], errors="coerce"),
+                "iso3": quarterly["iso3"],
+                "period": quarterly["time"].astype(str),
+                "value": pd.to_numeric(quarterly["value"], errors="coerce"),
             }
         ).dropna()
-        have = {(r.iso3, str(r.period)) for r in out.itertuples()}
-        q = q.assign(y=q["period"].str[:4])
-        g = q.groupby(["iso3", "y"], as_index=False).agg(
+        have = {(row.iso3, str(row.period)) for row in out.itertuples()}
+        quarterly = quarterly.assign(y=quarterly["period"].str[:4])
+        annual = quarterly.groupby(["iso3", "y"], as_index=False).agg(
             value=("value", "mean"), n=("value", "size")
         )
-        g = g[[(i, y) not in have for i, y in zip(g["iso3"], g["y"])]]
+        annual = annual[[(i, y) not in have for i, y in zip(annual["iso3"], annual["y"])]]
         parts.append(
             pd.DataFrame(
                 {
-                    "iso3": g["iso3"],
-                    "period": g["y"],
-                    "value": g["value"],
+                    "iso3": annual["iso3"],
+                    "period": annual["y"],
+                    "value": annual["value"],
                     "statistic": "house_price_index",
                     "unit": "2015=100",
                     "series": "prc_hpi_q",
                     "estimated": True,
-                    "method": [f"mean of {n} quarters" for n in g["n"]],
+                    "method": [f"mean of {n} quarters" for n in annual["n"]],
                 }
             )
         )
@@ -123,24 +127,24 @@ def house_price_index_eu(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def rent_index_eu(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def rent_index_eu(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """HICP actual rentals for housing (CP041), monthly -> calendar-year means (the
     current year so far): moves curated new-lease rents to the latest month."""
     df = eurostat(
-        f,
+        fetcher,
         "prc_hicp_midx",
         required={"unit": ["I15"], "coicop": ["CP041"]},
         since=max(since or 2015, 2015),
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
-    m = pd.DataFrame(
+    rents = pd.DataFrame(
         {
             "iso3": df["iso3"],
             "period": df["time"].astype(str),
             "value": pd.to_numeric(df["value"], errors="coerce"),
         }
     ).dropna()
-    out = annual_from_monthly(m, set(), ["iso3"])
+    out = annual_from_monthly(rents, set(), ["iso3"])
     return frame(
         out.assign(series="prc_hicp_midx:CP041"),
         measure="housing",
@@ -161,25 +165,27 @@ BIS_HPI = {
 }
 
 
-def house_prices_bis(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def house_prices_bis(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """BIS nominal residential property prices (via FRED) where Eurostat has none."""
     parts = []
-    for iso, sid in BIS_HPI.items():
+    for iso3, series_id in BIS_HPI.items():
         try:
-            d = fred(f, sid)
+            rows = fred(fetcher, series_id)
         except FetchError as e:
-            log.warning("FRED %s skipped: %s", sid, e)
+            log.warning("FRED %s skipped: %s", series_id, e)
             continue
-        d = d.assign(year=d["date"].str[:4])
-        g = d.groupby("year", as_index=False).agg(value=("value", "mean"), n=("value", "size"))
+        rows = rows.assign(year=rows["date"].str[:4])
+        annual = rows.groupby("year", as_index=False).agg(
+            value=("value", "mean"), n=("value", "size")
+        )
         parts.append(
             pd.DataFrame(
                 {
-                    "iso3": iso,
-                    "period": g["year"],
-                    "value": g["value"],
-                    "estimated": g["n"] < 4,
-                    "series": sid,
+                    "iso3": iso3,
+                    "period": annual["year"],
+                    "value": annual["value"],
+                    "estimated": annual["n"] < 4,
+                    "series": series_id,
                 }
             )
         )
@@ -199,7 +205,7 @@ def house_prices_bis(f: CachedFetcher, since: int | None) -> pd.DataFrame:
 CENSUS = "https://api.census.gov/data/{y}/acs/acs1"
 
 
-def housing_us_acs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def housing_us_acs(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     # The Census API now answers key-less requests with an HTML "Missing Key" page
     # (HTTP 200), which used to be cached as data and then silently skipped.
     key = os.environ.get("CENSUS_API_KEY")
@@ -215,8 +221,8 @@ def housing_us_acs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
             continue
         params = {"get": "NAME,B25064_001E,B25077_001E", "for": "us:1", "key": key}
         try:
-            js = json.loads(
-                f.get(
+            document = json.loads(
+                fetcher.get(
                     CENSUS.format(y=y),
                     params,
                     label=f"census:acs1:{y}",
@@ -228,13 +234,13 @@ def housing_us_acs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
             if "HTTP 404" in str(e) or "unexpected response" in str(e):
                 continue  # year not released yet
             raise
-        hdr, vals = js[0], js[1]
-        rec = dict(zip(hdr, vals))
+        header, values = document[0], document[1]
+        record = dict(zip(header, values))
         rows.append(
             {
                 "period": str(y),
                 "statistic": "median_gross_rent",
-                "value": rec.get("B25064_001E"),
+                "value": record.get("B25064_001E"),
                 "unit": "USD/month",
                 "series": "B25064",
             }
@@ -243,7 +249,7 @@ def housing_us_acs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
             {
                 "period": str(y),
                 "statistic": "median_home_value",
-                "value": rec.get("B25077_001E"),
+                "value": record.get("B25077_001E"),
                 "unit": "USD",
                 "series": "B25077",
             }
@@ -259,7 +265,7 @@ def housing_us_acs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-ACS_STATE_VARS = {
+ACS_STATE_VARIABLES = {
     "B25113_002E": "rent_recent_gross",
     "B25064_001E": "rent_median_gross",
     "B25077_001E": "home_value",
@@ -270,63 +276,67 @@ ACS_STATE_VARS = {
 }
 
 
-def us_states_api(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def us_states_api(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Per state (+ US): ACS 1-year recent-mover rent, median rent, home value, real-estate
     taxes, full-time earnings and household income (latest year released), and the BEA
     regional price parity (FRED {ST}RPPALL)."""
     key = os.environ.get("CENSUS_API_KEY")
     if not key:
         raise FetchError("ACS by state needs CENSUS_API_KEY")
-    rows, yr = [], None
+    rows, year = [], None
     for y in range(datetime.now().year - 1, datetime.now().year - 4, -1):
         try:
             got = []
-            for geo in ("state:*", "us:1"):
-                js = json.loads(
-                    f.get(
+            for geography in ("state:*", "us:1"):
+                document = json.loads(
+                    fetcher.get(
                         CENSUS.format(y=y),
-                        {"get": "NAME," + ",".join(ACS_STATE_VARS), "for": geo, "key": key},
+                        {
+                            "get": "NAME," + ",".join(ACS_STATE_VARIABLES),
+                            "for": geography,
+                            "key": key,
+                        },
                         label=f"census:acs1-states:{y}",
                         validate=is_json,
                         timeout=60,
                     )
                 )
-                got += [dict(zip(js[0], r)) for r in js[1:]]
-            yr = y
+                got += [dict(zip(document[0], record)) for record in document[1:]]
+            year = y
             break
         except FetchError as e:
             if "HTTP 404" in str(e) or "unexpected response" in str(e):
                 continue
             raise
-    if yr is None:
+    if year is None:
         raise FetchError("ACS by state: no year available")
-    for r in got:
-        nm = "United States" if r["NAME"] == "United States" else r["NAME"]
-        for v, col in ACS_STATE_VARS.items():
+    for record in got:
+        name = "United States" if record["NAME"] == "United States" else record["NAME"]
+        for variable, column in ACS_STATE_VARIABLES.items():
             rows.append(
                 {
-                    "category": nm,
-                    "statistic": col,
-                    "value": r.get(v),
-                    "period": str(yr),
-                    "series": "ACS1 " + v,
+                    "category": name,
+                    "statistic": column,
+                    "value": record.get(variable),
+                    "period": str(year),
+                    "series": "ACS1 " + variable,
                 }
             )
-    names = P_STATE_CODES()
-    for code, nm in names.items():
-        sid = "RPPALL" if code == "US" else f"{code}RPPALL"
+    names = state_codes()
+    for code, name in names.items():
+        series_id = "RPPALL" if code == "US" else f"{code}RPPALL"
         try:
-            d = fred(f, sid)
+            price_parity = fred(fetcher, series_id)
         except FetchError:
             continue
-        last = d.iloc[-1]
+        last = price_parity.iloc[-1]
         rows.append(
             {
-                "category": nm,
+                "category": name,
                 "statistic": "rpp",
                 "value": last["value"],
                 "period": str(last["date"])[:4],
-                "series": "FRED " + sid,
+                "series": "FRED " + series_id,
             }
         )
     return frame(
@@ -339,10 +349,10 @@ def us_states_api(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def P_STATE_CODES() -> dict[str, str]:
+def state_codes() -> dict[str, str]:
     """State code -> name, from the curated table shipped with the code."""
-    p = ROOT / "econsim" / "params" / "us_states.csv"
-    t = pd.read_csv(p, comment="#")
+    path = ROOT / "econsim" / "params" / "us_states.csv"
+    t = pd.read_csv(path, comment="#")
     return dict(zip(t["state"], t["name"].replace({"US": "United States"})))
 
 
@@ -356,23 +366,25 @@ FRED_HOUSING = {
 }
 
 
-def housing_energy_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def housing_energy_us(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     parts = []
-    for sid, (stat, unit) in FRED_HOUSING.items():
+    for series_id, (statistic, unit) in FRED_HOUSING.items():
         try:
-            d = fred(f, sid)
+            rows = fred(fetcher, series_id)
         except FetchError as e:
-            log.warning("FRED %s skipped: %s", sid, e)
+            log.warning("FRED %s skipped: %s", series_id, e)
             continue
-        meas = "housing" if stat.startswith(("median", "mortgage", "rent")) else "energy_prices"
+        measure = (
+            "housing" if statistic.startswith(("median", "mortgage", "rent")) else "energy_prices"
+        )
         parts.append(
-            d.assign(
+            rows.assign(
                 iso3="USA",
-                period=d["date"].str[:7],
-                statistic=stat,
+                period=rows["date"].str[:7],
+                statistic=statistic,
                 unit=unit,
-                series=sid,
-                measure=meas,
+                series=series_id,
+                measure=measure,
             )
         )
     if not parts:
@@ -388,23 +400,27 @@ def housing_energy_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def housing_canada(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def housing_canada(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     parts = []
     try:  # CMHC average rents, all centres 10k+; we keep two-bedroom
-        d = statcan(
-            f, "34100133", None, {"type of unit": ["two bedroom", "two-bedroom"]}, since=since
+        rows = statcan(
+            fetcher,
+            "34100133",
+            None,
+            {"type of unit": ["two bedroom", "two-bedroom"]},
+            since=since,
         )
-        st = col_like(d, "type of structure")
+        st = column_like(rows, "type of structure")
         if st:
-            d = d[d[st].str.contains("row and apartment|apartment", case=False, na=False)]
+            rows = rows[rows[st].str.contains("row and apartment|apartment", case=False, na=False)]
         parts.append(
             pd.DataFrame(
                 {
                     "iso3": "CAN",
-                    "period": d["REF_DATE"].str[:4],
-                    "value": d["VALUE"],
+                    "period": rows["REF_DATE"].str[:4],
+                    "value": rows["VALUE"],
                     "statistic": "average_rent_2br",
-                    "area_type": d["GEO"],
+                    "area_type": rows["GEO"],
                     "unit": "CAD/month",
                     "series": "34-10-0133-01",
                     "measure": "housing",
@@ -414,23 +430,23 @@ def housing_canada(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     except FetchError as e:
         log.warning("CMHC rents skipped: %s", e)
     try:  # posted 5-year conventional mortgage rate (Bank of Canada Valet)
-        js = json.loads(
-            f.get(
+        document = json.loads(
+            fetcher.get(
                 "https://www.bankofcanada.ca/valet/observations/V80691335/json",
                 label="boc:V80691335",
             )
         )
-        obs = [
-            (o["d"], o["V80691335"]["v"])
-            for o in js.get("observations", [])
-            if o.get("V80691335", {}).get("v") not in (None, "")
+        observations = [
+            (observation["d"], observation["V80691335"]["v"])
+            for observation in document.get("observations", [])
+            if observation.get("V80691335", {}).get("v") not in (None, "")
         ]
         parts.append(
             pd.DataFrame(
                 {
                     "iso3": "CAN",
-                    "period": [d[:7] for d, _ in obs],
-                    "value": [v for _, v in obs],
+                    "period": [date[:7] for date, _ in observations],
+                    "value": [value for _, value in observations],
                     "statistic": "mortgage_rate_5y_posted",
                     "unit": "%",
                     "series": "BoC V80691335",
@@ -442,23 +458,23 @@ def housing_canada(f: CachedFetcher, since: int | None) -> pd.DataFrame:
         log.warning("BoC mortgage rate skipped: %s", e)
     try:  # rate actually paid on new insured 5y+ fixed mortgages (posted rates are ~2 pts
         # higher than what borrowers get); insured = under 20% down, like the default plan
-        js = json.loads(
-            f.get(
+        document = json.loads(
+            fetcher.get(
                 "https://www.bankofcanada.ca/valet/observations/V122667780/json",
                 label="boc:V122667780",
             )
         )
-        obs = [
-            (o["d"], o["V122667780"]["v"])
-            for o in js.get("observations", [])
-            if o.get("V122667780", {}).get("v") not in (None, "")
+        observations = [
+            (observation["d"], observation["V122667780"]["v"])
+            for observation in document.get("observations", [])
+            if observation.get("V122667780", {}).get("v") not in (None, "")
         ]
         parts.append(
             pd.DataFrame(
                 {
                     "iso3": "CAN",
-                    "period": [d[:7] for d, _ in obs],
-                    "value": [v for _, v in obs],
+                    "period": [date[:7] for date, _ in observations],
+                    "value": [value for _, value in observations],
                     "statistic": "mortgage_rate_new_loans",
                     "unit": "%",
                     "series": "BoC V122667780 (funds advanced, insured, fixed 5y+)",
@@ -469,17 +485,17 @@ def housing_canada(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     except (FetchError, ValueError, KeyError) as e:
         log.warning("BoC new-mortgage rate skipped: %s", e)
     try:  # regular gasoline, self-serve, by city
-        d = statcan(
-            f, "18100001", None, {"type of fuel": "regular unleaded gasoline"}, since=since
+        rows = statcan(
+            fetcher, "18100001", None, {"type of fuel": "regular unleaded gasoline"}, since=since
         )
         parts.append(
             pd.DataFrame(
                 {
                     "iso3": "CAN",
-                    "period": d["REF_DATE"].str[:7],
-                    "value": d["VALUE"],
+                    "period": rows["REF_DATE"].str[:7],
+                    "value": rows["VALUE"],
                     "statistic": "gasoline_price",
-                    "area_type": d["GEO"],
+                    "area_type": rows["GEO"],
                     "unit": "CAD cents/litre",
                     "series": "18-10-0001-01",
                     "measure": "energy_prices",
@@ -509,8 +525,8 @@ BOE_CSV = (
 )
 
 
-def housing_uk_boe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    raw = f.get(
+def housing_uk_boe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    raw = fetcher.get(
         BOE_CSV.format(s="IUMBV34"),
         label="boe:IUMBV34",
         headers={"User-Agent": "Mozilla/5.0 (research script)"},
@@ -536,13 +552,15 @@ def housing_uk_boe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
 ECB_API = "https://data-api.ecb.europa.eu/service/data/MIR/"
 
 
-def mortgage_rates_ecb(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    eu = [COUNTRIES[c][0] for c in COUNTRIES if COUNTRIES[c][3] == "EU"]  # ISO2; GR=Greece
+def mortgage_rates_ecb(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    eu = [
+        COUNTRIES[iso3][0] for iso3 in COUNTRIES if COUNTRIES[iso3][3] == "EU"
+    ]  # ISO2; GR=Greece
     key = f"M.{'+'.join(eu)}.B.A2C.A.R.A.2250..N"  # currency wildcard (non-euro NAC)
     params = {"format": "csvdata"}
     if since:
         params["startPeriod"] = f"{since}-01"
-    df = pd.read_csv(io.BytesIO(f.get(ECB_API + key, params, label="ecb:MIR")), dtype=str)
+    df = pd.read_csv(io.BytesIO(fetcher.get(ECB_API + key, params, label="ecb:MIR")), dtype=str)
     df["iso3"] = df["REF_AREA"].map(ISO2_TO_ISO3)
     out = pd.DataFrame(
         {
@@ -564,14 +582,14 @@ def mortgage_rates_ecb(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def mortgage_rates_no_ch(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def mortgage_rates_norway_switzerland(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Norway: SSB table 10748, interest on NEW loans secured on dwellings, households,
     all fixation periods (actual contracts). Switzerland: SNB 'zikrepro' MEDIAN offered
     rate on new mortgages (10-year fixed and variable). Iceland has no free API here:
     see reference_values.csv."""
     parts = []
     try:
-        q = {
+        query = {
             "query": [
                 {"code": "Utlanstype", "selection": {"filter": "item", "values": ["04"]}},
                 {"code": "Sektor", "selection": {"filter": "item", "values": ["04b"]}},
@@ -579,24 +597,24 @@ def mortgage_rates_no_ch(f: CachedFetcher, since: int | None) -> pd.DataFrame:
             ],
             "response": {"format": "json-stat2"},
         }
-        js = json.loads(
-            f.get(
+        document = json.loads(
+            fetcher.get(
                 "https://data.ssb.no/api/v0/en/table/10748",
                 label="ssb:10748",
                 method="POST",
-                json_body=q,
+                json_body=query,
                 validate=is_json,
             )
         )
-        idx = js["dimension"]["Tid"]["category"]["index"]
-        per = sorted(idx, key=idx.get)
-        vals = js["value"]
+        index = document["dimension"]["Tid"]["category"]["index"]
+        per = sorted(index, key=index.get)
+        values = document["value"]
         parts.append(
             pd.DataFrame(
                 {
                     "iso3": "NOR",
-                    "period": [p.replace("M", "-") for p in per],
-                    "value": vals,
+                    "period": [period.replace("M", "-") for period in per],
+                    "value": values,
                     "statistic": "mortgage_rate_new_loans",
                     "unit": "% p.a.",
                     "series": "SSB 10748",
@@ -609,27 +627,27 @@ def mortgage_rates_no_ch(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     except (FetchError, ValueError, KeyError) as e:
         log.warning("SSB mortgage rate skipped: %s", e)
     try:
-        raw = f.get(
+        raw = fetcher.get(
             "https://data.snb.ch/api/cube/zikrepro/data/csv/en",
             label="snb:zikrepro",
-            validate=lambda b: b"zikrepro" in b[:200],
+            validate=lambda body: b"zikrepro" in body[:200],
         )
         rows = []
         for line in raw.decode("utf-8-sig").splitlines():
-            c = [x.strip('"') for x in line.split(";")]
-            if len(c) == 4 and c[1] == "05Q" and c[2] in ("10", "MV") and c[3]:
+            cells = [x.strip('"') for x in line.split(";")]
+            if len(cells) == 4 and cells[1] == "05Q" and cells[2] in ("10", "MV") and cells[3]:
                 rows.append(
                     {
-                        "period": c[0],
-                        "value": float(c[3]),
+                        "period": cells[0],
+                        "value": float(cells[3]),
                         "statistic": "mortgage_rate_10y_fixed_median"
-                        if c[2] == "10"
+                        if cells[2] == "10"
                         else "mortgage_rate_variable_median",
                     }
                 )
-        d = pd.DataFrame(rows)
+        monthly = pd.DataFrame(rows)
         parts.append(
-            d.assign(
+            monthly.assign(
                 iso3="CHE",
                 unit="% p.a.",
                 series="SNB zikrepro 05Q",

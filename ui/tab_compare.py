@@ -10,89 +10,115 @@ from econsim.engine import simulate, to_display
 from ui.charts import PALETTE, base_layout
 
 
-def render(page) -> None:
-    PLACES, build_plan, cd, cmp_names, country_with_overrides, cur, ds, here, real, us = (
-        page.PLACES,
-        page.build_plan,
-        page.cd,
-        page.cmp_names,
-        page.country_with_overrides,
-        page.cur,
-        page.ds,
-        page.here,
-        page.real,
-        page.us,
+def render(choices) -> None:
+    (
+        places,
+        build_plan,
+        country_data,
+        compare_names,
+        country_with_overrides,
+        currency,
+        store,
+        here,
+        real_terms,
+        us_params,
+    ) = (
+        choices.places,
+        choices.build_plan,
+        choices.country_data,
+        choices.compare_names,
+        choices.country_with_overrides,
+        choices.currency,
+        choices.store,
+        choices.here,
+        choices.real_terms,
+        choices.us_params,
     )
-    sel = [(cd.name, here)] + [(n, PLACES[n]) for n in cmp_names]
+    selected = [(country_data.name, here)] + [(n, places[n]) for n in compare_names]
     rows, curves = [], []
-    for n, (c_iso, c_st) in sel:
-        main_ = (c_iso, c_st) == here
-        c = ds.country(c_iso, c_st)
-        p = build_plan(c_iso, main_, c_st)
-        r = simulate(p, country_with_overrides(c, main_), us)
-        d = to_display(r, c, real, "intl$" if cur == "local" else cur)
-        d["country"] = n
-        d.attrs["buys"] = [e["age"] for e in r.events if e["event"] == "House purchase"]
-        curves.append(d)
-        f = d.iloc[0]
+    for name_place, (place_iso3, place_state) in selected:
+        is_main = (place_iso3, place_state) == here
+        place_data = store.country(place_iso3, place_state)
+        plan = build_plan(place_iso3, is_main, place_state)
+        result_place = simulate(plan, country_with_overrides(place_data, is_main), us_params)
+        place_display = to_display(
+            result_place, place_data, real_terms, "intl$" if currency == "local" else currency
+        )
+        place_display["country"] = name_place
+        place_display.attrs["buys"] = [
+            e["age"] for e in result_place.events if e["event"] == "House purchase"
+        ]
+        curves.append(place_display)
+        first_year = place_display.iloc[0]
         rows.append(
             {
-                "country": n,
-                "net income /mo": f["net_income"] / 12,
-                "spending /mo": f["expenses_recurring"] / 12,
-                "saving /mo": f["saving"] / 12,
-                "saving rate": f["saving_rate"],
-                "avg tax rate": f["local_tax_rate"],
-                "retires at": r.summary.get("retirement_age"),
+                "country": name_place,
+                "net income /mo": first_year["net_income"] / 12,
+                "spending /mo": first_year["expenses_recurring"] / 12,
+                "saving /mo": first_year["saving"] / 12,
+                "saving rate": first_year["saving_rate"],
+                "avg tax rate": first_year["local_tax_rate"],
+                "retires at": result_place.summary.get("retirement_age"),
                 "net worth at retirement": float(
-                    d.loc[d["age1"] == r.summary.get("retirement_age"), "net_worth"].iloc[0]
+                    place_display.loc[
+                        place_display["age1"] == result_place.summary.get("retirement_age"),
+                        "net_worth",
+                    ].iloc[0]
                 )
-                if (d["age1"] == r.summary.get("retirement_age")).any()
+                if (place_display["age1"] == result_place.summary.get("retirement_age")).any()
                 else float("nan"),
-                f"net worth at end ({int(d['age1'].iloc[-1])})": d["net_worth"].iloc[-1],
-                "US residual (lifetime)": d["us_tax"].sum(),
+                f"net worth at end ({int(place_display['age1'].iloc[-1])})": place_display[
+                    "net_worth"
+                ].iloc[-1],
+                "US residual (lifetime)": place_display["us_tax"].sum(),
                 # text, so a column of ages and "—" stays one type (Arrow)
                 "house bought at": next(
-                    (str(e["age"]) for e in r.events if e["event"] == "House purchase"), "—"
+                    (str(e["age"]) for e in result_place.events if e["event"] == "House purchase"),
+                    "—",
                 ),
-                "warnings": len(r.warnings),
+                "warnings": len(result_place.warnings),
             }
         )
-    ccur = "intl $ (PPP)" if cur in ("local", "intl$") else "USD"
+    compare_currency = "intl $ (PPP)" if currency in ("local", "intl$") else "USD"
     st.caption(
         f"Same life plan in each country, using each country's own data defaults for "
-        f"wages, prices, taxes and housing (your sidebar overrides apply to {cd.name} "
-        f"only). Shown in {ccur}{', real' if real else ', nominal'} so countries are "
+        f"wages, prices, taxes and housing (your sidebar overrides apply to {country_data.name} "
+        f"only). Shown in {compare_currency}{', real' if real_terms else ', nominal'} so "
+        "countries are "
         "comparable."
     )
 
-    def cmp_chart(col, title, ytitle, scale=1.0, mask=None, houses=True):
+    def compare_chart(column, title, ytitle, scale=1.0, mask=None, houses=True):
         """One line per place; 🏠 marks the year each place's household buys its home."""
-        fig = go.Figure()
-        for i, d in enumerate(curves):
-            nm = d["country"].iloc[0]
-            y = d[col] * scale
+        figure = go.Figure()
+        for i, curve in enumerate(curves):
+            curve_name = curve["country"].iloc[0]
+            y = curve[column] * scale
             if mask is not None:
-                y = y.where(mask(d))
-            fig.add_scatter(
-                x=d["age1"],
+                y = y.where(mask(curve))
+            figure.add_scatter(
+                x=curve["age1"],
                 y=y,
-                name=nm,
+                name=curve_name,
                 mode="lines",
-                legendgroup=nm,
+                legendgroup=curve_name,
                 line=dict(color=PALETTE[i % len(PALETTE)], width=2.5),
-                hovertemplate=nm + ": %{y:,.0f}<extra></extra>",
+                hovertemplate=curve_name + ": %{y:,.0f}<extra></extra>",
             )
-            at = d[d["age1"].isin(d.attrs.get("buys", []))] if houses else d.iloc[:0]
+            at = (
+                curve[curve["age1"].isin(curve.attrs.get("buys", []))]
+                if houses
+                else curve.iloc[:0]
+            )
             if len(at):
-                fig.add_scatter(
+                figure.add_scatter(
                     x=at["age1"],
-                    y=at[col] * scale,
+                    y=at[column] * scale,
                     mode="markers+text",
                     text=["🏠"] * len(at),
                     textposition="top center",
                     textfont=dict(size=16),
-                    legendgroup=nm,
+                    legendgroup=curve_name,
                     showlegend=False,
                     marker=dict(
                         color=PALETTE[i % len(PALETTE)],
@@ -100,28 +126,31 @@ def render(page) -> None:
                         symbol="diamond",
                         line=dict(color="white", width=1.5),
                     ),
-                    hovertemplate=nm + " buys a home at %{x}<extra></extra>",
+                    hovertemplate=curve_name + " buys a home at %{x}<extra></extra>",
                 )
-        return base_layout(fig, title, ytitle)
+        return base_layout(figure, title, ytitle)
 
-    st.plotly_chart(cmp_chart("net_worth", "Net worth over life", ccur), width="stretch")
+    st.plotly_chart(
+        compare_chart("net_worth", "Net worth over life", compare_currency), width="stretch"
+    )
     st.caption("🏠 = the year each household buys its home (none if it keeps renting).")
     st.plotly_chart(
-        cmp_chart("saving", "Monthly saving", f"per month ({ccur})", 1 / 12), width="stretch"
+        compare_chart("saving", "Monthly saving", f"per month ({compare_currency})", 1 / 12),
+        width="stretch",
     )
-    c1, c2 = st.columns(2)
-    c1.plotly_chart(
-        cmp_chart(
+    left, right = st.columns(2)
+    left.plotly_chart(
+        compare_chart(
             "gross",
             "Wages over time (household, before tax)",
-            f"per month ({ccur}{', real' if real else ''})",
+            f"per month ({compare_currency}{', real' if real_terms else ''})",
             1 / 12,
-            mask=lambda d: d["gross"] > 0,
+            mask=lambda curve: curve["gross"] > 0,
         ),
         width="stretch",
     )
-    c2.plotly_chart(
-        cmp_chart(
+    right.plotly_chart(
+        compare_chart(
             "price_factor",
             "Consumer prices over time",
             f"index, {int(curves[0]['year'].iloc[0])} = 100",
@@ -132,7 +161,7 @@ def render(page) -> None:
     )
     st.caption(
         "Wages: both partners' pay before tax, in years someone works"
-        f"{' - after inflation, so they show buying power' if real else ''}. "
+        f"{' - after inflation, so they show buying power' if real_terms else ''}. "
         "Prices: each place's consumer price index as the model projects it (your "
         "inflation setting applies to the main place), always nominal."
     )

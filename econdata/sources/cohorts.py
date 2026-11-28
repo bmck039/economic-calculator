@@ -13,11 +13,11 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
-from econdata.clients import EU_GEOS, _annual, eurostat, fred, statcan
+from econdata.clients import EU_EUROSTAT_CODES, _annual, eurostat, fred, statcan
 from econdata.config import NOTES, ROOT
 from econdata.fetch import CachedFetcher, FetchError, is_json, is_zip
 from econdata.sources.history import US_HISTORY
-from econdata.sources.labour import EDU_EUROSTAT, _age, _wq
+from econdata.sources.labour import EDUCATION_EUROSTAT, _age, _weighted_quantiles
 from econdata.sources.spending import cpi_series
 from econdata.tidy import frame
 
@@ -32,7 +32,7 @@ log = logging.getLogger("econ")
 ASEC = "https://api.census.gov/data/{y}/cps/asec/mar"
 
 
-ASEC_VARS = (
+ASEC_VARIABLES = (
     "A_AGE,A_HGA,MARSUPWT,PEARNVAL,WKSWORK,HRSWK,A_LFSR,A_ENRLW,A_FTPT,H_TENURE,HTOTVAL,A_EXPRRP"
 )
 
@@ -45,7 +45,7 @@ COHORT_AGES = (18, 79)
 
 # A_HGA: 31-38 below high school, 39 high school, 40 some college, 41-42 associate,
 # 43 bachelor's, 44-46 master's / professional / doctorate
-ASEC_EDU = {
+ASEC_EDUCATION = {
     "all": None,
     "degree": (43, 46),
     "no_degree": (31, 40),
@@ -60,152 +60,187 @@ ASEC_EDU = {
 COHORT_HALF_WINDOW = 2
 
 
-def _by_age(age: np.ndarray, *cols) -> dict:
+def _split_by_age(age: np.ndarray, *columns) -> dict:
     """age -> tuple of column arrays for that age (for fast moving windows)."""
-    o = np.argsort(age, kind="stable")
-    a = age[o]
-    out = {}
-    for v in np.unique(a):
-        lo, hi = np.searchsorted(a, v), np.searchsorted(a, v, side="right")
-        out[int(v)] = tuple(c[o][lo:hi] for c in cols)
-    return out
+    order = np.argsort(age, kind="stable")
+    sorted_ages = age[order]
+    by_age = {}
+    for age_value in np.unique(sorted_ages):
+        start, end = (
+            np.searchsorted(sorted_ages, age_value),
+            np.searchsorted(sorted_ages, age_value, side="right"),
+        )
+        by_age[int(age_value)] = tuple(column[order][start:end] for column in columns)
+    return by_age
 
 
-def _window(groups: dict, a: int, h: int) -> tuple:
-    parts = [groups[x] for x in range(a - h, a + h + 1) if x in groups]
+def _age_window(groups: dict, age: int, half_width: int) -> tuple:
+    parts = [groups[x] for x in range(age - half_width, age + half_width + 1) if x in groups]
     if not parts:
         return None
-    return tuple(np.concatenate([p[i] for p in parts]) for i in range(len(parts[0])))
+    return tuple(np.concatenate([part[i] for part in parts]) for i in range(len(parts[0])))
 
 
-def _wmed(x: np.ndarray, w: np.ndarray) -> float:
-    if len(x) == 0 or w.sum() <= 0:
+def _weighted_median(x: np.ndarray, weights: np.ndarray) -> float:
+    if len(x) == 0 or weights.sum() <= 0:
         return float("nan")
-    o = np.argsort(x)
-    c = np.cumsum(w[o])
-    return float(x[o][min(np.searchsorted(c, c[-1] / 2), len(x) - 1)])
+    order = np.argsort(x)
+    cumulative = np.cumsum(weights[order])
+    return float(x[order][min(np.searchsorted(cumulative, cumulative[-1] / 2), len(x) - 1)])
 
 
-def _wtlog(x: np.ndarray, w: np.ndarray, lo: float = 0.1, hi: float = 0.9) -> float:
+def _trimmed_geometric_mean(
+    x: np.ndarray, weights: np.ndarray, lower: float = 0.1, upper: float = 0.9
+) -> float:
     """Geometric mean of the middle 80% (weighted): a typical level that, unlike the
     median, does not jump between the round numbers people report."""
-    m = x > 0
-    x, w = x[m], w[m]
-    if len(x) < 10 or w.sum() <= 0:
+    positive = x > 0
+    x, weights = x[positive], weights[positive]
+    if len(x) < 10 or weights.sum() <= 0:
         return float("nan")
-    o = np.argsort(x)
-    x, w = x[o], w[o]
-    c = np.cumsum(w) / w.sum()
-    k = (c >= lo) & (c <= hi)
-    if k.sum() < 5:
+    order = np.argsort(x)
+    x, weights = x[order], weights[order]
+    cumulative = np.cumsum(weights) / weights.sum()
+    middle = (cumulative >= lower) & (cumulative <= upper)
+    if middle.sum() < 5:
         return float("nan")
-    return float(np.exp(np.average(np.log(x[k]), weights=w[k])))
+    return float(np.exp(np.average(np.log(x[middle]), weights=weights[middle])))
 
 
-def _wshare(m: np.ndarray, w: np.ndarray) -> float:
-    return float((w * m).sum() / w.sum()) if w.sum() > 0 else float("nan")
+def _weighted_share(mask: np.ndarray, weights: np.ndarray) -> float:
+    return float((weights * mask).sum() / weights.sum()) if weights.sum() > 0 else float("nan")
 
 
-def _asec_year(f: CachedFetcher, y: int) -> pd.DataFrame | None:
+def _asec_year(fetcher: CachedFetcher, year: int) -> pd.DataFrame | None:
     key = os.environ.get("CENSUS_API_KEY")
     if not key:
         raise FetchError("CPS ASEC needs CENSUS_API_KEY")
     try:
-        d = census_table(
-            f.get(
-                ASEC.format(y=y),
-                {"get": ASEC_VARS, "A_AGE": "18:79", "key": key},
-                label=f"census:asec:{y}",
+        people = census_table(
+            fetcher.get(
+                ASEC.format(y=year),
+                {"get": ASEC_VARIABLES, "A_AGE": "18:79", "key": key},
+                label=f"census:asec:{year}",
                 validate=is_json,
                 timeout=300,
             )
         )
     except FetchError as e:
-        if any(s in str(e) for s in ("HTTP 404", "HTTP 204", "unexpected response")):
+        if any(marker in str(e) for marker in ("HTTP 404", "HTTP 204", "unexpected response")):
             return None
         raise
-    return d
+    return people
 
 
 def census_table(body: bytes) -> pd.DataFrame:
     """Census API JSON (an array of arrays of strings) -> numeric DataFrame, through the
     C CSV parser (json.loads + to_numeric takes ~10x longer on 100k-row files)."""
     t = body.replace(b"[", b"").replace(b"]", b"").replace(b'"', b"")
-    d = pd.read_csv(
+    table = pd.read_csv(
         io.BytesIO(t), na_values=["null"], skipinitialspace=True, skip_blank_lines=True
     )
-    d = d.loc[:, [c for c in d.columns if not str(c).startswith("Unnamed")]]
-    d.columns = [re.sub(r"\.\d+$", "", str(c)) for c in d.columns]
-    return d.loc[:, ~d.columns.duplicated()].apply(pd.to_numeric, errors="coerce")
+    table = table.loc[
+        :, [column for column in table.columns if not str(column).startswith("Unnamed")]
+    ]
+    table.columns = [re.sub(r"\.\d+$", "", str(column)) for column in table.columns]
+    return table.loc[:, ~table.columns.duplicated()].apply(pd.to_numeric, errors="coerce")
 
 
-def cohort_us_asec(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def cohort_us_asec(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """CPS Annual Social and Economic Supplement (March), every year since 2003, by single
     year of age and education: typical earnings of earners (last calendar year; geometric
     mean of the middle 80%), the same for full-time year-round workers, share working full
     time year-round, the unemployment rate in March, householders' home-ownership rate and
     household income."""
     rows = []
-    for y in range(ASEC_FIRST, datetime.now().year + 1):
-        d = _asec_year(f, y)
-        if d is None or d.empty:
+    for year in range(ASEC_FIRST, datetime.now().year + 1):
+        people = _asec_year(fetcher, year)
+        if people is None or people.empty:
             continue
-        age = d["A_AGE"].to_numpy(int)
-        w = d["MARSUPWT"].fillna(0).to_numpy(float)
-        earn = d["PEARNVAL"].fillna(0).to_numpy(float)
-        ft_student = ((d["A_ENRLW"] == 1) & (d["A_FTPT"] == 1)).to_numpy()
-        ftyr = ((d["WKSWORK"] >= 50) & (d["HRSWK"] >= 35)).to_numpy()
-        lf = d["A_LFSR"].isin([1, 2, 3, 4]).to_numpy()
-        une = d["A_LFSR"].isin([3, 4]).to_numpy()
-        head = d["A_EXPRRP"].isin([1, 2]).to_numpy()
-        own = (d["H_TENURE"] == 1).to_numpy()
-        hinc = d["HTOTVAL"].fillna(0).to_numpy(float)
-        hga = d["A_HGA"].to_numpy(int)
+        age = people["A_AGE"].to_numpy(int)
+        weights = people["MARSUPWT"].fillna(0).to_numpy(float)
+        earn = people["PEARNVAL"].fillna(0).to_numpy(float)
+        full_time_student = ((people["A_ENRLW"] == 1) & (people["A_FTPT"] == 1)).to_numpy()
+        full_time_year_round = ((people["WKSWORK"] >= 50) & (people["HRSWK"] >= 35)).to_numpy()
+        in_labour_force = people["A_LFSR"].isin([1, 2, 3, 4]).to_numpy()
+        unemployed = people["A_LFSR"].isin([3, 4]).to_numpy()
+        head = people["A_EXPRRP"].isin([1, 2]).to_numpy()
+        own = (people["H_TENURE"] == 1).to_numpy()
+        household_income = people["HTOTVAL"].fillna(0).to_numpy(float)
+        grade = people["A_HGA"].to_numpy(int)
 
-        def stats(ix: np.ndarray) -> dict:
-            ww = w[ix]
-            ok = ~ft_student[ix]
-            e, ft = earn[ix], ftyr[ix]
-            m_e, m_ft = ok & (e > 0), ft & (e > 0)
-            m_lf, m_h = lf[ix] & ok, head[ix]
+        def statistics_for(members: np.ndarray) -> dict:
+            member_weights = weights[members]
+            ok = ~full_time_student[members]
+            member_earnings, full_time = earn[members], full_time_year_round[members]
+            has_earnings, full_time_earning = (
+                ok & (member_earnings > 0),
+                full_time & (member_earnings > 0),
+            )
+            in_force, is_head = in_labour_force[members] & ok, head[members]
             return {
-                "earn": (_wtlog(e[m_e], ww[m_e]), int(m_e.sum())),
-                "earn_ftyr": (_wtlog(e[m_ft], ww[m_ft]), int(m_ft.sum())),
-                "ftyr_share": (_wshare(ft[ok], ww[ok]), int(ok.sum())),
-                "unemp": (_wshare(une[ix][m_lf], ww[m_lf]), int(m_lf.sum())),
-                "own": (_wshare(own[ix][m_h], ww[m_h]), int(m_h.sum())),
-                "hh_income": (_wtlog(hinc[ix][m_h], ww[m_h]), int(m_h.sum())),
+                "earn": (
+                    _trimmed_geometric_mean(
+                        member_earnings[has_earnings], member_weights[has_earnings]
+                    ),
+                    int(has_earnings.sum()),
+                ),
+                "earn_ftyr": (
+                    _trimmed_geometric_mean(
+                        member_earnings[full_time_earning], member_weights[full_time_earning]
+                    ),
+                    int(full_time_earning.sum()),
+                ),
+                "ftyr_share": (_weighted_share(full_time[ok], member_weights[ok]), int(ok.sum())),
+                "unemp": (
+                    _weighted_share(unemployed[members][in_force], member_weights[in_force]),
+                    int(in_force.sum()),
+                ),
+                "own": (
+                    _weighted_share(own[members][is_head], member_weights[is_head]),
+                    int(is_head.sum()),
+                ),
+                "hh_income": (
+                    _trimmed_geometric_mean(
+                        household_income[members][is_head], member_weights[is_head]
+                    ),
+                    int(is_head.sum()),
+                ),
             }
 
-        ref = stats(np.flatnonzero((age >= 25) & (age <= 64)))
-        for k, (v, n) in ref.items():
+        reference = statistics_for(np.flatnonzero((age >= 25) & (age <= 64)))
+        for k, (value, n) in reference.items():
             rows.append(
                 {
-                    "period": str(y),
+                    "period": str(year),
                     "statistic": k,
                     "age_band": "ref",
                     "category": "all",
-                    "value": v,
+                    "value": value,
                     "method": f"n={n}",
                 }
             )
-        idx = np.arange(len(d))
-        for edu, rng in ASEC_EDU.items():
-            m = np.ones(len(d), bool) if rng is None else (hga >= rng[0]) & (hga <= rng[1])
-            g = _by_age(age[m], idx[m])
-            for a in range(COHORT_AGES[0], COHORT_AGES[1] + 1):
-                win = _window(g, a, COHORT_HALF_WINDOW)
+        positions = np.arange(len(people))
+        for education, grade_range in ASEC_EDUCATION.items():
+            selected = (
+                np.ones(len(people), bool)
+                if grade_range is None
+                else (grade >= grade_range[0]) & (grade <= grade_range[1])
+            )
+            by_age = _split_by_age(age[selected], positions[selected])
+            for cohort_age in range(COHORT_AGES[0], COHORT_AGES[1] + 1):
+                win = _age_window(by_age, cohort_age, COHORT_HALF_WINDOW)
                 if win is None:
                     continue
-                for k, (v, n) in stats(win[0]).items():
-                    if n >= 30 and v == v:
+                for k, (value, n) in statistics_for(win[0]).items():
+                    if n >= 30 and value == value:
                         rows.append(
                             {
-                                "period": str(y),
+                                "period": str(year),
                                 "statistic": k,
-                                "age_band": str(a),
-                                "category": edu,
-                                "value": v,
+                                "age_band": str(cohort_age),
+                                "category": education,
+                                "value": value,
                                 "method": f"n={n}",
                             }
                         )
@@ -226,7 +261,7 @@ def cohort_us_asec(f: CachedFetcher, since: int | None) -> pd.DataFrame:
 SCF_ZIP = "https://www.federalreserve.gov/econres/files/scfp{y}excel.zip"
 
 
-SCF_COLS = [
+SCF_COLUMNS = [
     "YY1",
     "XX1",
     "Y1",
@@ -251,13 +286,13 @@ SCF_COLS = [
 ]
 
 
-SCF_EDU = {"all": None, "degree": (4, 4), "no_degree": (1, 3)}
+SCF_EDUCATION = {"all": None, "degree": (4, 4), "no_degree": (1, 3)}
 
 
 SCF_HALF_WINDOW = 3
 
 
-def cohort_us_scf(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def cohort_us_scf(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Survey of Consumer Finances summary extract (every 3 years since 1989), by age of
     the family head and education: median net worth, financial assets, home ownership;
     and for the latest survey, what families of each age hold now (renters' financial
@@ -268,57 +303,102 @@ def cohort_us_scf(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     got = []
     for y in years:
         try:
-            b = f.get(SCF_ZIP.format(y=y), label=f"fed:scf:{y}", validate=is_zip, timeout=300)
+            body = fetcher.get(
+                SCF_ZIP.format(y=y), label=f"fed:scf:{y}", validate=is_zip, timeout=300
+            )
         except FetchError as e:
             if "HTTP 404" in str(e):
                 continue
             raise
-        z = zipfile.ZipFile(io.BytesIO(b))
-        name = next(n for n in z.namelist() if n.lower().endswith(".csv"))
-        d = pd.read_csv(z.open(name), usecols=lambda c: c.upper() in SCF_COLS)
-        d.columns = [c.upper() for c in d.columns]
-        got.append((y, d))
+        archive = zipfile.ZipFile(io.BytesIO(body))
+        name = next(n for n in archive.namelist() if n.lower().endswith(".csv"))
+        households = pd.read_csv(
+            archive.open(name), usecols=lambda column: column.upper() in SCF_COLUMNS
+        )
+        households.columns = [column.upper() for column in households.columns]
+        got.append((y, households))
     if not got:
         raise FetchError("SCF: no surveys fetched")
-    latest_y = got[-1][0]
-    for y, d in got:
-        age = d["AGE"].to_numpy(int)
-        w = d["WGT"].to_numpy(float)
-        edcl = d["EDCL"].to_numpy(int)
-        couple = (d["MARRIED"] == 1).to_numpy()
-        nw, fin = d["NETWORTH"].to_numpy(float), d["FIN"].to_numpy(float)
-        houses = d["HOUSES"].to_numpy(float)
+    latest_year = got[-1][0]
+    for y, households in got:
+        age = households["AGE"].to_numpy(int)
+        weights = households["WGT"].to_numpy(float)
+        education_class = households["EDCL"].to_numpy(int)
+        couple = (households["MARRIED"] == 1).to_numpy()
+        net_worth, financial = (
+            households["NETWORTH"].to_numpy(float),
+            households["FIN"].to_numpy(float),
+        )
+        houses = households["HOUSES"].to_numpy(float)
         owner = houses > 0
-        ret = d["RETQLIQ"].to_numpy(float) if "RETQLIQ" in d else np.zeros(len(d))
-        mort = d["MRTHEL"].to_numpy(float) if "MRTHEL" in d else np.zeros(len(d))
-        edn = d["EDN_INST"].to_numpy(float) if "EDN_INST" in d else np.zeros(len(d))
+        retirement = (
+            households["RETQLIQ"].to_numpy(float)
+            if "RETQLIQ" in households
+            else np.zeros(len(households))
+        )
+        mortgage = (
+            households["MRTHEL"].to_numpy(float)
+            if "MRTHEL" in households
+            else np.zeros(len(households))
+        )
+        student_debt = (
+            households["EDN_INST"].to_numpy(float)
+            if "EDN_INST" in households
+            else np.zeros(len(households))
+        )
 
-        def stats(ix: np.ndarray, detail: bool) -> dict:
-            ww = w[ix]
-            n = len(ix) // 5
-            o = {
-                "networth": (_wmed(nw[ix], ww), n),
-                "fin_assets": (_wmed(fin[ix], ww), n),
-                "scf_own": (_wshare(owner[ix], ww), n),
+        def statistics_for(members: np.ndarray, detail: bool) -> dict:
+            member_weights = weights[members]
+            n = len(members) // 5
+            statistics = {
+                "networth": (_weighted_median(net_worth[members], member_weights), n),
+                "fin_assets": (_weighted_median(financial[members], member_weights), n),
+                "scf_own": (_weighted_share(owner[members], member_weights), n),
             }
             if detail:
-                r, ow = ix[~owner[ix]], ix[owner[ix]]
-                dh = ix[edn[ix] > 0]
-                o.update(
+                renters, owners = members[~owner[members]], members[owner[members]]
+                debt_holders = members[student_debt[members] > 0]
+                statistics.update(
                     {
-                        "renter_fin": (_wmed(fin[r], w[r]), len(r) // 5),
-                        "renter_retirement": (_wmed(ret[r], w[r]), len(r) // 5),
-                        "owner_fin": (_wmed(fin[ow], w[ow]), len(ow) // 5),
-                        "owner_retirement": (_wmed(ret[ow], w[ow]), len(ow) // 5),
-                        "owner_home": (_wmed(houses[ow], w[ow]), len(ow) // 5),
-                        "owner_mortgage": (_wmed(mort[ow], w[ow]), len(ow) // 5),
-                        "student_debt_share": (_wshare(edn[ix] > 0, ww), n),
-                        "student_debt_holders": (_wmed(edn[dh], w[dh]), len(dh) // 5),
+                        "renter_fin": (
+                            _weighted_median(financial[renters], weights[renters]),
+                            len(renters) // 5,
+                        ),
+                        "renter_retirement": (
+                            _weighted_median(retirement[renters], weights[renters]),
+                            len(renters) // 5,
+                        ),
+                        "owner_fin": (
+                            _weighted_median(financial[owners], weights[owners]),
+                            len(owners) // 5,
+                        ),
+                        "owner_retirement": (
+                            _weighted_median(retirement[owners], weights[owners]),
+                            len(owners) // 5,
+                        ),
+                        "owner_home": (
+                            _weighted_median(houses[owners], weights[owners]),
+                            len(owners) // 5,
+                        ),
+                        "owner_mortgage": (
+                            _weighted_median(mortgage[owners], weights[owners]),
+                            len(owners) // 5,
+                        ),
+                        "student_debt_share": (
+                            _weighted_share(student_debt[members] > 0, member_weights),
+                            n,
+                        ),
+                        "student_debt_holders": (
+                            _weighted_median(student_debt[debt_holders], weights[debt_holders]),
+                            len(debt_holders) // 5,
+                        ),
                     }
                 )
-            return o
+            return statistics
 
-        for k, (v, n) in stats(np.flatnonzero((age >= 25) & (age <= 64)), False).items():
+        for k, (value, n) in statistics_for(
+            np.flatnonzero((age >= 25) & (age <= 64)), False
+        ).items():
             rows.append(
                 {
                     "period": str(y),
@@ -326,59 +406,77 @@ def cohort_us_scf(f: CachedFetcher, since: int | None) -> pd.DataFrame:
                     "age_band": "ref",
                     "category": "all",
                     "household_type": "all",
-                    "value": v,
+                    "value": value,
                     "method": f"n={n}",
                 }
             )
-        idx = np.arange(len(d))
-        for edu, rng in SCF_EDU.items():
-            em = np.ones(len(d), bool) if rng is None else (edcl >= rng[0]) & (edcl <= rng[1])
-            for ht, hm in (("all", np.ones(len(d), bool)), ("couple", couple)):
-                if ht == "couple" and y != latest_y:
+        positions = np.arange(len(households))
+        for education, class_range in SCF_EDUCATION.items():
+            education_mask = (
+                np.ones(len(households), bool)
+                if class_range is None
+                else (education_class >= class_range[0]) & (education_class <= class_range[1])
+            )
+            for household_type, household_mask in (
+                ("all", np.ones(len(households), bool)),
+                ("couple", couple),
+            ):
+                if household_type == "couple" and y != latest_year:
                     continue
-                m = em & hm
-                g = _by_age(age[m], idx[m])
-                for a in range(20, 86):
-                    win = _window(g, a, SCF_HALF_WINDOW)
+                selected = education_mask & household_mask
+                by_age = _split_by_age(age[selected], positions[selected])
+                for cohort_age in range(20, 86):
+                    win = _age_window(by_age, cohort_age, SCF_HALF_WINDOW)
                     if win is None:
                         continue
-                    for k, (v, n) in stats(win[0], y == latest_y).items():
-                        if n >= 30 and v == v:
+                    for k, (value, n) in statistics_for(win[0], y == latest_year).items():
+                        if n >= 30 and value == value:
                             rows.append(
                                 {
                                     "period": str(y),
                                     "statistic": k,
-                                    "age_band": str(a),
-                                    "category": edu,
-                                    "household_type": ht,
-                                    "value": v,
+                                    "age_band": str(cohort_age),
+                                    "category": education,
+                                    "household_type": household_type,
+                                    "value": value,
                                     "method": f"n={n}",
                                 }
                             )
     # how typical families (bottom 70% by net worth) hold their savings, latest survey
-    y, d = got[-1]
-    if {"LIQ", "EQUITY", "FIN", "NETWORTH"} <= set(d.columns):
-        m = d[d["NETWORTH"] <= _wq(d["NETWORTH"], d["WGT"], [70])[0]]
-        w = m["WGT"]
-        dep = float((m["LIQ"] * w).sum() / (m["FIN"] * w).sum())
-        eq = float((m["EQUITY"] * w).sum() / ((m["FIN"] - m["LIQ"]) * w).sum())
-        typ = pd.DataFrame(
+    y, households = got[-1]
+    if {"LIQ", "EQUITY", "FIN", "NETWORTH"} <= set(households.columns):
+        selected = households[
+            households["NETWORTH"]
+            <= _weighted_quantiles(households["NETWORTH"], households["WGT"], [70])[0]
+        ]
+        weights = selected["WGT"]
+        deposit_share = float(
+            (selected["LIQ"] * weights).sum() / (selected["FIN"] * weights).sum()
+        )
+        equity_share = float(
+            (selected["EQUITY"] * weights).sum()
+            / ((selected["FIN"] - selected["LIQ"]) * weights).sum()
+        )
+        typical = pd.DataFrame(
             [
-                {"period": str(y), "statistic": s_, "value": v_, "method": f"SCF {y}"}
-                for s_, v_ in (("deposit_share_typical", dep), ("equity_share_typical", eq))
+                {"period": str(y), "statistic": statistic, "value": value, "method": f"SCF {y}"}
+                for statistic, value in (
+                    ("deposit_share_typical", deposit_share),
+                    ("equity_share_typical", equity_share),
+                )
             ]
         )
-        typ = frame(
-            typ.assign(iso3="USA", series="SCF bottom 70%"),
+        typical = frame(
+            typical.assign(iso3="USA", series="SCF bottom 70%"),
             measure="household_assets_typical",
             frequency="3-yearly",
             unit="share",
             source="Federal Reserve SCF (families in the bottom 70% by net worth)",
         )
     else:
-        typ = None
+        typical = None
     out = pd.DataFrame(rows).assign(iso3="USA", series="SCF summary extract")
-    res = frame(
+    result = frame(
         out,
         measure="cohort",
         frequency="3-yearly",
@@ -387,22 +485,26 @@ def cohort_us_scf(f: CachedFetcher, since: int | None) -> pd.DataFrame:
         comparability_note="Families by age of the head; 7-year age windows; 5 "
         "implicates, weighted. Net worth incl. homes and retirement accounts.",
     )
-    return pd.concat([res, typ], ignore_index=True) if typ is not None else res
+    return pd.concat([result, typical], ignore_index=True) if typical is not None else result
 
 
-def _scf_waves(f: CachedFetcher):
+def _scf_waves(fetcher: CachedFetcher):
     for y in range(1989, datetime.now().year + 1, 3):
         try:
-            b = f.get(SCF_ZIP.format(y=y), label=f"fed:scf:{y}", validate=is_zip, timeout=300)
+            body = fetcher.get(
+                SCF_ZIP.format(y=y), label=f"fed:scf:{y}", validate=is_zip, timeout=300
+            )
         except FetchError as e:
             if "HTTP 404" in str(e):
                 continue
             raise
-        z = zipfile.ZipFile(io.BytesIO(b))
-        name = next(n for n in z.namelist() if n.lower().endswith(".csv"))
-        d = pd.read_csv(z.open(name), usecols=lambda c: c.upper() in SCF_COLS)
-        d.columns = [c.upper() for c in d.columns]
-        yield y, d
+        archive = zipfile.ZipFile(io.BytesIO(body))
+        name = next(n for n in archive.namelist() if n.lower().endswith(".csv"))
+        households = pd.read_csv(
+            archive.open(name), usecols=lambda column: column.upper() in SCF_COLUMNS
+        )
+        households.columns = [column.upper() for column in households.columns]
+        yield y, households
 
 
 SCF_DOLLARS = [
@@ -421,42 +523,46 @@ SCF_DOLLARS = [
 ]
 
 
-def scf_nominal(f: CachedFetcher):
+def scf_nominal(fetcher: CachedFetcher):
     """The SCF summary extracts state every wave in dollars of the latest survey (the Fed
     adjusts them with the CPI-U-RS): yield each wave back in its own year's dollars."""
-    waves = list(_scf_waves(f))
+    waves = list(_scf_waves(fetcher))
     if not waves:
         return
     base = max(y for y, _ in waves)
-    cpi = _annual(cpi_series(f, US_HISTORY["cpi"]))
-    for y, d in waves:
-        if y in cpi.index and base in cpi.index:
-            k = float(cpi[y] / cpi[base])
-            d = d.copy()
-            for c in SCF_DOLLARS:
-                if c in d:
-                    d[c] = d[c] * k
+    cpi = _annual(cpi_series(fetcher, US_HISTORY["cpi"]))
+    for year, households in waves:
+        if year in cpi.index and base in cpi.index:
+            k = float(cpi[year] / cpi[base])
+            households = households.copy()
+            for column in SCF_DOLLARS:
+                if column in households:
+                    households[column] = households[column] * k
         else:
-            log.warning("SCF %s: no CPI to state it in its own dollars", y)
-        yield y, d
+            log.warning("SCF %s: no CPI to state it in its own dollars", year)
+        yield year, households
 
 
-def scf_households(f: CachedFetcher) -> pd.DataFrame:
+def scf_households(fetcher: CachedFetcher) -> pd.DataFrame:
     """scf_households.csv: every SCF couple (married or living together) with the head
     aged 22-64, first implicate, every wave since 1989, in that year's dollars - the
     starting points for backtesting the simulation against what the same birth years held
     in later waves."""
     out = []
-    for y, d in scf_nominal(f):
-        hid = "YY1" if "YY1" in d else "XX1" if "XX1" in d else None
-        d = d.drop_duplicates(hid) if hid else d  # first implicate
-        d = d[(d["MARRIED"] == 1) & d["AGE"].between(22, 64)]
+    for year, households in scf_nominal(fetcher):
+        household_id_column = (
+            "YY1" if "YY1" in households else "XX1" if "XX1" in households else None
+        )
+        households = (
+            households.drop_duplicates(household_id_column) if household_id_column else households
+        )  # first implicate
+        households = households[(households["MARRIED"] == 1) & households["AGE"].between(22, 64)]
         keep = {
-            c.lower(): d[c]
-            for c in SCF_COLS
-            if c in d and c not in ("YY1", "XX1", "Y1", "MARRIED")
+            column.lower(): households[column]
+            for column in SCF_COLUMNS
+            if column in households and column not in ("YY1", "XX1", "Y1", "MARRIED")
         }
-        out.append(pd.DataFrame(keep).assign(year=y))
+        out.append(pd.DataFrame(keep).assign(year=year))
     if not out:
         raise FetchError("SCF: no waves")
     t = pd.concat(out, ignore_index=True)
@@ -474,85 +580,124 @@ HFCS_BANDS = {
 }
 
 
-def scf_hfcs_tables(f: CachedFetcher) -> pd.DataFrame:
+def scf_hfcs_tables(fetcher: CachedFetcher) -> pd.DataFrame:
     """scf_tables.csv: the SCF (all families, all implicates) in the layout of the ECB's
     HFCS statistical tables - the same statistics by the same age bands of the reference
     person, USD thousands - so US and euro-area households are measured alike, and the
     backtest built on those tables (econsim.backtest_eu) can be checked on the US, where
     the households themselves are known too."""
 
-    def wq(x, w, q=0.5):
-        o = np.argsort(x)
-        c = np.cumsum(w[o])
-        return float(x[o][np.searchsorted(c, q * c[-1])]) if len(x) else np.nan
+    def weighted_quantile(x, weights, quantile=0.5):
+        order = np.argsort(x)
+        cumulative = np.cumsum(weights[order])
+        return (
+            float(x[order][np.searchsorted(cumulative, quantile * cumulative[-1])])
+            if len(x)
+            else np.nan
+        )
 
     rows = []
-    for y, d in scf_nominal(f):
-        if y < 1995:
+    for year, households in scf_nominal(fetcher):
+        if year < 1995:
             continue
-        w = d["WGT"].to_numpy(float)
-        nw, inc = d["NETWORTH"].to_numpy(float), d["INCOME"].to_numpy(float)
-        houses, fin, debt = (d[c].to_numpy(float) for c in ("HOUSES", "FIN", "DEBT"))
-        for band, (lo, hi) in HFCS_BANDS.items():
-            m = d["AGE"].between(lo, hi).to_numpy()
-            if m.sum() < 50:
+        weights = households["WGT"].to_numpy(float)
+        net_worth, income = (
+            households["NETWORTH"].to_numpy(float),
+            households["INCOME"].to_numpy(float),
+        )
+        houses, financial, debt = (
+            households[column].to_numpy(float) for column in ("HOUSES", "FIN", "DEBT")
+        )
+        for band, (youngest, oldest) in HFCS_BANDS.items():
+            in_band = households["AGE"].between(youngest, oldest).to_numpy()
+            if in_band.sum() < 50:
                 continue
-            ww = w[m]
-            own, has_fin, has_debt = houses[m] > 0, fin[m] > 0, debt[m] > 0
-            for t, ind, v in (
-                ("A3", "networth_median", wq(nw[m], ww) / 1000),
-                ("B3", "own_hmr_pct", 100 * np.average(own, weights=ww)),
-                ("B5", "realestate_median", wq(houses[m][own], ww[own]) / 1000),
-                ("C4", "financial_median", wq(fin[m][has_fin], ww[has_fin]) / 1000),
-                ("E5", "has_debt_pct", 100 * np.average(has_debt, weights=ww)),
-                ("E6", "debt_median", wq(debt[m][has_debt], ww[has_debt]) / 1000),
-                ("I1", "income_median", wq(inc[m], ww) / 1000),
+            band_weights = weights[in_band]
+            own, has_financial, has_debt = (
+                houses[in_band] > 0,
+                financial[in_band] > 0,
+                debt[in_band] > 0,
+            )
+            for t, indicator, value in (
+                (
+                    "A3",
+                    "networth_median",
+                    weighted_quantile(net_worth[in_band], band_weights) / 1000,
+                ),
+                ("B3", "own_hmr_pct", 100 * np.average(own, weights=band_weights)),
+                (
+                    "B5",
+                    "realestate_median",
+                    weighted_quantile(houses[in_band][own], band_weights[own]) / 1000,
+                ),
+                (
+                    "C4",
+                    "financial_median",
+                    weighted_quantile(
+                        financial[in_band][has_financial], band_weights[has_financial]
+                    )
+                    / 1000,
+                ),
+                ("E5", "has_debt_pct", 100 * np.average(has_debt, weights=band_weights)),
+                (
+                    "E6",
+                    "debt_median",
+                    weighted_quantile(debt[in_band][has_debt], band_weights[has_debt]) / 1000,
+                ),
+                ("I1", "income_median", weighted_quantile(income[in_band], band_weights) / 1000),
             ):
                 rows.append(
                     {
-                        "wave": y,
+                        "wave": year,
                         "iso3": "USA",
                         "table": t,
-                        "indicator": ind,
+                        "indicator": indicator,
                         "group": "Age of RP",
                         "row": band,
-                        "value": round(v, 2),
+                        "value": round(value, 2),
                         "se": None,
                     }
                 )
-        ten = {
-            "Owners - outright": (houses > 0) & (d["MRTHEL"].to_numpy(float) <= 0),
-            "Owners - with mortgage": (houses > 0) & (d["MRTHEL"].to_numpy(float) > 0),
+        by_tenure = {
+            "Owners - outright": (houses > 0) & (households["MRTHEL"].to_numpy(float) <= 0),
+            "Owners - with mortgage": (houses > 0) & (households["MRTHEL"].to_numpy(float) > 0),
             "Renters / other": houses <= 0,
         }
-        allf = fin > 0
-        for row, m in list(ten.items()) + [("All", np.ones(len(d), bool))]:
-            mm = m & allf
+        all_financial = financial > 0
+        for row, in_band in list(by_tenure.items()) + [("All", np.ones(len(households), bool))]:
+            band_financial = in_band & all_financial
             rows.append(
                 {
-                    "wave": y,
+                    "wave": year,
                     "iso3": "USA",
                     "table": "C4",
                     "indicator": "financial_median",
                     "group": "Housing status" if row != "All" else "Total population",
                     "row": row,
-                    "value": round(wq(fin[mm], w[mm]) / 1000, 2),
+                    "value": round(
+                        weighted_quantile(financial[band_financial], weights[band_financial])
+                        / 1000,
+                        2,
+                    ),
                     "se": None,
                 }
             )
         # fieldwork May-December of the survey year; income: the calendar year before
         rows += [
             {
-                "wave": y,
+                "wave": year,
                 "iso3": "USA",
                 "table": "REF",
-                "indicator": ind,
+                "indicator": indicator,
                 "group": "",
                 "row": "",
-                "value": v,
+                "value": value,
                 "se": None,
             }
-            for ind, v in (("fieldwork_mid", y + 0.7), ("income_year_mid", y - 0.5))
+            for indicator, value in (
+                ("fieldwork_mid", year + 0.7),
+                ("income_year_mid", year - 0.5),
+            )
         ]
     if not rows:
         raise FetchError("SCF: no waves")
@@ -565,37 +710,37 @@ HFCS_TABLES = ROOT / "reference" / "hfcs_tables.csv"
 HFCS_MONEY = ("A3", "B5", "C4", "E6", "I1")  # tables in EUR thousands
 
 
-def part_time_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def part_time_europe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Part-time share of employment by age and education (Eurostat LFS lfsa_epgaed: all
     part-timers, as the US CPS < 35 usual hours, not only those who want more hours)."""
     df = eurostat(
-        f,
+        fetcher,
         "lfsa_epgaed",
         required={"unit": ["THS_PER"], "sex": ["T"]},
         optional={
             "age": ["Y15-24", "Y25-49", "Y50-64"],
             "worktime": ["TOTAL", "PT"],
-            "isced11": list(EDU_EUROSTAT),
+            "isced11": list(EDUCATION_EUROSTAT),
         },
         since=max(since or 2015, 2015),
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
-    df = df[df["isced11"].isin(EDU_EUROSTAT)]
-    w = df.pivot_table(
+    df = df[df["isced11"].isin(EDUCATION_EUROSTAT)]
+    wide = df.pivot_table(
         index=["iso3", "time", "age", "isced11"],
         columns="worktime",
         values="value",
         aggfunc="first",
     ).reset_index()
-    w = w.dropna(subset=["TOTAL", "PT"])
-    w = w[w["TOTAL"] > 0]
+    wide = wide.dropna(subset=["TOTAL", "PT"])
+    wide = wide[wide["TOTAL"] > 0]
     out = pd.DataFrame(
         {
-            "iso3": w["iso3"],
-            "period": w["time"],
-            "value": 100 * w["PT"] / w["TOTAL"],
-            "age_band": w["age"].map(_age),
-            "category": w["isced11"].map(EDU_EUROSTAT),
+            "iso3": wide["iso3"],
+            "period": wide["time"],
+            "value": 100 * wide["PT"] / wide["TOTAL"],
+            "age_band": wide["age"].map(_age),
+            "category": wide["isced11"].map(EDUCATION_EUROSTAT),
             "series": "lfsa_epgaed",
         }
     )
@@ -609,26 +754,26 @@ def part_time_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def cohort_eu_lfs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def cohort_eu_lfs(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Eurostat LFS unemployment by 5-year age band and education, every year since
     2000 (for following cohorts; the latest year feeds the job market too)."""
-    bands = [f"Y{a}-{a + 4}" for a in range(20, 65, 5)]
+    bands = [f"Y{age}-{age + 4}" for age in range(20, 65, 5)]
     df = eurostat(
-        f,
+        fetcher,
         "lfsa_urgaed",
         required={"unit": ["PC"], "sex": ["T"]},
-        optional={"age": bands + ["Y25-64"], "isced11": list(EDU_EUROSTAT)},
+        optional={"age": bands + ["Y25-64"], "isced11": list(EDUCATION_EUROSTAT)},
         since=2000,
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
-    df = df[df["isced11"].isin(EDU_EUROSTAT)]
+    df = df[df["isced11"].isin(EDUCATION_EUROSTAT)]
     out = pd.DataFrame(
         {
             "iso3": df["iso3"],
             "period": df["time"],
             "value": df["value"],
             "age_band": df["age"].map(_age).replace({"25-64": "ref"}),
-            "category": df["isced11"].map(EDU_EUROSTAT),
+            "category": df["isced11"].map(EDUCATION_EUROSTAT),
             "statistic": "unemp",
             "series": "lfsa_urgaed",
         }
@@ -643,10 +788,10 @@ def cohort_eu_lfs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def vacancies_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def vacancies_europe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     # The rate code was renamed JOBRATE -> JVR. The query used to "succeed" with 0 rows.
     df = eurostat(
-        f,
+        fetcher,
         "jvs_q_nace2",
         optional={
             "nace_r2": ["B-S"],
@@ -655,17 +800,17 @@ def vacancies_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
             "sizeclas": ["TOTAL", "GE10"],
         },
         since=since,
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
     if "indic_em" in df:
         df = df[df["indic_em"].isin(["JVR", "JOBRATE"])]
     if df.empty:  # rate-only headline table as a fallback
         df = eurostat(
-            f,
+            fetcher,
             "ei_lmjv_q_r2",
             optional={"nace_r2": ["B-S"], "s_adj": ["NSA"], "sizeclas": ["TOTAL", "GE10"]},
             since=since,
-            geo=EU_GEOS,
+            countries=EU_EUROSTAT_CODES,
         )
     if df.empty:
         raise FetchError("jvs_q_nace2 / ei_lmjv_q_r2: no job-vacancy-rate rows")
@@ -691,10 +836,10 @@ def vacancies_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def vacancies_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    d = fred(f, "JTSJOR")
+def vacancies_us(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    rows = fred(fetcher, "JTSJOR")
     out = pd.DataFrame(
-        {"iso3": "USA", "period": d["date"].str[:7], "value": d["value"], "series": "JTSJOR"}
+        {"iso3": "USA", "period": rows["date"].str[:7], "value": rows["value"], "series": "JTSJOR"}
     )
     if since:
         out = out[out["period"].str[:4].astype(int) >= since]
@@ -709,10 +854,15 @@ def vacancies_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def vacancies_canada(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    d = statcan(f, "14100325", "Canada", {"statistic": "job vacancy rate"})
+def vacancies_canada(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    rows = statcan(fetcher, "14100325", "Canada", {"statistic": "job vacancy rate"})
     out = pd.DataFrame(
-        {"iso3": "CAN", "period": d["REF_DATE"], "value": d["VALUE"], "series": "14-10-0325-01"}
+        {
+            "iso3": "CAN",
+            "period": rows["REF_DATE"],
+            "value": rows["VALUE"],
+            "series": "14-10-0325-01",
+        }
     )
     if since:
         out = out[out["period"].str[:4].astype(int) >= since]
@@ -727,26 +877,26 @@ def vacancies_canada(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-ONS_AP2Z = (
+ONS_VACANCY_SERIES = (
     "https://www.ons.gov.uk/employmentandlabourmarket/peopleinwork/"
     "employmentandemployeetypes/timeseries/ap2z/lms/data"
 )
 
 
-def vacancies_uk(f: CachedFetcher, since: int | None) -> pd.DataFrame:
-    js = json.loads(f.get(ONS_AP2Z, label="ons:AP2Z"))
-    pts = js.get("quarters") or js.get("months") or []
+def vacancies_uk(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    document = json.loads(fetcher.get(ONS_VACANCY_SERIES, label="ons:AP2Z"))
+    points = document.get("quarters") or document.get("months") or []
     rows = []
-    for p in pts:
+    for point in points:
         try:
-            v = float(p["value"])
+            value = float(point["value"])
         except (KeyError, TypeError, ValueError):
             continue
         rows.append(
             {
                 "iso3": "GBR",
-                "period": p.get("date", "").replace(" ", "-"),
-                "value": v / (100 + v) * 100,
+                "period": point.get("date", "").replace(" ", "-"),
+                "value": value / (100 + value) * 100,
             }
         )
     out = pd.DataFrame(rows)
@@ -759,7 +909,7 @@ def vacancies_uk(f: CachedFetcher, since: int | None) -> pd.DataFrame:
         out,
         measure="job_vacancy_rate",
         statistic="rate",
-        frequency="Q" if js.get("quarters") else "M",
+        frequency="Q" if document.get("quarters") else "M",
         unit="%",
         source="ONS Vacancy Survey",
         comparability_note=NOTES["jvr_uk"],

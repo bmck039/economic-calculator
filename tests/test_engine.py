@@ -7,9 +7,11 @@ from dataclasses import replace
 
 import pytest
 
+from econsim.assumptions import RENT_CHILD_FACTOR, TENURE_DISCOUNT
+from econsim.data import DataStore
 from econsim.engine import simulate, to_display
 from econsim.model import CountryData, Earner, JobLoss, Plan, Sourced, TaxPoint
-from econsim.money import interp_profile, nrr_for_month
+from econsim.money import replacement_rate_in_month, value_at_age
 from econsim.tax import USParams, bracket_tax, local_rates, parse_brackets, us_expat_tax
 
 US = USParams(
@@ -17,23 +19,23 @@ US = USParams(
     brackets_single=parse_brackets(
         "10:0;12:12400;22:50400;24:105700;32:201775;35:256225;37:640600"
     ),
-    std_mfj=32200,
-    std_single=16100,
+    standard_deduction_mfj=32200,
+    standard_deduction_single=16100,
     ctc=2200,
     ctc_refundable=1700,
     feie=132900,
     housing_base=21264,
     housing_limit=39870,
     fica_rate=0.0765,
-    ss_wage_base=184500,
+    social_security_wage_base=184500,
 )
 
 
-def S(v, unit="", year=2026):
-    return Sourced(v, unit, "test", year)
+def sourced(value, unit="", year=2026):
+    return Sourced(value, unit, "test", year)
 
 
-def country(**kw) -> CountryData:
+def country(**options) -> CountryData:
     base = dict(
         iso3="TST",
         name="Testland",
@@ -44,41 +46,41 @@ def country(**kw) -> CountryData:
             "p25": [(25, 24000.0), (55, 34000.0)],
             "p75": [(25, 38000.0), (55, 60000.0)],
         },
-        earnings_src=S(float("nan")),
+        earnings_source=sourced(float("nan")),
         tax_points=[
             TaxPoint(0.5, 0.05, 0.15),
             TaxPoint(1.0, 0.15, 0.15),
             TaxPoint(1.67, 0.25, 0.12),
         ],
-        avg_wage=S(40000.0),
+        average_wage=sourced(40000.0),
         marginal_rate_top=0.45,
-        tax_src=S(float("nan")),
-        child_benefit_per_child=S(2000.0),
-        budget={"groceries": S(600.0), "other": S(1400.0)},
-        rent=S(1000.0),
+        tax_source=sourced(float("nan")),
+        child_benefit_per_child=sourced(2000.0),
+        budget={"groceries": sourced(600.0), "other": sourced(1400.0)},
+        rent=sourced(1000.0),
         rent_factor_per_child=[1.1, 1.2],
-        rent_factor_src=S(1.1),
-        home_price=S(300000.0),
-        down_payment_pct=S(20.0),
-        transfer_tax_pct=S(3.0),
-        mortgage_rate=S(4.0),
-        wedding_cost=S(15000.0),
-        child_extra_spending=S(400.0),
-        childcare_per_child=S(6000.0),
-        emergency_expense_size=S(1000.0),
-        nrr={2: S(80.0), 6: S(70.0), 12: S(60.0), 24: S(50.0)},
-        unemployment_rate=S(6.0),
-        inflation_hist=S(2.5),
-        real_wage_growth_hist=S(0.8),
-        lcu_per_usd=S(0.9),
-        lcu_per_intl=S(0.7),
+        rent_factor_source=sourced(1.1),
+        home_price=sourced(300000.0),
+        down_payment_pct=sourced(20.0),
+        transfer_tax_pct=sourced(3.0),
+        mortgage_rate=sourced(4.0),
+        wedding_cost=sourced(15000.0),
+        child_extra_spending=sourced(400.0),
+        childcare_per_child=sourced(6000.0),
+        emergency_expense_size=sourced(1000.0),
+        nrr={2: sourced(80.0), 6: sourced(70.0), 12: sourced(60.0), 24: sourced(50.0)},
+        unemployment_rate=sourced(6.0),
+        past_inflation=sourced(2.5),
+        past_real_wage_growth=sourced(0.8),
+        lcu_per_usd=sourced(0.9),
+        lcu_per_intl=sourced(0.7),
         totalization=True,
     )
-    base.update(kw)
+    base.update(options)
     return CountryData(**base)
 
 
-def plan(**kw) -> Plan:
+def plan(**options) -> Plan:
     base = dict(
         country="TST",
         earners=(Earner(28), Earner(27)),
@@ -96,7 +98,7 @@ def plan(**kw) -> Plan:
         car_elasticity=0.0,
         budget_elasticity=0.8,
     )
-    base.update(kw)
+    base.update(options)
     return Plan(**base)
 
 
@@ -108,67 +110,67 @@ def test_bracket_tax_mfj_2026():
 
 
 def test_local_rates_interpolate_and_extrapolate():
-    pts = country().tax_points
-    it, ssc = local_rates(40000, 40000, pts, 0.45)
+    points = country().tax_points
+    it, ssc = local_rates(40000, 40000, points, 0.45)
     assert it == pytest.approx(6000) and ssc == pytest.approx(6000)
-    it2, _ = local_rates(48000, 40000, pts, 0.45)  # 1.2 AW: between 1.0 and 1.67
+    it2, _ = local_rates(48000, 40000, points, 0.45)  # 1.2 AW: between 1.0 and 1.67
     assert 0.15 < it2 / 48000 < 0.25
-    it3, ssc3 = local_rates(100000, 40000, pts, 0.45)  # above the top point
-    g_top = 1.67 * 40000
-    assert it3 + ssc3 == pytest.approx(g_top * 0.37 + 0.45 * (100000 - g_top))
+    it3, ssc3 = local_rates(100000, 40000, points, 0.45)  # above the top point
+    top_gross = 1.67 * 40000
+    assert it3 + ssc3 == pytest.approx(top_gross * 0.37 + 0.45 * (100000 - top_gross))
 
 
 def test_feie_wipes_out_us_tax_for_median_earners():
-    r = us_expat_tax([60000, 50000], [9000, 7000], True, 0, 0, US)
-    assert r.residual == pytest.approx(0) and r.method == "FEIE+FTC"
+    result = us_expat_tax([60000, 50000], [9000, 7000], True, 0, 0, US)
+    assert result.residual == pytest.approx(0) and result.method == "FEIE+FTC"
 
 
 def test_low_tax_country_leaves_residual_us_tax_above_feie():
     # 200k each, almost no local tax -> income above the FEIE is taxed at stacked rates
-    r = us_expat_tax([200000, 200000], [1000, 1000], True, 0, 0, US)
-    assert r.residual > 20000
+    result = us_expat_tax([200000, 200000], [1000, 1000], True, 0, 0, US)
+    assert result.residual > 20000
 
 
 def test_high_tax_country_ftc_covers_everything():
-    r = us_expat_tax([200000, 200000], [80000, 80000], True, 0, 0, US)
-    assert r.residual <= 0
+    result = us_expat_tax([200000, 200000], [80000, 80000], True, 0, 0, US)
+    assert result.residual <= 0
 
 
 def test_ftc_route_can_refund_child_credit():
     # a high-tax country: FTC route gives refundable CTC -> negative residual chosen
-    r = us_expat_tax([40000, 0], [10000, 0], True, 2, 0, US)
-    assert r.method == "FTC" and r.residual < 0
+    result = us_expat_tax([40000, 0], [10000, 0], True, 2, 0, US)
+    assert result.method == "FTC" and result.residual < 0
 
 
 # ------------------------------------------------------------------ engine
 def test_profile_interpolation_flat_outside():
-    pts = [(25, 10.0), (35, 20.0)]
-    assert interp_profile(pts, 30) == 15 and interp_profile(pts, 20) == 10
-    assert interp_profile(pts, 60) == 20
+    points = [(25, 10.0), (35, 20.0)]
+    assert value_at_age(points, 30) == 15 and value_at_age(points, 20) == 10
+    assert value_at_age(points, 60) == 20
 
 
 def test_nrr_buckets():
     nrr = {2: 80, 6: 70, 12: 60, 24: 50}
-    assert nrr_for_month(nrr, 1) == 0.8 and nrr_for_month(nrr, 3) == 0.7
-    assert nrr_for_month(nrr, 13) == 0.5 and nrr_for_month(nrr, 40) == 0.5
+    assert replacement_rate_in_month(nrr, 1) == 0.8 and replacement_rate_in_month(nrr, 3) == 0.7
+    assert replacement_rate_in_month(nrr, 13) == 0.5 and replacement_rate_in_month(nrr, 40) == 0.5
 
 
 def test_baseline_accounting_identity():
-    r = simulate(plan(), country())
-    d = r.years
-    assert len(d) == 60 - 28 + 1
-    assert (d["saving"] - (d["net_income"] - d["expenses_total"])).abs().max() < 1e-6
+    result = simulate(plan(), country())
+    years = result.years
+    assert len(years) == 60 - 28 + 1
+    assert (years["saving"] - (years["net_income"] - years["expenses_total"])).abs().max() < 1e-6
     # net worth = liquid when renting
-    assert (d["net_worth"] - d["liquid"]).abs().max() < 1e-6
-    assert d["liquid"].iloc[-1] > 0
+    assert (years["net_worth"] - years["liquid"]).abs().max() < 1e-6
+    assert years["liquid"].iloc[-1] > 0
 
 
 def test_real_display_removes_inflation():
-    r = simulate(plan(real_wage_growth=0.0), country())
-    real = to_display(r, country(), real=True)
+    result = simulate(plan(real_wage_growth=0.0), country())
+    real = to_display(result, country(), real=True)
     # with zero real growth, a new lease costs the same in real terms every year
     assert real["rent_market"].iloc[0] == pytest.approx(real["rent_market"].iloc[10])
-    nominal = to_display(r, country(), real=False)
+    nominal = to_display(result, country(), real=False)
     assert nominal["rent_market"].iloc[10] == pytest.approx(
         nominal["rent_market"].iloc[0] * 1.02**10
     )
@@ -176,10 +178,10 @@ def test_real_display_removes_inflation():
 
 
 def test_currency_conversion():
-    cd = country()
-    r = simulate(plan(), cd)
-    usd = to_display(r, cd, real=False, currency="USD")
-    assert usd["gross"].iloc[0] == pytest.approx(r.years["gross"].iloc[0] / 0.9)
+    country_data = country()
+    result = simulate(plan(), country_data)
+    usd = to_display(result, country_data, real=False, currency="USD")
+    assert usd["gross"].iloc[0] == pytest.approx(result.years["gross"].iloc[0] / 0.9)
 
 
 def test_children_add_costs_and_benefits():
@@ -194,83 +196,83 @@ def test_children_add_costs_and_benefits():
 
 
 def test_wedding_is_one_off():
-    r = simulate(plan(marriage_age=30), country())
-    d = r.years
+    result = simulate(plan(marriage_age=30), country())
+    years = result.years
     # prices x living standards (real wage growth 1%): weddings get richer too
-    assert d["oneoff:wedding"].iloc[2] == pytest.approx(15000 * 1.02**2 * 1.01**2)
-    assert d["oneoff:wedding"].drop(index=2).sum() == 0
-    assert any(e["event"] == "Marriage" for e in r.events)
+    assert years["oneoff:wedding"].iloc[2] == pytest.approx(15000 * 1.02**2 * 1.01**2)
+    assert years["oneoff:wedding"].drop(index=2).sum() == 0
+    assert any(e["event"] == "Marriage" for e in result.events)
 
 
 def test_house_purchase_and_mortgage_amortisation():
-    r = simulate(
+    result = simulate(
         plan(buy_house_age=33, starting_savings=150000, home_real_appreciation=0.5), country()
     )
-    d = r.years
+    years = result.years
     t = 33 - 28
-    assert d["owned"].iloc[t] and not d["owned"].iloc[t - 1]
-    assert d["rent"].iloc[t] == 0
-    assert d["mortgage_balance"].iloc[t] < 300000 * 1.02**t * 1.005**t * 0.8
+    assert years["owned"].iloc[t] and not years["owned"].iloc[t - 1]
+    assert years["rent"].iloc[t] == 0
+    assert years["mortgage_balance"].iloc[t] < 300000 * 1.02**t * 1.005**t * 0.8
     # 25-year mortgage is paid off by the end of term
-    assert d["mortgage_balance"].iloc[t + 25] == pytest.approx(0, abs=1)
-    assert d["home_equity"].iloc[-1] > 0
+    assert years["mortgage_balance"].iloc[t + 25] == pytest.approx(0, abs=1)
+    assert years["home_equity"].iloc[-1] > 0
 
 
 def test_house_purchase_delayed_when_unaffordable():
-    r = simulate(plan(buy_house_age=29, starting_savings=0), country())
-    ev = [e for e in r.events if e["event"] == "House purchase"]
-    assert not ev or ev[0]["age"] > 29
-    assert any("delayed" in w or "never" in w for w in r.warnings)
+    result = simulate(plan(buy_house_age=29, starting_savings=0), country())
+    purchases = [e for e in result.events if e["event"] == "House purchase"]
+    assert not purchases or purchases[0]["age"] > 29
+    assert any("delayed" in warning or "never" in warning for warning in result.warnings)
 
 
 def test_job_loss_reduces_income_by_nrr():
     base = simulate(plan(), country()).years
-    jl = simulate(plan(job_loss=JobLoss(earner=0, age=35, months=6)), country()).years
+    job_loss_years = simulate(plan(job_loss=JobLoss(earner=0, age=35, months=6)), country()).years
     t = 35 - 28
-    lost = base["net_income"].iloc[t] - jl["net_income"].iloc[t]
+    lost = base["net_income"].iloc[t] - job_loss_years["net_income"].iloc[t]
     normal_month = base["net_income"].iloc[t] / 12
     # months 1-2 at 80%, 3-6 at 70% -> lose 2*0.2 + 4*0.3 = 1.6 months of net income
     assert lost == pytest.approx(1.6 * normal_month, rel=0.02)
-    assert jl["unemployment_months"].iloc[t] == 6
+    assert job_loss_years["unemployment_months"].iloc[t] == 6
 
 
 def test_us_layer_only_abroad_and_zero_for_median_couple():
-    cd = country()
-    r = simulate(plan(us_citizens=True), cd, US)
-    assert r.years["us_tax"].abs().max() < 1  # FEIE covers median earnings
-    r_us = simulate(plan(us_citizens=True), replace(cd, iso3="USA"), US)
-    assert (r_us.years["us_tax"] == 0).all()
+    country_data = country()
+    result = simulate(plan(us_citizens=True), country_data, US)
+    assert result.years["us_tax"].abs().max() < 1  # FEIE covers median earnings
+    result_us = simulate(plan(us_citizens=True), replace(country_data, iso3="USA"), US)
+    assert (result_us.years["us_tax"] == 0).all()
 
 
 def test_percentile_ordering():
-    lo = simulate(plan(earners=(Earner(28, "p25"), Earner(27, "p25"))), country()).years
-    hi = simulate(plan(earners=(Earner(28, "p75"), Earner(27, "p75"))), country()).years
-    assert hi["gross"].iloc[0] > lo["gross"].iloc[0]
-    assert hi["liquid"].iloc[-1] > lo["liquid"].iloc[-1]
+    lower = simulate(plan(earners=(Earner(28, "p25"), Earner(27, "p25"))), country()).years
+    higher = simulate(plan(earners=(Earner(28, "p75"), Earner(27, "p75"))), country()).years
+    assert higher["gross"].iloc[0] > lower["gross"].iloc[0]
+    assert higher["liquid"].iloc[-1] > lower["liquid"].iloc[-1]
 
 
 def test_retirement_stops_earnings():
-    d = simulate(plan(horizon_age=70, retirement_age=65), country()).years
-    assert d.loc[d["age1"] >= 65, "gross1"].sum() == 0
-    assert not math.isnan(d["net_worth"].iloc[-1])
+    years = simulate(plan(horizon_age=70, retirement_age=65), country()).years
+    assert years.loc[years["age1"] >= 65, "gross1"].sum() == 0
+    assert not math.isnan(years["net_worth"].iloc[-1])
 
 
 def test_high_tax_country_child_credit_becomes_refund():
     # FTC wipes out US tax first, so the child credit is unused and refundable (ACTC)
-    r = us_expat_tax([90000, 60000], [25000, 15000], True, 2, 0, US)
-    assert r.method == "FTC" and r.residual == pytest.approx(-2 * 1700)
+    result = us_expat_tax([90000, 60000], [25000, 15000], True, 2, 0, US)
+    assert result.method == "FTC" and result.residual == pytest.approx(-2 * 1700)
 
 
 def test_feie_route_gets_no_refundable_child_credit():
-    r = us_expat_tax([50000, 0], [0, 0], True, 1, 0, US)
-    assert r.feie_residual >= 0
+    result = us_expat_tax([50000, 0], [0, 0], True, 1, 0, US)
+    assert result.feie_residual >= 0
 
 
 def test_payment_to_income_cap_blocks_unaffordable_house():
-    cd = country(home_price=S(30_000_000.0))
-    r = simulate(plan(buy_house_age=30, starting_savings=2_000_000), cd)
-    assert not r.years["owned"].any()
-    assert any("payment" in w for w in r.warnings)
+    country_data = country(home_price=sourced(30_000_000.0))
+    result = simulate(plan(buy_house_age=30, starting_savings=2_000_000), country_data)
+    assert not result.years["owned"].any()
+    assert any("payment" in warning for warning in result.warnings)
 
 
 def test_protect_savings_cuts_extras_before_using_savings():
@@ -278,115 +280,134 @@ def test_protect_savings_cuts_extras_before_using_savings():
     year; the default keeps spending and draws on savings (it only cuts once they run
     out)."""
     base = dict(job_loss=JobLoss(earner=0, age=33, months=12), starting_savings=60000.0)
-    c = country(
+    country_data = country(
         budget={
-            "groceries": S(600.0),
-            "recreation": S(500.0),
-            "restaurants_hotels": S(400.0),
-            "other": S(900.0),
+            "groceries": sourced(600.0),
+            "recreation": sourced(500.0),
+            "restaurants_hotels": sourced(400.0),
+            "other": sourced(900.0),
         }
     )
-    a = simulate(plan(**base), c).years.set_index("age1")
-    b = simulate(plan(protect_savings=True, **base), c).years.set_index("age1")
-    assert a.loc[33, "spending_squeeze"] == 0
-    assert b.loc[33, "spending_squeeze"] > 0
-    assert b.loc[33, "liquid"] > a.loc[33, "liquid"]
+    before = simulate(plan(**base), country_data).years.set_index("age1")
+    after = simulate(plan(protect_savings=True, **base), country_data).years.set_index("age1")
+    assert before.loc[33, "spending_squeeze"] == 0
+    assert after.loc[33, "spending_squeeze"] > 0
+    assert after.loc[33, "liquid"] > before.loc[33, "liquid"]
     # no difference in years when income covers the bills
-    assert a.loc[30, "expenses_recurring"] == pytest.approx(b.loc[30, "expenses_recurring"])
+    assert before.loc[30, "expenses_recurring"] == pytest.approx(
+        after.loc[30, "expenses_recurring"]
+    )
 
 
 def test_budget_constraint_off_shows_planned_spending():
     """Calibration fits what households plan to spend: without the cuts, a household
     that overspends runs into debt rather than having its spending cut."""
-    on = simulate(plan(spending_level=1.8), country()).years
+    with_it = simulate(plan(spending_level=1.8), country()).years
     off = simulate(plan(spending_level=1.8, budget_constraint=False), country()).years
-    assert on["spending_squeeze"].sum() > 0
+    assert with_it["spending_squeeze"].sum() > 0
     assert off["spending_squeeze"].sum() == 0
-    assert off["liquid"].min() < on["liquid"].min()
+    assert off["liquid"].min() < with_it["liquid"].min()
 
 
 # ------------------------------------------------------------------ renting
 def test_rent_stays_unless_the_household_moves():
     from econsim.assumptions import RENTER_MOVES, TENURE_DISCOUNT
 
-    d = simulate(plan(real_wage_growth=0.0, rent=1200.0), country()).years
-    assert d["rent"].iloc[0] == pytest.approx(1200 * 12)  # your rent is your rent now
-    m = next(r for lim, r in RENTER_MOVES if 29 < lim)  # partner 1 is 29 in year 1
-    g = d["price_factor"].iloc[1] / d["price_factor"].iloc[0]  # market rents: prices
-    stay = 1200 * 12 * g * (1 - TENURE_DISCOUNT)
-    new = 1200 * 12 * g  # a new lease: the market (default rents are new leases)
-    assert d["rent_market"].iloc[1] == pytest.approx(new)
-    assert d["rent"].iloc[1] == pytest.approx((1 - m) * stay + m * new)
+    years = simulate(plan(real_wage_growth=0.0, rent=1200.0), country()).years
+    assert years["rent"].iloc[0] == pytest.approx(1200 * 12)  # your rent is your rent now
+    move_share = next(
+        rate for age_limit, rate in RENTER_MOVES if 29 < age_limit
+    )  # partner 1 is 29 in year 1
+    growth = years["price_factor"].iloc[1] / years["price_factor"].iloc[0]  # market rents: prices
+    stay = 1200 * 12 * growth * (1 - TENURE_DISCOUNT)
+    new = 1200 * 12 * growth  # a new lease: the market (default rents are new leases)
+    assert years["rent_market"].iloc[1] == pytest.approx(new)
+    assert years["rent"].iloc[1] == pytest.approx((1 - move_share) * stay + move_share * new)
     # no jumps: never more than a new lease, and rising slowly toward it
-    r = d["rent"] / d["price_factor"]
-    assert (r.diff().dropna() < 0.02 * 1200 * 12).all()
-    assert (d["rent"] <= d["rent_market"] + 1e-6).all()
+    result = years["rent"] / years["price_factor"]
+    assert (result.diff().dropna() < 0.02 * 1200 * 12).all()
+    assert (years["rent"] <= years["rent_market"] + 1e-6).all()
 
 
 def test_rent_follows_income_with_the_measured_elasticity():
     from econsim.assumptions import RENT_ELASTICITY
 
-    cd = country(budget_ref_income=S(40000.0))  # the survey couple's income
-    lo = simulate(plan(housing_elasticity=None), cd).years
-    hi = simulate(
+    country_data = country(survey_income=sourced(40000.0))  # the survey couple's income
+    lower = simulate(plan(housing_elasticity=None), country_data).years
+    higher = simulate(
         plan(
             housing_elasticity=None, earners=(Earner(28, pay_now=6000), Earner(27, pay_now=6000))
         ),
-        cd,
+        country_data,
     ).years
-    inc = hi["net_income"].iloc[0] / lo["net_income"].iloc[0]
-    assert inc > 1.3
-    ratio = hi["rent"].iloc[0] / lo["rent"].iloc[0]
-    assert ratio == pytest.approx(inc**RENT_ELASTICITY, rel=0.15)  # not inc^0.75
+    income_ratio = higher["net_income"].iloc[0] / lower["net_income"].iloc[0]
+    assert income_ratio > 1.3
+    ratio = higher["rent"].iloc[0] / lower["rent"].iloc[0]
+    assert ratio == pytest.approx(income_ratio**RENT_ELASTICITY, rel=0.15)  # not inc^0.75
 
 
 def test_children_raise_the_rent_gradually():
-    cd = country()
-    d = simulate(plan(child_ages=(32, None), rent=1000.0), cd).years
-    r = d["rent"] / d["price_factor"]
+    country_data = country()
+    years = simulate(plan(child_ages=(32, None), rent=1000.0), country_data).years
+    result = years["rent"] / years["price_factor"]
     t = 4  # partner 1 is 32
-    mk = d["rent_market"]
-    jump = (mk.iloc[t] / mk.iloc[t - 1]) / (mk.iloc[t - 1] / mk.iloc[t - 2])  # vs the trend
-    assert jump == pytest.approx(cd.rent_factor_per_child[0])
-    assert r.iloc[t] / r.iloc[t - 1] < 1.04  # only the households that move pay more
+    market = years["rent_market"]
+    jump = (market.iloc[t] / market.iloc[t - 1]) / (
+        market.iloc[t - 1] / market.iloc[t - 2]
+    )  # vs the trend
+    assert jump == pytest.approx(country_data.rent_factor_per_child[0])
+    assert result.iloc[t] / result.iloc[t - 1] < 1.04  # only the households that move pay more
 
 
 def test_unaffordable_rent_means_moving_somewhere_cheaper():
     from econsim.assumptions import RENT_BURDEN_MAX, TENURE_DISCOUNT
 
     # a high rent; at retirement income falls and a cheaper place is found
-    cd = country(budget_ref_income=S(40000.0))
-    p = plan(
+    country_data = country(survey_income=sourced(40000.0))
+    custom_plan = plan(
         earners=(Earner(60), Earner(60)),
         horizon_age=70,
         retirement_age=65,
         housing_elasticity=0.4,
         rent=3000.0,
     )
-    d = simulate(p, cd).years
+    years = simulate(custom_plan, country_data).years
     moved = 0
-    for t in range(1, len(d)):
-        g = d["rent_market"].iloc[t] / d["rent_market"].iloc[t - 1]
-        stay = d["rent"].iloc[t - 1] * (d["price_factor"].iloc[t] / d["price_factor"].iloc[t - 1])
+    for t in range(1, len(years)):
+        growth = years["rent_market"].iloc[t] / years["rent_market"].iloc[t - 1]
+        stay = years["rent"].iloc[t - 1] * (
+            years["price_factor"].iloc[t] / years["price_factor"].iloc[t - 1]
+        )
         stay *= 1.01 * (1 - TENURE_DISCOUNT)  # market rents: prices x real wages (1%)
-        cheaper = d["rent_market"].iloc[t] < stay
-        if cheaper and stay > RENT_BURDEN_MAX * d["net_income"].iloc[t] and g < 1:
-            assert d["rent"].iloc[t] == pytest.approx(d["rent_market"].iloc[t], rel=1e-3)
+        cheaper = years["rent_market"].iloc[t] < stay
+        if cheaper and stay > RENT_BURDEN_MAX * years["net_income"].iloc[t] and growth < 1:
+            assert years["rent"].iloc[t] == pytest.approx(years["rent_market"].iloc[t], rel=1e-3)
             moved += 1
     assert moved
 
 
 def test_renting_differs_by_country():
-    from econsim import params as P
+    from econsim import params
 
-    de, us = P.renting("DEU"), P.renting("USA")
-    assert de is not None and us is not None
-    assert us[0].value == pytest.approx(0.4) and us[1] == 1.0
-    assert 0.1 < de[0].value < 0.8 and 0.05 < de[1] < 2.0  # measured, not the US
-    assert all(P.renting(i) is not None for i in ("FRA", "GBR", "SWE", "CAN", "LIE"))
+    germany, us_values = params.renting("DEU"), params.renting("USA")
+    assert germany is not None and us_values is not None
+    assert us_values.elasticity.value == pytest.approx(0.4) and us_values.mover_scale == 1.0
+    assert us_values.tenure_discount.value == pytest.approx(TENURE_DISCOUNT)
+    assert us_values.child_factors.value == pytest.approx(RENT_CHILD_FACTOR)
+    # measured, not the US
+    assert 0.1 < germany.elasticity.value < 0.8 and 0.05 < germany.mover_scale < 2.0
+    assert 0.002 < germany.tenure_discount.value < TENURE_DISCOUNT
+    for iso3 in ("FRA", "GBR", "SWE", "CAN", "LIE", "ROU"):
+        rules = params.renting(iso3)
+        assert rules is not None and 0.0 < rules.tenure_discount.value < 0.03, iso3
+        one_child, two_children = rules.child_factors.value
+        assert 1.0 <= one_child <= two_children < 1.5, iso3  # market tenants need more room
+    store_country = DataStore().country("DEU")
+    assert store_country.tenure_discount == pytest.approx(germany.tenure_discount.value)
+    assert store_country.rent_factor_per_child == pytest.approx(list(germany.child_factors.value))
     # fewer moves: the rent stays closer to what you pay now
-    cd = country()
-    slow = simulate(plan(rent=1000.0), replace(cd, renter_moves=0.2)).years
-    fast = simulate(plan(rent=1000.0), replace(cd, renter_moves=1.0)).years
-    gap = lambda d: (d["rent_market"] - d["rent"]).iloc[5]  # noqa: E731
+    country_data = country()
+    slow = simulate(plan(rent=1000.0), replace(country_data, renter_moves=0.2)).years
+    fast = simulate(plan(rent=1000.0), replace(country_data, renter_moves=1.0)).years
+    gap = lambda years: (years["rent_market"] - years["rent"]).iloc[5]  # noqa: E731
     assert gap(slow) != gap(fast)

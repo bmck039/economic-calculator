@@ -10,7 +10,15 @@ from datetime import datetime
 
 import pandas as pd
 
-from econdata.clients import EU_GEOS, _annual, col_like, eurostat, fred, statcan, statcan_dims
+from econdata.clients import (
+    EU_EUROSTAT_CODES,
+    _annual,
+    column_like,
+    eurostat,
+    fred,
+    statcan,
+    statcan_dimensions,
+)
 from econdata.config import NOTES
 from econdata.fetch import CachedFetcher, FetchError, is_json, is_zip
 from econdata.sources.income import ONS, ons_edition_files, ons_editions
@@ -66,36 +74,36 @@ LEVEL2 = [
 ]
 
 
-HH_COUPLE = [
+HOUSEHOLD_COUPLE = [
     r"two adults younger than 65",
     r"^two adults$",
     r"two adults(?!.*child)(?!.*65 years or over)",
 ]
 
 
-HH_1CHILD = [r"two adults (?:with|and) one dependent child"]
+HOUSEHOLD_ONE_CHILD = [r"two adults (?:with|and) one dependent child"]
 
 
-HH_ANYCHILD = [r"^two adults with dependent children$"]
+HOUSEHOLD_ANY_CHILDREN = [r"^two adults with dependent children$"]
 
 
-HBS_AVG_CHILDREN = 1.7  # approx. EU mean children in 2-adult households with children
+HBS_AVERAGE_CHILDREN = 1.7  # approx. EU mean children in 2-adult households with children
 
 
-SHS_AVG_CHILDREN = 1.8  # approx. Canada, couples with children
+SHS_AVERAGE_CHILDREN = 1.8  # approx. Canada, couples with children
 
 
-CE_AVG_CHILDREN = 1.9  # BLS CE: married couple with children (~1.9 children)
+CE_AVERAGE_CHILDREN = 1.9  # BLS CE: married couple with children (~1.9 children)
 
 
-HH_EXCLUDE = r"at least one aged 65|65 years or over"
+HOUSEHOLD_EXCLUDE = r"at least one aged 65|65 years or over"
 
 
-def _hbs(f: CachedFetcher, code: str, since: int | None) -> pd.DataFrame:
-    return eurostat(f, code, since=since, geo=EU_GEOS)
+def _hbs(fetcher: CachedFetcher, code: str, since: int | None) -> pd.DataFrame:
+    return eurostat(fetcher, code, since=since, countries=EU_EUROSTAT_CODES)
 
 
-def spending_eu_hbs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def spending_eu_hbs(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Raw HBS tables; the couple budget is assembled in derive_couple_budget()."""
     parts = []
     for code, kind in [
@@ -106,12 +114,16 @@ def spending_eu_hbs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
         ("hbs_exp_t121", "level_by_coicop"),
     ]:
         try:
-            df = _hbs(f, code, since)
+            df = _hbs(fetcher, code, since)
         except FetchError as e:
             log.warning("HBS %s skipped: %s", code, e)
             continue
-        hh_col = col_like(df, "hhtyp", "hhcomp")
-        hh_col = hh_col if hh_col and not hh_col.endswith("_label") else None
+        household_column = column_like(df, "hhtyp", "hhcomp")
+        household_column = (
+            household_column
+            if household_column and not household_column.endswith("_label")
+            else None
+        )
         out = pd.DataFrame(
             {
                 "iso3": df["iso3"],
@@ -119,10 +131,12 @@ def spending_eu_hbs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
                 "value": df["value"],
                 "statistic": kind,
                 "category": df["coicop"] if "coicop" in df else "TOTAL",
-                "household_type": df[hh_col + "_label"] if hh_col else "all households",
+                "household_type": df[household_column + "_label"]
+                if household_column
+                else "all households",
                 "area_type": df["deg_urb_label"] if "deg_urb" in df else "all areas",
                 "unit": df["unit"] if "unit" in df else "",
-                "series": code + (":" + df[hh_col] if hh_col else ""),
+                "series": code + (":" + df[household_column] if household_column else ""),
             }
         )
         parts.append(out)
@@ -197,50 +211,59 @@ US_CPI_PARTS = {
 }
 
 
-BLS_V1 = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
+BLS_API = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
 
 
-def bls_series(f: CachedFetcher, sid: str, first: int = 1995) -> pd.DataFrame:
+def bls_series(fetcher: CachedFetcher, series_id: str, first: int = 1995) -> pd.DataFrame:
     """A BLS series (public API v1, no key: 10 years per request) as date/value."""
     rows = []
     last = datetime.now().year
-    for y0 in range(first, last + 1, 10):
-        js = json.loads(
-            f.get(
-                BLS_V1,
-                label=f"bls:{sid}:{y0}",
+    for year_from in range(first, last + 1, 10):
+        document = json.loads(
+            fetcher.get(
+                BLS_API,
+                label=f"bls:{series_id}:{year_from}",
                 validate=is_json,
                 timeout=60,
                 method="POST",
                 json_body={
-                    "seriesid": [sid],
-                    "startyear": str(y0),
-                    "endyear": str(min(y0 + 9, last)),
+                    "seriesid": [series_id],
+                    "startyear": str(year_from),
+                    "endyear": str(min(year_from + 9, last)),
                 },
             )
         )
-        if js.get("status") != "REQUEST_SUCCEEDED":
-            raise FetchError(f"BLS {sid}: {js.get('message')}")
-        for ser in js["Results"]["series"]:
-            for d in ser["data"]:
-                if str(d["period"]).startswith("M") and d["period"] != "M13":
-                    rows.append({"date": f"{d['year']}-{d['period'][1:]}-01", "value": d["value"]})
+        if document.get("status") != "REQUEST_SUCCEEDED":
+            raise FetchError(f"BLS {series_id}: {document.get('message')}")
+        for series in document["Results"]["series"]:
+            for point in series["data"]:
+                if str(point["period"]).startswith("M") and point["period"] != "M13":
+                    rows.append(
+                        {
+                            "date": f"{point['year']}-{point['period'][1:]}-01",
+                            "value": point["value"],
+                        }
+                    )
     if not rows:
-        raise FetchError(f"BLS {sid}: no data")
+        raise FetchError(f"BLS {series_id}: no data")
     return pd.DataFrame(rows).drop_duplicates("date").sort_values("date")
 
 
-def cpi_series(f: CachedFetcher, sid: str) -> pd.DataFrame:
-    return bls_series(f, sid[4:]) if sid.startswith("BLS:") else fred(f, sid)
+def cpi_series(fetcher: CachedFetcher, series_id: str) -> pd.DataFrame:
+    return (
+        bls_series(fetcher, series_id[4:])
+        if series_id.startswith("BLS:")
+        else fred(fetcher, series_id)
+    )
 
 
-def hicp_eurostat(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def hicp_eurostat(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = eurostat(
-        f,
+        fetcher,
         "prc_hicp_aind",
         optional={"unit": ["INX_A_AVG"], "coicop": HICP_CODES},
         since=since,
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
     df = df[df["unit"] == "INX_A_AVG"] if "unit" in df else df
     out = pd.DataFrame(
@@ -263,25 +286,25 @@ def hicp_eurostat(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def prices_us_cpi_parts(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def prices_us_cpi_parts(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """US CPI by component (annual averages of complete years), to see which costs have
     been rising faster than prices in general."""
     parts = []
-    for key, sid in US_CPI_PARTS.items():
+    for key, series_id in US_CPI_PARTS.items():
         try:
-            d = cpi_series(f, sid)
+            monthly = cpi_series(fetcher, series_id)
         except FetchError as e:
-            log.warning("FRED %s skipped: %s", sid, e)
+            log.warning("FRED %s skipped: %s", series_id, e)
             continue
-        a = _annual(d)  # complete years (one missing month filled)
+        annual = _annual(monthly)  # complete years (one missing month filled)
         parts.append(
             pd.DataFrame(
                 {
                     "iso3": "USA",
-                    "period": a.index.astype(str),
-                    "value": a.values,
+                    "period": annual.index.astype(str),
+                    "value": annual.values,
                     "category": key,
-                    "series": f"FRED {sid}",
+                    "series": f"FRED {series_id}",
                 }
             )
         )
@@ -299,13 +322,13 @@ def prices_us_cpi_parts(f: CachedFetcher, since: int | None) -> pd.DataFrame:
 
 # BLS relative importance of CPI-U components, December 2024 (shares of all items):
 # shelter 35.4 = owners' equivalent rent 26.2 + rent 7.6 + lodging away 1.4 + insurance
-HCI_W = {"ex_shelter": 0.646, "rent": 0.090, "owners": 0.264}
+HCI_WEIGHTS = {"ex_shelter": 0.646, "rent": 0.090, "owners": 0.264}
 
 
 HCI_RATE_YEARS = 7  # existing loans: the 30-year rate averaged over this many years
 
 
-def household_cost_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def household_cost_us(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """What US households pay, not what the CPI's housing concept says: the CPI less
     shelter, renters' rents, and for owners what owning costs in interest - home prices x
     mortgage rates (instead of the CPI's imputed 'owners' equivalent rent'; as the UK's
@@ -313,48 +336,52 @@ def household_cost_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     Money is Part of the Cost of Living'). Existing loans carry the 30-year rate averaged
     over 7 years (most owners locked in or refinanced earlier). Weights: BLS relative
     importance, Dec 2024. Rows: 12-month, 5- and 10-year rates of this index and the CPI."""
-    rd = {}
-    for k, sid in (
+    monthly = {}
+    for k, series_id in (
         ("cpi", "CPIAUCSL"),
         ("ex_shelter", "CUSR0000SA0L2"),
         ("rent", "CUSR0000SEHA"),
         ("hpi", "CSUSHPISA"),
         ("m", "MORTGAGE30US"),
     ):
-        d = fred(f, sid)
+        series = fred(fetcher, series_id)
         x = pd.Series(
-            pd.to_numeric(d["value"], errors="coerce").to_numpy(), index=pd.to_datetime(d["date"])
+            pd.to_numeric(series["value"], errors="coerce").to_numpy(),
+            index=pd.to_datetime(series["date"]),
         ).dropna()
-        rd[k] = x.resample("MS").mean()
-    d = pd.concat(rd, axis=1, sort=True)
-    d[["cpi", "ex_shelter", "rent"]] = d[["cpi", "ex_shelter", "rent"]].interpolate(
+        monthly[k] = x.resample("MS").mean()
+    series = pd.concat(monthly, axis=1, sort=True)
+    series[["cpi", "ex_shelter", "rent"]] = series[["cpi", "ex_shelter", "rent"]].interpolate(
         limit=2, limit_area="inside"
     )  # October 2025: not collected (shutdown)
-    d["m_stock"] = d["m"].rolling(12 * HCI_RATE_YEARS, min_periods=12 * 5).mean()
-    d["owners"] = d["hpi"] * d["m_stock"]
-    d = d.dropna(subset=["cpi", "ex_shelter", "rent", "owners"])
-    if len(d) < 12 * 11:
+    series["m_stock"] = series["m"].rolling(12 * HCI_RATE_YEARS, min_periods=12 * 5).mean()
+    series["owners"] = series["hpi"] * series["m_stock"]
+    series = series.dropna(subset=["cpi", "ex_shelter", "rent", "owners"])
+    if len(series) < 12 * 11:
         raise FetchError("household cost index: too little overlapping history")
-    last = d.index[-1]
+    last = series.index[-1]
 
     def growth(k: str, months: int) -> float:
-        return float(d[k].iloc[-1] / d[k].iloc[-1 - months])
+        return float(series[k].iloc[-1] / series[k].iloc[-1 - months])
 
     rows = []
-    for n, lab in ((1, "12m"), (5, "5y"), (10, "10y")):
+    for n, label in ((1, "12m"), (5, "5y"), (10, "10y")):
         # chained yearly (same month), the weights reset each year
         hci = cpi = 1.0
         for j in range(n):
-            a, b = -1 - 12 * (j + 1), -1 - 12 * j
-            hci *= sum(w * d[k].iloc[b] / d[k].iloc[a] for k, w in HCI_W.items())
-            cpi *= d["cpi"].iloc[b] / d["cpi"].iloc[a]
-        for item, v in (("hci", hci), ("cpi", cpi)):
+            start, end = -1 - 12 * (j + 1), -1 - 12 * j
+            hci *= sum(
+                weight * series[k].iloc[end] / series[k].iloc[start]
+                for k, weight in HCI_WEIGHTS.items()
+            )
+            cpi *= series["cpi"].iloc[end] / series["cpi"].iloc[start]
+        for item, value in (("hci", hci), ("cpi", cpi)):
             rows.append(
                 {
                     "iso3": "USA",
                     "period": str(last.date())[:7],
-                    "category": f"{item}_{lab}",
-                    "value": 100 * (v ** (1 / n) - 1),
+                    "category": f"{item}_{label}",
+                    "value": 100 * (value ** (1 / n) - 1),
                     "method": "household cost index: CPI less shelter (FRED "
                     "CUSR0000SA0L2), rent (CUSR0000SEHA), owners' interest = Case-Shiller "
                     f"(CSUSHPISA) x 30-year rate, {HCI_RATE_YEARS}-year average "
@@ -373,21 +400,21 @@ def household_cost_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def inflation_outlook_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def inflation_outlook_us(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """What bond markets expect US inflation to be: 5-year breakeven (TIPS vs nominal
     Treasuries) and the 5-year, 5-year-forward rate (FRED, daily -> monthly means)."""
     parts = []
-    for sid, stat in (("T5YIE", "breakeven_5y"), ("T5YIFR", "forward_5y5y")):
-        d = fred(f, sid)
-        m = d.assign(period=d["date"].str[:7]).groupby("period")["value"].mean()
+    for series_id, statistic in (("T5YIE", "breakeven_5y"), ("T5YIFR", "forward_5y5y")):
+        daily = fred(fetcher, series_id)
+        monthly = daily.assign(period=daily["date"].str[:7]).groupby("period")["value"].mean()
         parts.append(
             pd.DataFrame(
                 {
                     "iso3": "USA",
-                    "period": m.index,
-                    "value": m.values,
-                    "statistic": stat,
-                    "series": f"FRED {sid}",
+                    "period": monthly.index,
+                    "value": monthly.values,
+                    "statistic": statistic,
+                    "series": f"FRED {series_id}",
                 }
             )
         )
@@ -441,19 +468,23 @@ CE_GROUPS = {
 CE_AGE = {"LB0403M": "age 25-34", "LB0404M": "age 35-44"}
 
 
-def spending_us_ce(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def spending_us_ce(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     parts = []
-    combos = [(i, g, lab) for i in CE_ITEMS for g, lab in CE_GROUPS.items()]
-    combos += [("TOTALEXP", g, lab) for g, lab in CE_AGE.items()]
-    for item, grp, lab in combos:
-        sid = f"CXU{item}{grp}"
+    combos = [(i, group, label) for i in CE_ITEMS for group, label in CE_GROUPS.items()]
+    combos += [("TOTALEXP", group, label) for group, label in CE_AGE.items()]
+    for item, group, label in combos:
+        series_id = f"CXU{item}{group}"
         try:
-            d = fred(f, sid)
+            rows = fred(fetcher, series_id)
         except FetchError:
             continue
         parts.append(
-            d.assign(
-                iso3="USA", period=d["date"].str[:4], category=item, household_type=lab, series=sid
+            rows.assign(
+                iso3="USA",
+                period=rows["date"].str[:4],
+                category=item,
+                household_type=label,
+                series=series_id,
             )
         )
     if not parts:
@@ -473,35 +504,35 @@ def spending_us_ce(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def spending_canada_shs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def spending_canada_shs(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     parts = []
-    for pid, dim_kw, kind in [
+    for product_id, group_keyword, kind in [
         ("11100224", "household type", "household_type"),
         ("11100226", "size of area", "area_type"),
     ]:
         try:
-            d = statcan(f, pid, "Canada", since=since)
+            table = statcan(fetcher, product_id, "Canada", since=since)
         except FetchError as e:
-            log.warning("SHS %s skipped: %s", pid, e)
+            log.warning("SHS %s skipped: %s", product_id, e)
             continue
-        cat_col = col_like(d, "expenditure", "spending")
-        grp_col = col_like(d, dim_kw)
-        stat_col = col_like(d, "statistic")
-        if stat_col:
-            avg = d[stat_col].str.contains("average", case=False, na=False)
-            if avg.any():
-                d = d[avg]
-        if cat_col is None or grp_col is None:
-            log.warning("SHS %s: unexpected columns %s", pid, statcan_dims(d))
+        line_column = column_like(table, "expenditure", "spending")
+        group_column = column_like(table, group_keyword)
+        statistic_column = column_like(table, "statistic")
+        if statistic_column:
+            is_average = table[statistic_column].str.contains("average", case=False, na=False)
+            if is_average.any():
+                table = table[is_average]
+        if line_column is None or group_column is None:
+            log.warning("SHS %s: unexpected columns %s", product_id, statcan_dimensions(table))
             continue
         row = {
             "iso3": "CAN",
-            "period": d["REF_DATE"].str[:4],
-            "value": d["VALUE"],
-            "category": d[cat_col],
-            "series": pid,
+            "period": table["REF_DATE"].str[:4],
+            "value": table["VALUE"],
+            "category": table[line_column],
+            "series": product_id,
         }
-        row[kind] = d[grp_col]
+        row[kind] = table[group_column]
         parts.append(pd.DataFrame(row))
     if not parts:
         raise FetchError("No SHS tables parsed")
@@ -518,38 +549,38 @@ def spending_canada_shs(f: CachedFetcher, since: int | None) -> pd.DataFrame:
 
 # Household composition is Table A23, in WORKBOOK 2 ("expenditure by income"), not
 # workbook 4. Editions (fye2025, fye2026, ...) are discovered from the /data JSON.
-FS_WB2 = (
+FAMILY_SPENDING_WORKBOOK_2 = (
     "/peoplepopulationandcommunity/personalandhouseholdfinances/expenditure/datasets/"
     "familyspendingworkbook2expenditurebyincome"
 )
 
 
-FS_WB1 = (
+FAMILY_SPENDING_WORKBOOK_1 = (
     "/peoplepopulationandcommunity/personalandhouseholdfinances/expenditure/datasets/"
     "familyspendingworkbook1detailedexpenditureandtrends"
 )
 
 
-def _ons_latest_xlsx(f: CachedFetcher, dataset: str, default_file: str) -> tuple[bytes, str]:
-    eds = ons_editions(f, dataset) or [dataset + "/fye2025"]
-    for ed in eds[:2]:
-        files = [u for u in ons_edition_files(f, ed) if u.endswith(".xlsx")] or [
-            f"{ed}/{default_file}"
+def _ons_latest_xlsx(fetcher: CachedFetcher, dataset: str, default_file: str) -> tuple[bytes, str]:
+    editions = ons_editions(fetcher, dataset) or [dataset + "/fye2025"]
+    for edition in editions[:2]:
+        files = [uri for uri in ons_edition_files(fetcher, edition) if uri.endswith(".xlsx")] or [
+            f"{edition}/{default_file}"
         ]
         try:
-            return f.get(
-                ONS + "/file?uri=" + files[0], label=f"ons:{ed[-40:]}", validate=is_zip
-            ), ed.rsplit("/", 1)[1]
+            return fetcher.get(
+                ONS + "/file?uri=" + files[0], label=f"ons:{edition[-40:]}", validate=is_zip
+            ), edition.rsplit("/", 1)[1]
         except FetchError as e:
-            log.warning("ONS %s: %s", ed, e)
+            log.warning("ONS %s: %s", edition, e)
     raise FetchError(f"ONS {dataset}: no downloadable edition")
 
 
-def _num(s) -> float:
-    return pd.to_numeric(str(s).replace(",", "").strip(), errors="coerce")
+def _number(text) -> float:
+    return pd.to_numeric(str(text).replace(",", "").strip(), errors="coerce")
 
 
-def parse_fs_a23(content: bytes) -> list[dict]:
+def parse_family_spending_by_household(content: bytes) -> list[dict]:
     """Table A23: the column header is spread over ~7 rows ('Two adults' / 'with one
     child' / 'with two children'); rows are COICOP 1..13 and 'Total expenditure'."""
     grid = pd.read_excel(io.BytesIO(content), sheet_name="A23", header=None, dtype=str).fillna("")
@@ -557,17 +588,21 @@ def parse_fs_a23(content: bytes) -> list[dict]:
         i for i in range(len(grid)) if str(grid.iat[i, 0]).lower().startswith("weighted number")
     )
     top = next(i for i in range(first) if "retired" in " ".join(grid.iloc[i]).lower())
-    wanted, group, sup = {}, "", ""
+    wanted, group, subgroup = {}, "", ""
     for j in range(2, grid.shape[1]):
-        s = str(grid.iat[top, j]).strip().lower()
-        sup = s or sup  # 'Retired households' / 'Non-retired' / 'Retired and non-retired'
-        h = " ".join(" ".join(grid.iloc[top + 1 : first, j].astype(str)).split()).lower()
-        if not h:
+        group_text = str(grid.iat[top, j]).strip().lower()
+        subgroup = (
+            group_text or subgroup
+        )  # 'Retired households' / 'Non-retired' / 'Retired and non-retired'
+        header = " ".join(" ".join(grid.iloc[top + 1 : first, j].astype(str)).split()).lower()
+        if not header:
             continue
-        if m := re.match(r"^(.*?(?:one|two|three or more) (?:adults?|person))", h):
-            group = m.group(1)
-        full = f"{sup} | " + (h if not h.startswith("with") else f"{group} {h}")
-        if sup.startswith("non-retired") and full.endswith("two adults"):
+        if match := re.match(r"^(.*?(?:one|two|three or more) (?:adults?|person))", header):
+            group = match.group(1)
+        full = f"{subgroup} | " + (
+            header if not header.startswith("with") else f"{group} {header}"
+        )
+        if subgroup.startswith("non-retired") and full.endswith("two adults"):
             wanted[j] = "two adults"
         elif re.search(r"two adults with one child", full):
             wanted[j] = "two adults, one child"
@@ -582,48 +617,52 @@ def parse_fs_a23(content: bytes) -> list[dict]:
             cat = "TOTAL"
         else:
             continue
-        for j, hh in wanted.items():
-            v = _num(grid.iat[i, j])
-            if pd.notna(v):
-                rows.append({"category": cat, "household_type": hh, "value": v})
+        for j, household in wanted.items():
+            value = _number(grid.iat[i, j])
+            if pd.notna(value):
+                rows.append({"category": cat, "household_type": household, "value": value})
         if cat == "TOTAL":
             break
     return rows
 
 
-def parse_fs_a1_housing_split(content: bytes) -> dict[str, float]:
+def parse_family_spending_housing_split(content: bytes) -> dict[str, float]:
     """All-household shares of COICOP 4 sub-groups (4.1 net rent, 4.2 maintenance,
     4.3 water & dwelling services, 4.4 energy) from Table A1."""
     grid = pd.read_excel(io.BytesIO(content), sheet_name="A1", header=None, dtype=str).fillna("")
-    vals = {}
+    values = {}
     for i in range(len(grid)):
         cells = [str(x).strip() for x in grid.iloc[i] if str(x).strip()]
         if len(cells) >= 3 and cells[0] in ("4", "4.1.3", "4.2", "4.3", "4.4"):
-            vals.setdefault(cells[0], _num(cells[2]))
-    if not vals.get("4"):
+            values.setdefault(cells[0], _number(cells[2]))
+    if not values.get("4"):
         return {}
-    return {k: v / vals["4"] for k, v in vals.items() if k != "4" and pd.notna(v)}
+    return {k: value / values["4"] for k, value in values.items() if k != "4" and pd.notna(value)}
 
 
-def spending_uk_family(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def spending_uk_family(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """ONS Family Spending A23 (GBP/week): 2 non-retired adults, 2 adults + 1 child,
     2 adults + 2 children. COICOP 4 ('housing (net), fuel & power') is split into
     rent / maintenance / water / energy using the all-household structure of A1."""
-    raw, edition = _ons_latest_xlsx(f, FS_WB2, "workbook2expenditurebyincome.xlsx")
-    rows = parse_fs_a23(raw)
+    raw, edition = _ons_latest_xlsx(
+        fetcher, FAMILY_SPENDING_WORKBOOK_2, "workbook2expenditurebyincome.xlsx"
+    )
+    rows = parse_family_spending_by_household(raw)
     if not rows:
         raise FetchError("Family Spending: Table A23 two-adult columns not found")
-    fy_end = int(re.search(r"(\d{4})", edition).group(1))
+    fiscal_year_end = int(re.search(r"(\d{4})", edition).group(1))
     split = {}
     try:
-        raw1, _ = _ons_latest_xlsx(f, FS_WB1, "workbook1detailedexpenditureandtrends.xlsx")
-        split = parse_fs_a1_housing_split(raw1)
+        raw1, _ = _ons_latest_xlsx(
+            fetcher, FAMILY_SPENDING_WORKBOOK_1, "workbook1detailedexpenditureandtrends.xlsx"
+        )
+        split = parse_family_spending_housing_split(raw1)
     except (FetchError, ValueError, StopIteration) as e:
         log.warning("Family Spending A1 split skipped: %s", e)
     out = []
-    for r in rows:
-        if r["category"] == "CP04" and split:
-            for code, sub in [
+    for row in rows:
+        if row["category"] == "CP04" and split:
+            for code, subline in [
                 ("4.1.3", "CP041"),
                 ("4.2", "CP043"),
                 ("4.3", "CP044"),
@@ -632,16 +671,16 @@ def spending_uk_family(f: CachedFetcher, since: int | None) -> pd.DataFrame:
                 if code in split:
                     out.append(
                         {
-                            **r,
-                            "category": sub,
-                            "value": r["value"] * split[code],
+                            **row,
+                            "category": subline,
+                            "value": row["value"] * split[code],
                             "estimated": True,
                             "method": f"CP04 x all-household share of {code} (A1)",
                         }
                     )
-        out.append(r)
+        out.append(row)
     df = pd.DataFrame(out).assign(
-        iso3="GBR", period=str(fy_end - 1), series=f"Family Spending {edition} A23"
+        iso3="GBR", period=str(fiscal_year_end - 1), series=f"Family Spending {edition} A23"
     )
     df["estimated"] = df.get("estimated", False)
     df["estimated"] = df["estimated"].fillna(False).astype(bool)
@@ -657,22 +696,22 @@ def spending_uk_family(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def spending_canada_mbm(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def spending_canada_mbm(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Market Basket Measure: cost of a *modest* basket for 2 adults + 2 children,
     by region incl. rural and small-population areas. A floor, not a typical spend."""
-    d = statcan(f, "11100066", None, since=since)
-    comp = col_like(d, "component")
-    base = col_like(d, "base")
+    table = statcan(fetcher, "11100066", None, since=since)
+    component_column = column_like(table, "component")
+    base = column_like(table, "base")
     if base:
-        newest = sorted(d[base].dropna().unique())[-1]
-        d = d[d[base] == newest]
+        newest = sorted(table[base].dropna().unique())[-1]
+        table = table[table[base] == newest]
     out = pd.DataFrame(
         {
             "iso3": "CAN",
-            "period": d["REF_DATE"],
-            "value": d["VALUE"],
-            "category": d[comp] if comp else "total",
-            "area_type": d["GEO"],
+            "period": table["REF_DATE"],
+            "value": table["VALUE"],
+            "category": table[component_column] if component_column else "total",
+            "area_type": table["GEO"],
             "statistic": "mbm_threshold",
             "household_type": "2 adults + 2 children (reference family)",
             "series": "11-10-0066-01",

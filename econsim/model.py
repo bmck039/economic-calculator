@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
+from .assumptions import TENURE_DISCOUNT
+
 
 @dataclass(frozen=True)
 class Sourced:
@@ -22,8 +24,8 @@ class Sourced:
     quality: str = ""  # A official, B survey/industry, C rough/derived
     note: str = ""
 
-    def with_value(self, v: float, **kw) -> "Sourced":
-        return replace(self, value=v, **kw)
+    def with_value(self, value: float, **changes) -> "Sourced":
+        return replace(self, value=value, **changes)
 
     @property
     def label(self) -> str:
@@ -55,13 +57,13 @@ def age_band(age: int) -> str:
     return "20-24" if age < 25 else "25-29" if age < 30 else "30-34" if age < 35 else "25-64"
 
 
-def user(v: float, unit: str = "") -> Sourced:
-    return Sourced(v, unit, USER, None, False, "", "")
+def user(value: float, unit: str = "") -> Sourced:
+    return Sourced(value, unit, USER, None, False, "", "")
 
 
 @dataclass
 class TaxPoint:
-    aw_multiple: float
+    average_wage_multiple: float
     income_tax_rate: float  # fraction of gross
     ssc_rate: float  # employee social security, fraction of gross
 
@@ -74,16 +76,16 @@ class CountryData:
     data_year: int  # price year all money is expressed in
     # earnings: percentile -> sorted [(age, annual gross local)]
     earnings: dict[str, list[tuple[float, float]]]
-    earnings_src: Sourced
+    earnings_source: Sourced
     tax_points: list[TaxPoint]
-    avg_wage: Sourced  # AW for the tax curve (annual, local)
+    average_wage: Sourced  # AW for the tax curve (annual, local)
     marginal_rate_top: Optional[float]
-    tax_src: Sourced
+    tax_source: Sourced
     child_benefit_per_child: Sourced  # annual, local
     budget: dict[str, Sourced]  # monthly, local, baseline couple (no housing)
     rent: Sourced  # monthly couple rent excl. utilities
     rent_factor_per_child: list[float]  # multiplier for 1, 2 children
-    rent_factor_src: Sourced
+    rent_factor_source: Sourced
     home_price: Sourced
     down_payment_pct: Sourced
     transfer_tax_pct: Sourced
@@ -94,23 +96,26 @@ class CountryData:
     emergency_expense_size: Sourced  # one unexpected expense, local
     nrr: dict[int, Sourced]  # months -> household net replacement %
     unemployment_rate: Sourced
-    inflation_hist: Sourced  # % per year, 10y CPI average
-    real_wage_growth_hist: Sourced  # % per year
+    past_inflation: Sourced  # % per year, 10y CPI average
+    past_real_wage_growth: Sourced  # % per year
     lcu_per_usd: Sourced
     lcu_per_intl: Sourced
     totalization: bool
     notes: list[str] = field(default_factory=list)
     # ---- curated rules (econsim/params) -------------------------------------------
-    hh: dict = field(default_factory=dict)  # household.csv row (cars, health, ...)
-    lend: dict = field(default_factory=dict)  # lending.csv row (limits, taxes, ...)
-    budget_ref_income: Optional[Sourced] = None  # net income of the survey households
-    budget_ref_housing: Optional[Sourced] = None  # their housing costs excl. utilities
-    # renting (params/renting.csv): new-lease rent vs income, and how often renters move
-    # relative to the US (None / 1: the US values in econsim.assumptions)
+    household_rules: dict = field(default_factory=dict)  # household.csv row (cars, health, ...)
+    lending_rules: dict = field(default_factory=dict)  # lending.csv row (limits, taxes, ...)
+    survey_income: Optional[Sourced] = None  # net income of the survey households
+    survey_housing_cost: Optional[Sourced] = None  # their housing costs excl. utilities
+    # renting (params/renting.csv): new-lease rent vs income, how often renters move
+    # relative to the US (None / 1: the US values in econsim.assumptions), and how far a
+    # sitting tenant's rent falls behind the rent index each year (fraction)
     rent_elasticity: Optional[Sourced] = None
     renter_moves: float = 1.0
-    unemp_youth: float = float("nan")  # % of labour force, 15-24
-    unemp_total: float = float("nan")  # %, 15-74
+    tenure_discount: float = TENURE_DISCOUNT
+    tenure_discount_source: Optional[Sourced] = None
+    youth_unemployment_pct: float = float("nan")  # % of labour force, 15-24
+    unemployment_pct: float = float("nan")  # %, 15-74
     cpi: dict = field(default_factory=dict)  # year -> CPI index (rolls old data)
     state: Optional[str] = None  # US state code (USA only)
     state_tax: Optional[dict] = None  # us_state_tax.csv row
@@ -120,13 +125,13 @@ class CountryData:
     labour: dict = field(default_factory=dict)
     # full-time pay by education relative to all levels (education_pay.csv):
     # (education, age_band) -> factor; bands 25-34 / 35-44 / 45-54 / 55-64
-    edu_pay: dict = field(default_factory=dict)
-    edu_pay_src: Optional[Sourced] = None
+    pay_by_education: dict = field(default_factory=dict)
+    pay_by_education_source: Optional[Sourced] = None
     # child penalty for the primary parent (family.csv): (n_children "1"/"2"/"3",
     # youngest "lt6"/"6-11"/"ge12", education) -> factor vs women without children
-    family_earn: dict = field(default_factory=dict)  # employment x hours
-    family_emp: dict = field(default_factory=dict)  # employment only (childcare need)
-    family_src: Optional[Sourced] = None
+    family_earnings: dict = field(default_factory=dict)  # employment x hours
+    family_employment: dict = field(default_factory=dict)  # employment only (childcare need)
+    family_source: Optional[Sourced] = None
     leave_home_age: Optional[Sourced] = None  # children stop being dependants
     # survey under-recording: budget category -> national accounts / HBS ratio (>= 1)
     budget_coverage: dict = field(default_factory=dict)

@@ -8,7 +8,7 @@ import pandas as pd
 
 from econdata.config import COUNTRIES
 
-TIDY_COLS = [
+TIDY_COLUMNS = [
     "iso3",
     "country",
     "region",
@@ -32,44 +32,44 @@ TIDY_COLS = [
 ]
 
 
-AGE_RX = re.compile(r"(\d{2})\s*(?:-|to|T)\s*(\d{2})")
+AGE_RANGE_PATTERN = re.compile(r"(\d{2})\s*(?:-|to|T)\s*(\d{2})")
 
 
 AGE_PLUS = re.compile(r"(\d{2})\s*(?:\+|years and over|years or over|and over)|_GE(\d{2})")
 
 
-AGE_LT = re.compile(r"(?:less than|under|_LT)\s*(\d{2})", re.I)
+AGE_UNDER_PATTERN = re.compile(r"(?:less than|under|_LT)\s*(\d{2})", re.I)
 
 
 def career_stage(age_band) -> str:
     """Map an age band to early (<30) / mid (30-49) / late (50+) by its midpoint.
     Broad bands map to 'all'. Age is only a proxy for career stage."""
-    a = str(age_band or "").strip()
-    if a.upper() in ("TOTAL", "ALL", "", "_T", "NAN"):
+    band = str(age_band or "").strip()
+    if band.upper() in ("TOTAL", "ALL", "", "_T", "NAN"):
         return "all"
-    if m := AGE_LT.search(a):
-        return "early" if int(m.group(1)) <= 30 else "all"
-    if m := AGE_RX.search(a):
-        lo, hi = int(m.group(1)), int(m.group(2))
-        if hi - lo > 35:
+    if match := AGE_UNDER_PATTERN.search(band):
+        return "early" if int(match.group(1)) <= 30 else "all"
+    if match := AGE_RANGE_PATTERN.search(band):
+        youngest, oldest = int(match.group(1)), int(match.group(2))
+        if oldest - youngest > 35:
             return "all"
-        mid = (lo + hi) / 2
-    elif m := AGE_PLUS.search(a):
-        lo = int(next(g for g in m.groups() if g))
-        if lo <= 25:
+        midpoint = (youngest + oldest) / 2
+    elif match := AGE_PLUS.search(band):
+        youngest = int(next(group for group in match.groups() if group))
+        if youngest <= 25:
             return "all"
-        mid = lo + 5
+        midpoint = youngest + 5
     else:
         return "unknown"
-    return "early" if mid < 30 else ("mid" if mid < 50 else "late")
+    return "early" if midpoint < 30 else ("mid" if midpoint < 50 else "late")
 
 
-def frame(rows: pd.DataFrame, **const) -> pd.DataFrame:
+def frame(rows: pd.DataFrame, **constants) -> pd.DataFrame:
     df = rows.copy()
-    for k, v in const.items():
-        df[k] = v
-    df["country"] = df["iso3"].map(lambda c: COUNTRIES.get(c, ("", "", c, ""))[2])
-    df["region"] = df["iso3"].map(lambda c: COUNTRIES.get(c, ("", "", "", "?"))[3])
+    for k, value in constants.items():
+        df[k] = value
+    df["country"] = df["iso3"].map(lambda iso3: COUNTRIES.get(iso3, ("", "", iso3, ""))[2])
+    df["region"] = df["iso3"].map(lambda iso3: COUNTRIES.get(iso3, ("", "", "", "?"))[3])
     if "age_band" not in df:
         df["age_band"] = "total"
     if "career_stage" not in df:
@@ -79,10 +79,10 @@ def frame(rows: pd.DataFrame, **const) -> pd.DataFrame:
     df["period"] = df["period"].astype(str)
     df["year"] = pd.to_numeric(df["period"].str[:4], errors="coerce").astype("Int64")
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
-    for c in TIDY_COLS:
-        if c not in df:
-            df[c] = pd.NA
-    return df[TIDY_COLS].dropna(subset=["value"])
+    for column in TIDY_COLUMNS:
+        if column not in df:
+            df[column] = pd.NA
+    return df[TIDY_COLUMNS].dropna(subset=["value"])
 
 
 def latest(df: pd.DataFrame, by: list[str]) -> pd.DataFrame:

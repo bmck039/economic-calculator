@@ -33,297 +33,392 @@ from .model import Earner, Plan
 
 WAVES = (2004, 2007, 2010, 2013, 2016, 2019, 2022)
 AGES = (25, 60)
-EDU = {1: "below_upper_secondary", 2: "upper_secondary", 3: "upper_secondary", 4: "bachelor"}
-GROUP = {1: "no_degree", 2: "no_degree", 3: "no_degree", 4: "degree"}
+EDUCATION_OF_SCF = {
+    1: "below_upper_secondary",
+    2: "upper_secondary",
+    3: "upper_secondary",
+    4: "bachelor",
+}
+DEGREE_GROUP_OF_SCF = {1: "no_degree", 2: "no_degree", 3: "no_degree", 4: "degree"}
 SPLIT = 0.6  # head's share of the couple's wages
 MIN_CELL = 40  # households in a cell (model and survey) to compare it
 
 
-def wealth(fin, ret, home, mort, sl):
+def wealth(financial, retirement, home, mortgage, student_loans):
     """Financial assets (incl. retirement accounts) + home equity - student debt."""
-    return fin + ret + home - mort - sl
+    return financial + retirement + home - mortgage - student_loans
 
 
-def survey_wealth(d: pd.DataFrame) -> pd.Series:
-    return wealth(d["fin"], 0.0, d["houses"], d["mrthel"], d["edn_inst"])
+def survey_wealth(households: pd.DataFrame) -> pd.Series:
+    return wealth(
+        households["fin"], 0.0, households["houses"], households["mrthel"], households["edn_inst"]
+    )
 
 
-def _wq(x, w, q: float) -> float:
-    x, w = np.asarray(x, float), np.asarray(w, float)
+def _weighted_quantile(x, weights, quantile: float) -> float:
+    x, weights = np.asarray(x, float), np.asarray(weights, float)
     if len(x) == 0:
         return float("nan")
-    o = np.argsort(x)
-    c = np.cumsum(w[o])
-    return float(x[o][min(np.searchsorted(c, c[-1] * q), len(x) - 1)])
+    order = np.argsort(x)
+    cumulative = np.cumsum(weights[order])
+    return float(x[order][min(np.searchsorted(cumulative, cumulative[-1] * quantile), len(x) - 1)])
 
 
-def _wmed(x, w) -> float:
-    return _wq(x, w, 0.5)
+def _weighted_median(x, weights) -> float:
+    return _weighted_quantile(x, weights, 0.5)
 
 
-def _by_earnings(wealth, wage, w) -> tuple[float, float]:
+def _by_earnings(wealth, wage, weights) -> tuple[float, float]:
     """Median wealth of the bottom and top third by wages (weighted ranks)."""
-    wealth, wage, w = (np.asarray(v, float) for v in (wealth, wage, w))
-    o = np.argsort(wage, kind="stable")
-    c = np.cumsum(w[o]) / w.sum()
-    lo, hi = o[c <= 1 / 3], o[c > 2 / 3]
-    return _wmed(wealth[lo], w[lo]), _wmed(wealth[hi], w[hi])
+    wealth, wage, weights = (np.asarray(values, float) for values in (wealth, wage, weights))
+    order = np.argsort(wage, kind="stable")
+    cumulative = np.cumsum(weights[order]) / weights.sum()
+    bottom, top = order[cumulative <= 1 / 3], order[cumulative > 2 / 3]
+    return _weighted_median(wealth[bottom], weights[bottom]), _weighted_median(
+        wealth[top], weights[top]
+    )
 
 
-def _kids_share(d: pd.DataFrame, k: int) -> dict:
+def _children_share(households: pd.DataFrame, n_children: int) -> dict:
     """age -> share of couples with at least k children (that wave, 7-year window)."""
-    out = {}
-    for a in range(20, 70):
-        m = d["age"].between(a - 3, a + 3)
-        out[a] = (
-            float(np.average(d.loc[m, "kids"] >= k, weights=d.loc[m, "wgt"])) if m.any() else 0.0
+    share_by_age = {}
+    for age in range(20, 70):
+        near_age = households["age"].between(age - 3, age + 3)
+        share_by_age[age] = (
+            float(
+                np.average(
+                    households.loc[near_age, "kids"] >= n_children,
+                    weights=households.loc[near_age, "wgt"],
+                )
+            )
+            if near_age.any()
+            else 0.0
         )
-    return out
+    return share_by_age
 
 
 class Backtest:
-    def __init__(self, ds, iso3: str = "USA"):
-        self.ds = ds
-        self.cd = ds.country(iso3)
-        self.us = ds.us_params()
-        self.scf = pd.read_csv(ds.dir / "scf_households.csv")
-        self.coh = self.cd.cohort
+    def __init__(self, store, iso3: str = "USA"):
+        self.store = store
+        self.country_data = store.country(iso3)
+        self.us = store.us_params()
+        self.scf = pd.read_csv(store.folder / "scf_households.csv")
+        self.cohort = self.country_data.cohort
         self.last = int(self.scf["year"].max())
-        self._pg: dict = {}
+        self._pay_growth_cache: dict = {}
 
     # ------------------------------------------------------------ cohort pay
-    def pay_growth(self, group: str, age: int, y0: int, years: int) -> np.ndarray:
+    def pay_growth(self, group: str, age: int, wave: int, years: int) -> np.ndarray:
         """Nominal wage income of this cohort's couples (same birth years +-2, same degree
         group), wave by wave in the SCF (incl. those who stopped working), year t vs 0;
         log-linear between waves (every 3 years)."""
-        key = (group, age, y0)
-        if key in self._pg:
-            g = self._pg[key]
-            return g[:years]
-        s = self.scf
-        b = y0 - age
-        pts = {}
-        for w in sorted(s["year"].unique()):
-            if w < y0:
+        key = (group, age, wave)
+        if key in self._pay_growth_cache:
+            growth = self._pay_growth_cache[key]
+            return growth[:years]
+        scf = self.scf
+        birth_year = wave - age
+        pay_by_wave = {}
+        for survey_wave in sorted(scf["year"].unique()):
+            if survey_wave < wave:
                 continue
-            m = s[
-                (s["year"] == w)
-                & (s["edcl"].map(GROUP) == group)
-                & (s["year"] - s["age"]).between(b - 2, b + 2)
+            cohort_rows = scf[
+                (scf["year"] == survey_wave)
+                & (scf["edcl"].map(DEGREE_GROUP_OF_SCF) == group)
+                & (scf["year"] - scf["age"]).between(birth_year - 2, birth_year + 2)
             ]
-            if len(m) >= 30:
-                pts[w] = _wmed(m["wageinc"], m["wgt"])
-        ys = sorted(pts)
+            if len(cohort_rows) >= 30:
+                pay_by_wave[survey_wave] = _weighted_median(
+                    cohort_rows["wageinc"], cohort_rows["wgt"]
+                )
+        waves = sorted(pay_by_wave)
         out = []
         for t in range(years):
-            y = y0 + t
-            lo = max([w for w in ys if w <= y], default=None)
-            hi = min([w for w in ys if w >= y], default=None)
-            if lo is None or pts.get(lo, 0) <= 0:
+            year = wave + t
+            before = max(
+                [survey_wave for survey_wave in waves if survey_wave <= year], default=None
+            )
+            after = min(
+                [survey_wave for survey_wave in waves if survey_wave >= year], default=None
+            )
+            if before is None or pay_by_wave.get(before, 0) <= 0:
                 out.append(out[-1] if out else 1.0)
                 continue
-            if hi is None or hi == lo or pts[hi] <= 0:
-                v = pts[lo]
+            if after is None or after == before or pay_by_wave[after] <= 0:
+                pay = pay_by_wave[before]
             else:
-                v = np.exp(
-                    np.log(pts[lo]) + (np.log(pts[hi]) - np.log(pts[lo])) * (y - lo) / (hi - lo)
+                pay = np.exp(
+                    np.log(pay_by_wave[before])
+                    + (np.log(pay_by_wave[after]) - np.log(pay_by_wave[before]))
+                    * (year - before)
+                    / (after - before)
                 )
-            out.append(v)
-        g = np.array(out) / out[0] if out and out[0] > 0 else np.ones(years)
+            out.append(pay)
+        growth = np.array(out) / out[0] if out and out[0] > 0 else np.ones(years)
         # SCF incomes are for the year before the survey: shift by one year
-        g = np.concatenate([[1.0], g[:-1] * (g[1] if len(g) > 1 else 1.0)]) if len(g) > 1 else g
-        self._pg[key] = g
-        return g[:years]
+        growth = (
+            np.concatenate([[1.0], growth[:-1] * (growth[1] if len(growth) > 1 else 1.0)])
+            if len(growth) > 1
+            else growth
+        )
+        self._pay_growth_cache[key] = growth
+        return growth[:years]
 
     def households(self, wave: int, sample: Optional[int], seed: int = 0) -> pd.DataFrame:
-        d = self.scf[(self.scf["year"] == wave) & self.scf["age"].between(*AGES)].copy()
-        if sample and len(d) > sample:  # a random subset, keeping the survey weights
-            d = d.sample(sample, random_state=seed)
-        return d
+        households = self.scf[(self.scf["year"] == wave) & self.scf["age"].between(*AGES)].copy()
+        if sample and len(households) > sample:  # a random subset, keeping the survey weights
+            households = households.sample(sample, random_state=seed)
+        return households
 
     def plan_for(
-        self, r, wave: int, ks1: dict, ks2: dict, cell_med: float, rng: np.random.Generator, **kw
+        self,
+        household,
+        wave: int,
+        share_one_child: dict,
+        share_two_children: dict,
+        cell_median: float,
+        random: np.random.Generator,
+        **plan_options,
     ) -> tuple[Plan, int]:
-        a = int(r.age)
-        edu = EDU[int(r.edcl)]
+        age = int(household.age)
+        education = EDUCATION_OF_SCF[int(household.edcl)]
         years = self.last - wave + 1
-        g = self.pay_growth(GROUP[int(r.edcl)], a, wave, years)
+        growth = self.pay_growth(DEGREE_GROUP_OF_SCF[int(household.edcl)], age, wave, years)
         # this couple's wages (last calendar year, moved to the wave year by the cohort's
         # growth) - their distance from the typical couple fades as ranks do
-        w0 = float(r.wageinc) * (g[1] if len(g) > 1 else 1.0) ** 0.5
-        dev = np.log(max(w0, 1.0) / cell_med) if w0 > 0 and cell_med > 0 else 0.0
+        wages0 = float(household.wageinc) * (growth[1] if len(growth) > 1 else 1.0) ** 0.5
+        log_distance = (
+            np.log(max(wages0, 1.0) / cell_median) if wages0 > 0 and cell_median > 0 else 0.0
+        )
         path = [
-            cell_med * g[t] * np.exp(dev * RANK_PERSISTENCE**t) if w0 > 0 else 0.0
+            cell_median * growth[t] * np.exp(log_distance * RANK_PERSISTENCE**t)
+            if wages0 > 0
+            else 0.0
             for t in range(years)
         ]
         # children: those they have (ages spread), and births at the rate couples of
         # their age have them
-        kids = int(min(r.kids, 2))
-        births = [a - min(max(a - 28 - 3 * i, 0), 17) for i in range(kids)]
-        for k in (1, 2):
-            if kids < k and a < 40:
-                s_now = ks1 if k == 1 else ks2
-                p = max(s_now.get(a + 5, 0) - s_now.get(a, 0), 0) / max(1 - s_now.get(a, 0), 1e-6)
-                if rng.random() < p:
-                    births.append(a + 2 + 3 * (k - 1 - kids))
+        kids = int(min(household.kids, 2))
+        births = [age - min(max(age - 28 - 3 * i, 0), 17) for i in range(kids)]
+        for n_children in (1, 2):
+            if kids < n_children and age < 40:
+                children_share = share_one_child if n_children == 1 else share_two_children
+                birth_chance = max(
+                    children_share.get(age + 5, 0) - children_share.get(age, 0), 0
+                ) / max(1 - children_share.get(age, 0), 1e-6)
+                if random.random() < birth_chance:
+                    births.append(age + 2 + 3 * (n_children - 1 - kids))
                     kids += 1
         births = sorted(births)[:2] + [None] * (2 - min(len(births), 2))
-        own = float(r.houses) > 0
-        e = [
-            Earner(a, education=edu, pay_path=tuple(x * s for x in path))
-            for s in (SPLIT, 1 - SPLIT)
+        own = float(household.houses) > 0
+        earners = [
+            Earner(age, education=education, pay_path=tuple(pay * split for pay in path))
+            for split in (SPLIT, 1 - SPLIT)
         ]
-        p = Plan(
-            self.cd.iso3,
-            (e[0], e[1]),
+        birth_chance = Plan(
+            self.country_data.iso3,
+            (earners[0], earners[1]),
             start_year=wave,
-            horizon_age=a + years - 1,
-            marriage_age=a,
+            horizon_age=age + years - 1,
+            marriage_age=age,
             child_ages=tuple(births),
-            buy_house_age=a,
+            buy_house_age=age,
             own_home=own,
-            home_value_now=float(r.houses) if own else None,
-            mortgage_now=float(r.mrthel) if own else None,
-            starting_savings=max(float(r.fin) - float(r.retqliq), 0.0),
-            starting_retirement=float(r.retqliq),
-            student_loan=float(r.edn_inst),
+            home_value_now=float(household.houses) if own else None,
+            mortgage_now=float(household.mrthel) if own else None,
+            starting_savings=max(float(household.fin) - float(household.retqliq), 0.0),
+            starting_retirement=float(household.retqliq),
+            student_loan=float(household.edn_inst),
             student_loan_rate=6.8,
             career_model=False,
             cohort_effects="off",
             typical_student_debt=False,
-            **kw,
+            **plan_options,
         )
-        return p, years
+        return birth_chance, years
 
     def run(
-        self, sample: Optional[int] = 400, waves=WAVES, workers: int = 16, **kw
+        self, sample: Optional[int] = 400, waves=WAVES, workers: int = 16, **plan_options
     ) -> pd.DataFrame:
         """One row per household x later wave: model wealth and ownership."""
         jobs = []
         for wave in waves:
             if wave >= self.last:
                 continue
-            d = self.households(wave, sample, seed=wave)
-            all_w = self.scf[self.scf["year"] == wave]
-            ks1, ks2 = _kids_share(all_w, 1), _kids_share(all_w, 2)
-            rng = np.random.default_rng(wave)
-            for r in d.itertuples(index=False):
-                m = all_w[
-                    (all_w["age"].between(r.age - 3, r.age + 3))
-                    & (all_w["edcl"].map(GROUP) == GROUP[int(r.edcl)])
-                    & (all_w["wageinc"] > 0)
+            households = self.households(wave, sample, seed=wave)
+            wave_households = self.scf[self.scf["year"] == wave]
+            share_one_child, share_two_children = (
+                _children_share(wave_households, 1),
+                _children_share(wave_households, 2),
+            )
+            random = np.random.default_rng(wave)
+            for household in households.itertuples(index=False):
+                cell = wave_households[
+                    (wave_households["age"].between(household.age - 3, household.age + 3))
+                    & (
+                        wave_households["edcl"].map(DEGREE_GROUP_OF_SCF)
+                        == DEGREE_GROUP_OF_SCF[int(household.edcl)]
+                    )
+                    & (wave_households["wageinc"] > 0)
                 ]
-                med = _wmed(m["wageinc"], m["wgt"]) if len(m) else float(r.wageinc)
-                p, years = self.plan_for(r, wave, ks1, ks2, med, rng, **kw)
-                jobs.append((p, wave, int(r.age), int(r.edcl), float(r.wgt)))
+                cell_median = (
+                    _weighted_median(cell["wageinc"], cell["wgt"])
+                    if len(cell)
+                    else float(household.wageinc)
+                )
+                plan, years = self.plan_for(
+                    household,
+                    wave,
+                    share_one_child,
+                    share_two_children,
+                    cell_median,
+                    random,
+                    **plan_options,
+                )
+                jobs.append(
+                    (plan, wave, int(household.age), int(household.edcl), float(household.wgt))
+                )
         if workers and workers > 1:
-            with ProcessPoolExecutor(workers, initializer=_init, initargs=(self.ds.dir,)) as ex:
-                res = list(ex.map(_one, jobs, chunksize=8))
+            with ProcessPoolExecutor(
+                workers, initializer=_start_worker, initargs=(self.store.folder,)
+            ) as pool:
+                results = list(pool.map(_one, jobs, chunksize=8))
         else:
-            _init(self.ds.dir)
-            res = [_one(j) for j in jobs]
-        return pd.DataFrame([x for rr in res for x in rr])
+            _start_worker(self.store.folder)
+            results = [_one(j) for j in jobs]
+        return pd.DataFrame([row for result in results for row in result])
 
     # ------------------------------------------------------------ compare
-    def compare(self, sims: pd.DataFrame, min_model: int = MIN_CELL) -> pd.DataFrame:
+    def compare(self, simulated: pd.DataFrame, min_model: int = MIN_CELL) -> pd.DataFrame:
         """Cells: start wave x 5-year birth cohort x degree group, at each later wave."""
-        s = self.scf.copy()
-        s["birth"] = s["year"] - s["age"]
-        s["group"] = s["edcl"].map(GROUP)
-        s["w"] = survey_wealth(s)
-        sims = sims.copy()
-        sims["birth"] = sims["wave"] - sims["age0"]
-        out = []
-        for (w0, w1, grp), g in sims.groupby(["wave", "year", "group"]):
-            for b0 in range(int(g["birth"].min()) // 5 * 5, int(g["birth"].max()) + 1, 5):
-                gm = g[g["birth"].between(b0, b0 + 4)]
-                sv = s[(s["year"] == w1) & (s["group"] == grp) & s["birth"].between(b0, b0 + 4)]
-                if len(gm) < min_model or len(sv) < MIN_CELL:
+        scf = self.scf.copy()
+        scf["birth"] = scf["year"] - scf["age"]
+        scf["group"] = scf["edcl"].map(DEGREE_GROUP_OF_SCF)
+        scf["w"] = survey_wealth(scf)
+        simulated = simulated.copy()
+        simulated["birth"] = simulated["wave"] - simulated["age0"]
+        rows_out = []
+        for (start_wave, survey_year, group), rows in simulated.groupby(["wave", "year", "group"]):
+            for birth_from in range(
+                int(rows["birth"].min()) // 5 * 5, int(rows["birth"].max()) + 1, 5
+            ):
+                model_cell = rows[rows["birth"].between(birth_from, birth_from + 4)]
+                survey_cell = scf[
+                    (scf["year"] == survey_year)
+                    & (scf["group"] == group)
+                    & scf["birth"].between(birth_from, birth_from + 4)
+                ]
+                if len(model_cell) < min_model or len(survey_cell) < MIN_CELL:
                     continue
-                inc = _wmed(sv.loc[sv["wageinc"] > 0, "wageinc"], sv.loc[sv["wageinc"] > 0, "wgt"])
-                out.append(
+                wage_income = _weighted_median(
+                    survey_cell.loc[survey_cell["wageinc"] > 0, "wageinc"],
+                    survey_cell.loc[survey_cell["wageinc"] > 0, "wgt"],
+                )
+                rows_out.append(
                     {
-                        "wave": w0,
-                        "year": w1,
-                        "h": w1 - w0,
-                        "group": grp,
-                        "income": inc,
-                        "birth": b0,
-                        "age": w1 - b0 - 2,
-                        "n_model": len(gm),
-                        "n_survey": len(sv),
-                        "wealth_model": _wmed(gm["wealth"], gm["wgt"]),
-                        "wealth_survey": _wmed(sv["w"], sv["wgt"]),
-                        "fin_model": _wmed(gm["fin"], gm["wgt"]),
-                        "fin_survey": _wmed(sv["fin"], sv["wgt"]),
-                        "heq_model": _wmed(gm["home_eq"], gm["wgt"]),
-                        "heq_survey": _wmed(sv["houses"] - sv["mrthel"], sv["wgt"]),
-                        "own_model": float(np.average(gm["owned"], weights=gm["wgt"])),
-                        "own_survey": float(np.average(sv["houses"] > 0, weights=sv["wgt"])),
-                        "p25_model": _wq(gm["wealth"], gm["wgt"], 0.25),
-                        "p25_survey": _wq(sv["w"], sv["wgt"], 0.25),
-                        "p75_model": _wq(gm["wealth"], gm["wgt"], 0.75),
-                        "p75_survey": _wq(sv["w"], sv["wgt"], 0.75),
+                        "wave": start_wave,
+                        "year": survey_year,
+                        "h": survey_year - start_wave,
+                        "group": group,
+                        "income": wage_income,
+                        "birth": birth_from,
+                        "age": survey_year - birth_from - 2,
+                        "n_model": len(model_cell),
+                        "n_survey": len(survey_cell),
+                        "wealth_model": _weighted_median(model_cell["wealth"], model_cell["wgt"]),
+                        "wealth_survey": _weighted_median(survey_cell["w"], survey_cell["wgt"]),
+                        "fin_model": _weighted_median(model_cell["fin"], model_cell["wgt"]),
+                        "fin_survey": _weighted_median(survey_cell["fin"], survey_cell["wgt"]),
+                        "heq_model": _weighted_median(model_cell["home_eq"], model_cell["wgt"]),
+                        "heq_survey": _weighted_median(
+                            survey_cell["houses"] - survey_cell["mrthel"], survey_cell["wgt"]
+                        ),
+                        "own_model": float(
+                            np.average(model_cell["owned"], weights=model_cell["wgt"])
+                        ),
+                        "own_survey": float(
+                            np.average(survey_cell["houses"] > 0, weights=survey_cell["wgt"])
+                        ),
+                        "p25_model": _weighted_quantile(
+                            model_cell["wealth"], model_cell["wgt"], 0.25
+                        ),
+                        "p25_survey": _weighted_quantile(
+                            survey_cell["w"], survey_cell["wgt"], 0.25
+                        ),
+                        "p75_model": _weighted_quantile(
+                            model_cell["wealth"], model_cell["wgt"], 0.75
+                        ),
+                        "p75_survey": _weighted_quantile(
+                            survey_cell["w"], survey_cell["wgt"], 0.75
+                        ),
                         **dict(
                             zip(
                                 ("low_model", "high_model"),
-                                _by_earnings(gm["wealth"], gm["wage"], gm["wgt"]),
+                                _by_earnings(
+                                    model_cell["wealth"], model_cell["wage"], model_cell["wgt"]
+                                ),
                             )
                         ),
                         **dict(
                             zip(
                                 ("low_survey", "high_survey"),
-                                _by_earnings(sv["w"], sv["wageinc"], sv["wgt"]),
+                                _by_earnings(
+                                    survey_cell["w"], survey_cell["wageinc"], survey_cell["wgt"]
+                                ),
                             )
                         ),
                     }
                 )
-        c = pd.DataFrame(out)
-        if not c.empty:
+        cells = pd.DataFrame(rows_out)
+        if not cells.empty:
             # in years of the cohort's median wages (log errors explode near zero)
-            c["wealth_err"] = (c["wealth_model"] - c["wealth_survey"]) / c["income"]
-            c["own_err"] = c["own_model"] - c["own_survey"]
+            cells["wealth_err"] = (cells["wealth_model"] - cells["wealth_survey"]) / cells[
+                "income"
+            ]
+            cells["own_err"] = cells["own_model"] - cells["own_survey"]
             for k in ("p25", "p75", "low", "high"):
-                c[f"{k}_err"] = (c[f"{k}_model"] - c[f"{k}_survey"]) / c["income"]
-        return c
+                cells[f"{k}_err"] = (cells[f"{k}_model"] - cells[f"{k}_survey"]) / cells["income"]
+        return cells
 
 
-_DS = None
+_STORE = None
 
 
-def _init(data_dir):
-    global _DS
+def _start_worker(data_folder):
+    global _STORE
     warnings.simplefilter("ignore")
-    _DS = DataStore(data_dir)
-    _DS._bt_cd = _DS.country("USA")
-    _DS._bt_hist = pd.read_csv(_DS.dir / "us_history.csv")
-    _DS._bt_H = {}
+    _STORE = DataStore(data_folder)
+    _STORE._backtest_country = _STORE.country("USA")
+    _STORE._backtest_history_table = pd.read_csv(_STORE.folder / "us_history.csv")
+    _STORE._backtest_history = {}
 
 
 def _one(job):
-    p, wave, age0, edcl, wgt = job
-    cd = _DS._bt_cd
-    if wave not in _DS._bt_H:
-        _DS._bt_H[wave] = from_table(_DS._bt_hist, wave, cd.data_year)
-    H = _DS._bt_H[wave]
+    plan, wave, age0, education_class, weight = job
+    country_data = _STORE._backtest_country
+    if wave not in _STORE._backtest_history:
+        _STORE._backtest_history[wave] = from_table(
+            _STORE._backtest_history_table, wave, country_data.data_year
+        )
+    history = _STORE._backtest_history[wave]
     try:
-        r = simulate(p, cd, _DS.us_params(), history=H)
+        result = simulate(plan, country_data, _STORE.us_params(), history=history)
     except Exception:  # noqa: BLE001 - a failed household is reported as missing
         return []
-    y = r.years
+    years = result.years
     out = []
-    for w in range(wave + 3, int(y["year"].max()) + 1, 3):
-        row = y[y["year"] == w]
+    for survey_wave in range(wave + 3, int(years["year"].max()) + 1, 3):
+        row = years[years["year"] == survey_wave]
         if row.empty:
             continue
         x = row.iloc[0]
         out.append(
             {
                 "wave": wave,
-                "year": w,
+                "year": survey_wave,
                 "age0": age0,
-                "group": GROUP[edcl],
-                "wgt": wgt,
+                "group": DEGREE_GROUP_OF_SCF[education_class],
+                "wgt": weight,
                 "owned": bool(x["owned"]),
                 "wage": x["gross"],
                 "fin": x["liquid"] + x["retirement_account"],
@@ -340,29 +435,29 @@ def _one(job):
     return out
 
 
-def score(c: pd.DataFrame) -> dict:
+def score(cells: pd.DataFrame) -> dict:
     """Errors over all cells: wealth in years of the cohort's median wages, ownership
     in percentage points; weighted by the smaller cell size."""
-    w = np.minimum(c["n_model"], c["n_survey"])
+    weights = np.minimum(cells["n_model"], cells["n_survey"])
     return {
-        "cells": len(c),
-        "wealth_bias": float(np.average(c["wealth_err"], weights=w)),
-        "wealth_mae": float(np.average(c["wealth_err"].abs(), weights=w)),
-        "own_bias_pp": float(100 * np.average(c["own_err"], weights=w)),
-        "own_mae_pp": float(100 * np.average(c["own_err"].abs(), weights=w)),
+        "cells": len(cells),
+        "wealth_bias": float(np.average(cells["wealth_err"], weights=weights)),
+        "wealth_mae": float(np.average(cells["wealth_err"].abs(), weights=weights)),
+        "own_bias_pp": float(100 * np.average(cells["own_err"], weights=weights)),
+        "own_mae_pp": float(100 * np.average(cells["own_err"].abs(), weights=weights)),
         **{
-            f"{k}_bias": float(np.average(c[f"{k}_err"], weights=w))
+            f"{k}_bias": float(np.average(cells[f"{k}_err"], weights=weights))
             for k in ("p25", "p75", "low", "high")
-            if f"{k}_err" in c
+            if f"{k}_err" in cells
         },
         # the spread within cells: 25th and 75th percentiles, bottom and top third
         # by wages
         "spread_mae": float(
             np.mean(
                 [
-                    np.average(c[f"{k}_err"].abs(), weights=w)
+                    np.average(cells[f"{k}_err"].abs(), weights=weights)
                     for k in ("p25", "p75", "low", "high")
-                    if f"{k}_err" in c
+                    if f"{k}_err" in cells
                 ]
                 or [np.nan]
             )
@@ -371,16 +466,16 @@ def score(c: pd.DataFrame) -> dict:
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--sample", type=int, default=400)
-    ap.add_argument("--out")
-    a = ap.parse_args()
-    bt = Backtest(DataStore())
-    c = bt.compare(bt.run(a.sample))
-    print(score(c))
-    print(c.groupby(["group", "h"])[["wealth_err", "own_err"]].mean().round(3))
-    if a.out:
-        c.to_csv(a.out, index=False)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sample", type=int, default=400)
+    parser.add_argument("--out")
+    args = parser.parse_args()
+    backtest = Backtest(DataStore())
+    cells = backtest.compare(backtest.run(args.sample))
+    print(score(cells))
+    print(cells.groupby(["group", "h"])[["wealth_err", "own_err"]].mean().round(3))
+    if args.out:
+        cells.to_csv(args.out, index=False)
 
 
 if __name__ == "__main__":

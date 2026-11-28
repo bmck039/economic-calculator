@@ -15,13 +15,13 @@ def test_keys():
 
 
 def test_link_round_trip():
-    s = {"w:p1_age": 31, "w:compare_with": ["Germany"], "k:rent@USA-NY": 2100.0}
-    assert decode_share(encode_share(s)) == {"v": VERSION, "s": s}
+    saved = {"w:p1_age": 31, "w:compare_with": ["Germany"], "k:rent@USA-NY": 2100.0}
+    assert decode_share(encode_share(saved)) == {"v": VERSION, "s": saved}
     assert decode_share("not a link") is None
 
 
 def test_version_1_names_are_migrated():
-    v1 = {
+    version_1 = {
         "w:cname": "United States",
         "w:state": "NY",
         "w:a1": 31,
@@ -38,7 +38,7 @@ def test_version_1_names_are_migrated():
         "k:depr_DEU_None": 1.5,
         "w:unknown_old": 1,
     }
-    assert migrate(1, v1) == {
+    assert migrate(1, version_1) == {
         "w:country": "United States",
         "w:us_state": "NY",
         "w:p1_age": 31,

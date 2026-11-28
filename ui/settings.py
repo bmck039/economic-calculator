@@ -22,7 +22,7 @@ _store = components.declare_component(
 SETTINGS_NAME = "life-plan-settings-v1"
 BACKUP_NAME = SETTINGS_NAME + "-before-shared"
 PERSIST = ("w:", "k:")
-SHARE_PARAM = "plan"
+SHARE_QUERY_KEY = "plan"
 
 
 _DEFAULT = "_default:"  # session key prefix: the default a following setting was given
@@ -33,25 +33,25 @@ def follow(key: str, default) -> str:
     """The key of a setting whose default depends on other settings (marriage age on
     partner 1's age, home price on the buying age, ...): until the user changes it, it
     follows its default; once changed, it keeps the user's value."""
-    ss = st.session_state
-    last = ss.get(_DEFAULT + key, _NONE)
-    if key in ss and last is not _NONE and ss[key] == last and last != default:
-        del ss[key]  # untouched: the widget takes its new default
-    ss[_DEFAULT + key] = default
+    state = st.session_state
+    last = state.get(_DEFAULT + key, _NONE)
+    if key in state and last is not _NONE and state[key] == last and last != default:
+        del state[key]  # untouched: the widget takes its new default
+    state[_DEFAULT + key] = default
     return key
 
 
 def _persisted() -> dict:
     """What is saved and shared: every setting, except following ones still at their
     default (so they go on following it after a reload)."""
-    ss = st.session_state
+    state = st.session_state
     return {
-        k_: v_
-        for k_, v_ in ss.items()
-        if isinstance(k_, str)
-        and k_.startswith(PERSIST)
-        and plain(v_)
-        and ss.get(_DEFAULT + k_, _NONE) != v_
+        key: value
+        for key, value in state.items()
+        if isinstance(key, str)
+        and key.startswith(PERSIST)
+        and plain(value)
+        and state.get(_DEFAULT + key, _NONE) != value
     }
 
 
@@ -67,62 +67,64 @@ def _unpack(saved) -> dict | None:
 
 def _apply(saved) -> bool:
     """Replace the persisted widget values with `saved` (a dict from JSON)."""
-    ss = st.session_state
+    state = st.session_state
     saved = _unpack(saved)
     if saved is None:
         return False
-    for k_ in [k_ for k_ in ss if isinstance(k_, str) and k_.startswith(PERSIST + (_DEFAULT,))]:
-        del ss[k_]
-    for k_, v_ in saved.items():
-        if isinstance(k_, str) and k_.startswith(PERSIST) and plain(v_):
-            ss[k_] = v_
+    for key in [
+        key for key in state if isinstance(key, str) and key.startswith(PERSIST + (_DEFAULT,))
+    ]:
+        del state[key]
+    for key, value in saved.items():
+        if isinstance(key, str) and key.startswith(PERSIST) and plain(value):
+            state[key] = value
     return bool(saved)
 
 
-def restore(sb):
+def restore(sidebar):
     """Before any widget: reset, a shared link, or what this browser saved. Waits for the
     browser on the first run (st.stop) rather than showing the defaults first. Returns the
     sidebar spot for the share link (filled by finish())."""
-    ss = st.session_state
-    if sb.button(
+    state = st.session_state
+    if sidebar.button(
         "↺ Reset all settings",
         key="_reset",
         help="Back to the defaults. Your settings are saved in this browser only.",
     ):
-        for k_ in [
-            k_ for k_ in ss if isinstance(k_, str) and k_.startswith(PERSIST + (_DEFAULT,))
+        for key in [
+            key for key in state if isinstance(key, str) and key.startswith(PERSIST + (_DEFAULT,))
         ]:
-            del ss[k_]
-        ss["_restored"], ss["_shared"] = True, False
+            del state[key]
+        state["_restored"], state["_shared"] = True, False
         st.rerun()
 
     # ---- a shared link (?plan=...) carries every setting, compressed into the URL itself (no
     # server storage). It wins over this browser's saved settings, which are kept as a backup.
-    if SHARE_PARAM in st.query_params and not ss.get("_share_seen"):
-        ss["_share_seen"] = True
-        shared = decode_share(st.query_params[SHARE_PARAM])
-        del st.query_params[SHARE_PARAM]  # later edits are the viewer's own
+    if SHARE_QUERY_KEY in st.query_params and not state.get("_share_seen"):
+        state["_share_seen"] = True
+        shared = decode_share(st.query_params[SHARE_QUERY_KEY])
+        del st.query_params[SHARE_QUERY_KEY]  # later edits are the viewer's own
         if shared is None:
-            ss["_share_bad"] = True
+            state["_share_bad"] = True
         else:
             _apply(shared)
-            ss["_restored"], ss["_shared"], ss["_backup_pending"] = True, True, True
+            state["_restored"], state["_shared"], state["_backup_pending"] = True, True, True
             st.rerun()
-    if ss.pop("_share_bad", False):
-        sb.warning(
+    if state.pop("_share_bad", False):
+        sidebar.warning(
             "That shared link could not be read (it may have been cut short), so this "
             "page opened with your own settings."
         )
 
     if os.environ.get("LIFEPLAN_NO_BROWSER_STORE"):  # headless tests: no browser
-        ss.setdefault("_restored", True)
-    if not ss.get("_restored"):
-        load_name = ss.get("_load_name", SETTINGS_NAME)
+        state.setdefault("_restored", True)
+    if not state.get("_restored"):
+        load_name = state.get("_load_name", SETTINGS_NAME)
         raw = _store(mode="load", name=load_name, key=f"_settings_load_{load_name}", default=None)
         if raw is None:  # wait for the browser (it answers at once) rather than
             st.info("Loading your saved settings…")  # simulate the defaults first
             if st.button("Start with the defaults", key="_skip_restore"):
-                ss["_restored"] = True
+                state["_restored"] = True
                 st.rerun()
             st.stop()
         else:  # the browser answered ("" = nothing saved yet)
@@ -130,19 +132,19 @@ def restore(sb):
                 saved = json.loads(raw) if raw else {}
             except ValueError:
                 saved = {}
-            ss["_restored"] = True
-            if ss.pop("_load_name", None) is not None or isinstance(saved, dict) and saved:
+            state["_restored"] = True
+            if state.pop("_load_name", None) is not None or isinstance(saved, dict) and saved:
                 _apply(saved)
                 st.rerun()
-    share_box = sb.container()  # filled at the end, once every setting is known
-    if ss.get("_shared"):
-        sb.info("You opened a shared plan. Changes you make are saved in this browser.")
-        if sb.button(
+    share_box = sidebar.container()  # filled at the end, once every setting is known
+    if state.get("_shared"):
+        sidebar.info("You opened a shared plan. Changes you make are saved in this browser.")
+        if sidebar.button(
             "↩ Back to my own settings",
             key="_unshare",
             help="The settings this browser had before you opened the link.",
         ):
-            ss["_shared"], ss["_restored"], ss["_load_name"] = False, False, BACKUP_NAME
+            state["_shared"], state["_restored"], state["_load_name"] = False, False, BACKUP_NAME
             st.rerun()
     return share_box
 
@@ -150,7 +152,7 @@ def restore(sb):
 def finish(share_box) -> None:
     """After every widget: the share link, and this run's settings saved in the browser
     (only once they were restored, so a fresh page never overwrites what was saved)."""
-    ss = st.session_state
+    state = st.session_state
     with share_box.expander("🔗 Share this plan"):
         _code = encode_share(_persisted())
         _base = (st.context.url or "").split("?")[0].split("#")[0]
@@ -159,7 +161,7 @@ def finish(share_box) -> None:
             "is packed into the link itself, so nothing is stored on the server."
         )
         st.code(
-            f"{_base}?{SHARE_PARAM}={_code}" if _base else f"?{SHARE_PARAM}={_code}",
+            f"{_base}?{SHARE_QUERY_KEY}={_code}" if _base else f"?{SHARE_QUERY_KEY}={_code}",
             language=None,
             wrap_lines=True,
         )
@@ -168,12 +170,12 @@ def finish(share_box) -> None:
             "are not in an earlier link."
         )
 
-    if ss.get("_restored"):
+    if state.get("_restored"):
         _store(
             mode="save",
             name=SETTINGS_NAME,
             key="_settings_save",
             default=None,
             data=json.dumps({"v": VERSION, "s": _persisted()}, sort_keys=True),
-            backup=BACKUP_NAME if ss.pop("_backup_pending", False) else "",
+            backup=BACKUP_NAME if state.pop("_backup_pending", False) else "",
         )

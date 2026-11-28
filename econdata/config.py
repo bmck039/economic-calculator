@@ -43,13 +43,13 @@ COUNTRIES: dict[str, tuple[str, str, str, str]] = {
 }
 
 
-EUROPE = [k for k, v in COUNTRIES.items() if v[3] in ("EU", "EFTA", "UK")]
+EUROPE = [k for k, codes in COUNTRIES.items() if codes[3] in ("EU", "EFTA", "UK")]
 
 
-EUROSTAT_TO_ISO3 = {v[1]: k for k, v in COUNTRIES.items()}
+EUROSTAT_TO_ISO3 = {codes[1]: k for k, codes in COUNTRIES.items()}
 
 
-ISO2_TO_ISO3 = {v[0]: k for k, v in COUNTRIES.items()}
+ISO2_TO_ISO3 = {codes[0]: k for k, codes in COUNTRIES.items()}
 
 
 ISO2_TO_ISO3["EL"] = "GRC"

@@ -112,7 +112,7 @@ from econdata.derive.budget import (
     derive_couple_budget,
     derive_price_outlook,
 )
-from econdata.derive.context import Ctx
+from econdata.derive.context import DeriveContext
 from econdata.derive.earnings import (
     derive_earnings_ppp,
     derive_earnings_profile,
@@ -171,13 +171,13 @@ from econdata.sources.housing import (
     housing_uk_boe,
     housing_us_acs,
     mortgage_rates_ecb,
-    mortgage_rates_no_ch,
+    mortgage_rates_norway_switzerland,
     rent_index_eu,
     us_states_api,
 )
 from econdata.sources.income import (
-    avg_salary_eurostat,
-    avg_wage_oecd,
+    average_salary_eurostat,
+    average_wage_oecd,
     cpi_worldbank,
     earnings_canada_lfs,
     earnings_europe_ses,
@@ -197,13 +197,13 @@ from econdata.sources.income import (
 from econdata.sources.labour import (
     career_us_cps,
     education_oecd,
-    involuntary_pt_oecd,
+    involuntary_part_time_oecd,
     labour_us_cps,
     overqualification_europe,
     slack_canada,
     slack_europe,
     slack_uk,
-    unemp_by_education_europe,
+    unemployment_by_education_europe,
     unemployment_europe,
     unemployment_europe_monthly,
     unemployment_oecd,
@@ -241,7 +241,7 @@ from econdata.sources.spending import (
     spending_us_ce,
 )
 from econdata.sources.uncertainty import uncertainty_wgi, uncertainty_wui
-from econdata.tidy import TIDY_COLS
+from econdata.tidy import TIDY_COLUMNS
 from econdata.version import DATA_VERSION
 from econsim.calibrate import write_levels
 
@@ -263,8 +263,8 @@ MODULES: dict[str, list[tuple[str, Callable]]] = {
         ("Eurostat net earnings", net_income_eurostat),
     ],
     "wage_history": [
-        ("OECD average wages", avg_wage_oecd),
-        ("Eurostat FTE salary", avg_salary_eurostat),
+        ("OECD average wages", average_wage_oecd),
+        ("Eurostat FTE salary", average_salary_eurostat),
     ],
     "mobility": [
         ("Atlanta Fed WGT", wage_growth_us),
@@ -275,11 +275,11 @@ MODULES: dict[str, list[tuple[str, Callable]]] = {
         ("Eurostat unemployment", unemployment_europe),
         ("OECD unemployment", unemployment_oecd),
         ("Eurostat monthly unemployment", unemployment_europe_monthly),
-        ("Eurostat unemployment by education", unemp_by_education_europe),
+        ("Eurostat unemployment by education", unemployment_by_education_europe),
         ("Eurostat labour-market slack", slack_europe),
         ("Eurostat over-qualification", overqualification_europe),
         ("OECD Education at a Glance", education_oecd),
-        ("OECD involuntary part-time", involuntary_pt_oecd),
+        ("OECD involuntary part-time", involuntary_part_time_oecd),
         ("StatCan supplementary rates", slack_canada),
         ("ONS discouraged workers", slack_uk),
         ("CPS microdata (US)", labour_us_cps),
@@ -317,7 +317,7 @@ MODULES: dict[str, list[tuple[str, Callable]]] = {
         ("Canada housing & fuel", housing_canada),
         ("BoE mortgage rate", housing_uk_boe),
         ("ECB mortgage rates", mortgage_rates_ecb),
-        ("SSB/SNB mortgage rates", mortgage_rates_no_ch),
+        ("SSB/SNB mortgage rates", mortgage_rates_norway_switzerland),
         ("OECD interest rates", interest_rates_oecd),
         ("Eurostat interest rates", interest_rates_eu),
         ("ECB deposit rates", deposit_rates_ecb),
@@ -355,17 +355,21 @@ def to_annual(long: pd.DataFrame) -> pd.DataFrame:
     """Average sub-annual series to years. Annual (and multi-year) rows pass straight
     through; only M/Q/S rows are grouped, on factorised integer keys (much faster than
     a 16-column object groupby over the whole table)."""
-    keys = [c for c in TIDY_COLS if c not in ("period", "frequency", "value", "method")]
-    sub = long["frequency"].isin(["M", "Q", "S"])
-    annual = long.loc[~sub, keys + ["value"]].assign(n_subperiods=1)
-    s = long.loc[sub, keys + ["value"]]
-    if s.empty:
+    keys = [
+        column
+        for column in TIDY_COLUMNS
+        if column not in ("period", "frequency", "value", "method")
+    ]
+    more_than_yearly = long["frequency"].isin(["M", "Q", "S"])
+    annual = long.loc[~more_than_yearly, keys + ["value"]].assign(n_subperiods=1)
+    rows = long.loc[more_than_yearly, keys + ["value"]]
+    if rows.empty:
         return annual
-    codes = pd.MultiIndex.from_frame(s[keys].astype(str)).factorize()[0]
-    g = s.groupby(codes)
-    first = g[keys].first()
-    first["value"] = g["value"].mean()
-    first["n_subperiods"] = g.size()
+    codes = pd.MultiIndex.from_frame(rows[keys].astype(str)).factorize()[0]
+    groups = rows.groupby(codes)
+    first = groups[keys].first()
+    first["value"] = groups["value"].mean()
+    first["n_subperiods"] = groups.size()
     return pd.concat([annual, first.reset_index(drop=True)], ignore_index=True)
 
 
@@ -378,122 +382,126 @@ def write(df: pd.DataFrame, path: Path) -> None:
 
 
 def load_references(path: Path | None) -> pd.DataFrame:
-    refs = pd.DataFrame(REFERENCE_VALUES)
+    references = pd.DataFrame(REFERENCE_VALUES)
     if path:
         user = pd.read_csv(path)
         key = ["iso3", "item"]
-        refs = pd.concat([user, refs]).drop_duplicates(key, keep="first")
-    return refs
+        references = pd.concat([user, references]).drop_duplicates(key, keep="first")
+    return references
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--out", default="econ_data", type=Path)
-    ap.add_argument("--cache", default=None, type=Path, help="cache folder (default <out>/.cache)")
-    ap.add_argument(
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--out", default="econ_data", type=Path)
+    parser.add_argument(
+        "--cache", default=None, type=Path, help="cache folder (default <out>/.cache)"
+    )
+    parser.add_argument(
         "--ttl-days",
         default=30.0,
         type=float,
         help="re-download cached files older than this (default 30)",
     )
-    ap.add_argument("--refresh", action="store_true", help="ignore the cache")
-    ap.add_argument("--since", default=2005, type=int, help="first year (default 2005)")
-    ap.add_argument("--only", nargs="+", choices=list(MODULES), help="subset of modules")
-    ap.add_argument(
+    parser.add_argument("--refresh", action="store_true", help="ignore the cache")
+    parser.add_argument("--since", default=2005, type=int, help="first year (default 2005)")
+    parser.add_argument("--only", nargs="+", choices=list(MODULES), help="subset of modules")
+    parser.add_argument(
         "--home-m2",
         default=100.0,
         type=float,
         help="home size used for European price-per-m2 (default 100)",
     )
-    ap.add_argument(
+    parser.add_argument(
         "--reference",
         type=Path,
         default=None,
         help="CSV overriding reference_values.csv rows (same columns)",
     )
-    ap.add_argument("-v", "--verbose", action="store_true")
-    ap.add_argument(
+    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument(
         "--derive-only",
         action="store_true",
         help="skip downloads; rebuild derived tables from econ_long.csv",
     )
-    ap.add_argument(
+    parser.add_argument(
         "--profile",
         action="store_true",
         help="run under cProfile and print the 25 most expensive functions",
     )
-    return ap.parse_args(argv)
+    return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
-    a = parse_args(argv)
-    if a.profile:
+    args = parse_args(argv)
+    if args.profile:
         import cProfile
         import pstats
 
-        prof = cProfile.Profile()
+        profiler = cProfile.Profile()
         argv2 = [x for x in (argv if argv is not None else sys.argv[1:]) if x != "--profile"]
-        rc = prof.runcall(main, argv2)
-        pstats.Stats(prof).sort_stats("cumulative").print_stats(25)
-        return rc
+        exit_code = profiler.runcall(main, argv2)
+        pstats.Stats(profiler).sort_stats("cumulative").print_stats(25)
+        return exit_code
     logging.basicConfig(
-        level=logging.DEBUG if a.verbose else logging.INFO, format="%(levelname)s %(message)s"
+        level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(message)s"
     )
 
-    a.out.mkdir(parents=True, exist_ok=True)
-    f = CachedFetcher(a.cache or a.out / ".cache", ttl_days=a.ttl_days, refresh=a.refresh)
-    refs = load_references(a.reference)
+    args.out.mkdir(parents=True, exist_ok=True)
+    fetcher = CachedFetcher(
+        args.cache or args.out / ".cache", max_age_days=args.ttl_days, refresh=args.refresh
+    )
+    references = load_references(args.reference)
     status: list[tuple] = []
-    if a.derive_only:  # rebuild derived tables from the last econ_long.csv, no network
-        frames = [previous_long(a.out)]
+    if args.derive_only:  # rebuild derived tables from the last econ_long.csv, no network
+        frames = [previous_long(args.out)]
     else:
-        frames = fetch_sources(f, sources_to_run(a.only), a.since, status)
+        frames = fetch_sources(fetcher, sources_to_run(args.only), args.since, status)
     if not frames:
         log.error("Nothing fetched.")
         return 1
-    t_derive = time.time()
+    derive_started = time.time()
     long = assemble(frames)
     timings: list[tuple[str, float]] = []
-    derived = derive_tables(long, refs, f, a.home_m2, status, timings)
+    derived = derive_tables(long, references, fetcher, args.home_m2, status, timings)
 
     missing = missing_countries(derived)
-    if missing and not a.only:
+    if missing and not args.only:
         # Writing these tables would silently drop countries from the app (as a FRED outage
         # once dropped the United States). Keep whatever the last good build left in --out.
-        pd.DataFrame(f.log_rows).to_csv(a.out / "fetch_log.csv", index=False)
-        print_summary(status, f.log_rows)
+        pd.DataFrame(fetcher.log_rows).to_csv(args.out / "fetch_log.csv", index=False)
+        print_summary(status, fetcher.log_rows)
         log.error(
             "BUILD FAILED: no earnings profile and/or tax curve for %s. The app would "
             "not offer these countries, so nothing was written (a previous build in %s "
             "is untouched). Check the failed sources above; FRED feeds US earnings "
             "(set FRED_API_KEY to use its API).",
-            ", ".join(f"{COUNTRIES[c][2]} ({c})" for c in missing),
-            a.out,
+            ", ".join(f"{COUNTRIES[iso3][2]} ({iso3})" for iso3 in missing),
+            args.out,
         )
         return 1
     if missing:
         log.warning("--only build: no earnings/tax rows for %s", ", ".join(missing))
 
-    stamp = a.out / ".data-version"
+    stamp = args.out / ".data-version"
     stamp.unlink(missing_ok=True)  # an interrupted write leaves no stamp -> run.py rebuilds
-    write_tables(a.out, long, refs, derived, f.log_rows, timings, a.derive_only)
-    calibrate_levels(a.out, status, timings)
+    write_tables(args.out, long, references, derived, fetcher.log_rows, timings, args.derive_only)
+    calibrate_levels(args.out, status, timings)
 
-    print_timings(timings, f.log_rows, time.time() - t_derive)
-    print_summary(status, f.log_rows)
-    cov = long.groupby("measure")["iso3"].nunique()
+    print_timings(timings, fetcher.log_rows, time.time() - derive_started)
+    print_summary(status, fetcher.log_rows)
+    coverage = long.groupby("measure")["iso3"].nunique()
     print(f"\nCountries covered per measure (of {len(COUNTRIES)}):")
-    print(cov.to_string())
-    if not a.only:
+    print(coverage.to_string())
+    if not args.only:
         stamp.write_text(DATA_VERSION + "\n")
-    print(f"\nWrote {a.out.resolve()}")
-    failed = [s for s in status if s[2] != "ok"]
+    print(f"\nWrote {args.out.resolve()}")
+    failed = [entry for entry in status if entry[2] != "ok"]
     if failed:
         log.warning(
             "%d source(s) failed (%s); fallbacks were used. Every country still has "
             "earnings and tax data.",
             len(failed),
-            ", ".join(s[1] for s in failed),
+            ", ".join(entry[1] for entry in failed),
         )
         return 2
     return 0
@@ -503,40 +511,40 @@ def sources_to_run(only: list[str] | None) -> list[tuple[str, str, Callable]]:
     """(module, source name, fetch function) for the chosen modules, plus the price
     levels every derived table needs."""
     plan: list[tuple[str, str, Callable]] = []
-    for mod in only or list(MODULES):
-        plan += [(mod, n, fn) for n, fn in MODULES[mod]]
-    for n, fn in ALWAYS:
-        if not any(fn is p[2] for p in plan):
-            plan.append(("cost_of_living", n, fn))
+    for module in only or list(MODULES):
+        plan += [(module, n, function) for n, function in MODULES[module]]
+    for n, function in ALWAYS:
+        if not any(function is planned[2] for planned in plan):
+            plan.append(("cost_of_living", n, function))
     return plan
 
 
 def fetch_sources(
-    f: CachedFetcher, plan: list[tuple[str, str, Callable]], since: int, status: list[tuple]
+    fetcher: CachedFetcher, plan: list[tuple[str, str, Callable]], since: int, status: list[tuple]
 ) -> list[pd.DataFrame]:
     """Run every source; one that fails is reported in `status` and the rest go on."""
     frames = []
-    for mod, name, fn in plan:
-        t0 = time.time()
+    for module, name, function in plan:
+        started = time.time()
         try:
-            df = fn(f, since)
+            df = function(fetcher, since)
             frames.append(df)
-            status.append((mod, name, "ok", len(df), ""))
-            log.info("%-26s %7d rows  (%.1fs)", name, len(df), time.time() - t0)
+            status.append((module, name, "ok", len(df), ""))
+            log.info("%-26s %7d rows  (%.1fs)", name, len(df), time.time() - started)
         except Exception as e:  # keep going; report at the end
-            status.append((mod, name, "FAILED", 0, f"{type(e).__name__}: {str(e)[:200]}"))
+            status.append((module, name, "FAILED", 0, f"{type(e).__name__}: {str(e)[:200]}"))
             log.error("%-26s FAILED: %s", name, e)
     return frames
 
 
 def previous_long(out: Path) -> pd.DataFrame:
     """The tidy table of the last build (without its nowcast rows, which are re-derived)."""
-    prev = pd.read_csv(out / "econ_long.csv", low_memory=False)
-    prev = prev[~prev["source"].astype(str).str.endswith("(nowcast)")]
-    prev["year"] = pd.to_numeric(prev["year"], errors="coerce").astype("Int64")
-    for c in ("period", "age_band", "category", "household_type", "area_type", "unit"):
-        prev[c] = prev[c].astype(str).replace({"nan": pd.NA, "<NA>": pd.NA})
-    return prev
+    previous = pd.read_csv(out / "econ_long.csv", low_memory=False)
+    previous = previous[~previous["source"].astype(str).str.endswith("(nowcast)")]
+    previous["year"] = pd.to_numeric(previous["year"], errors="coerce").astype("Int64")
+    for column in ("period", "age_band", "category", "household_type", "area_type", "unit"):
+        previous[column] = previous[column].astype(str).replace({"nan": pd.NA, "<NA>": pd.NA})
+    return previous
 
 
 def assemble(frames: list[pd.DataFrame]) -> pd.DataFrame:
@@ -551,68 +559,72 @@ def assemble(frames: list[pd.DataFrame]) -> pd.DataFrame:
 
 def derive_tables(
     long: pd.DataFrame,
-    refs: pd.DataFrame,
-    f: CachedFetcher,
-    home_m2: float,
+    references: pd.DataFrame,
+    fetcher: CachedFetcher,
+    home_size_square_metres: float,
     status: list[tuple],
     timings: list[tuple[str, float]],
 ) -> dict[str, pd.DataFrame]:
     """Every derived table; one that fails is empty and reported in `status`."""
 
-    def timed(name, fn):
-        t0 = time.time()
+    def timed(name, function):
+        started = time.time()
         try:
-            df = fn()
+            df = function()
             status.append(("derived", name, "ok", len(df), ""))
         except Exception as e:
             df = pd.DataFrame()
             status.append(("derived", name, "FAILED", 0, f"{type(e).__name__}: {str(e)[:200]}"))
             log.exception("derived %s failed", name)
-        timings.append((name, time.time() - t0))
+        timings.append((name, time.time() - started))
         log.info("derived %-22s %7d rows  (%.1fs)", name, len(df), timings[-1][1])
         return df
 
-    t0 = time.time()
-    ctx = Ctx(long, refs)
-    timings.append(("Ctx index build", time.time() - t0))
+    started = time.time()
+    context = DeriveContext(long, references)
+    timings.append(("derive-context index build", time.time() - started))
     steps = [
-        ("earnings_ppp", lambda: derive_earnings_ppp(long, ctx)),
-        ("real_wage_history", lambda: derive_real_wages(long, ctx)),
-        ("couple_budget", lambda: derive_couple_budget(long, ctx)),
-        ("life_events", lambda: derive_life_events(long, ctx, home_m2)),
-        ("mobility_summary", lambda: derive_mobility(long, ctx)),
-        ("expat_tax", lambda: derive_expat_tax(long, ctx)),
-        ("earnings_profile", lambda: derive_earnings_profile(long, ctx)),
-        ("tax_curve", lambda: derive_tax_curve(long, ctx)),
-        ("fx_ppp", lambda: derive_fx_ppp(ctx)),
-        ("context_series", lambda: derive_context(long, ctx)),
-        ("labour_market", lambda: derive_labour_market(long, ctx)),
-        ("education_pay", lambda: derive_education_pay(long, ctx)),
-        ("family", lambda: derive_family(long, ctx)),
-        ("budget_coverage", lambda: derive_budget_coverage(long, ctx)),
-        ("pensions", lambda: derive_pensions(long, ctx)),
-        ("market_index", lambda: derive_market_index(long, ctx)),
-        ("us_states", lambda: derive_us_states(long, ctx)),
-        ("mortgage_longrun", lambda: derive_mortgage_longrun(long, ctx)),
-        ("rates", lambda: derive_rates(long, ctx)),
-        ("university", lambda: derive_university(long, ctx)),
-        ("portfolio", lambda: derive_portfolio(long, ctx)),
-        ("price_outlook", lambda: derive_price_outlook(long, ctx)),
-        ("us_career", lambda: derive_us_career(long, ctx)),
-        ("cohort", lambda: derive_cohort(long, ctx)),
-        ("start_wealth", lambda: derive_start_wealth(long, ctx)),
-        ("us_history", lambda: derive_us_history(long, ctx)),
-        ("eu_history", lambda: derive_eu_history(long, ctx)),
+        ("earnings_ppp", lambda: derive_earnings_ppp(long, context)),
+        ("real_wage_history", lambda: derive_real_wages(long, context)),
+        ("couple_budget", lambda: derive_couple_budget(long, context)),
+        ("life_events", lambda: derive_life_events(long, context, home_size_square_metres)),
+        ("mobility_summary", lambda: derive_mobility(long, context)),
+        ("expat_tax", lambda: derive_expat_tax(long, context)),
+        ("earnings_profile", lambda: derive_earnings_profile(long, context)),
+        ("tax_curve", lambda: derive_tax_curve(long, context)),
+        ("fx_ppp", lambda: derive_fx_ppp(context)),
+        ("context_series", lambda: derive_context(long, context)),
+        ("labour_market", lambda: derive_labour_market(long, context)),
+        ("education_pay", lambda: derive_education_pay(long, context)),
+        ("family", lambda: derive_family(long, context)),
+        ("budget_coverage", lambda: derive_budget_coverage(long, context)),
+        ("pensions", lambda: derive_pensions(long, context)),
+        ("market_index", lambda: derive_market_index(long, context)),
+        ("us_states", lambda: derive_us_states(long, context)),
+        ("mortgage_longrun", lambda: derive_mortgage_longrun(long, context)),
+        ("rates", lambda: derive_rates(long, context)),
+        ("university", lambda: derive_university(long, context)),
+        ("portfolio", lambda: derive_portfolio(long, context)),
+        ("price_outlook", lambda: derive_price_outlook(long, context)),
+        ("us_career", lambda: derive_us_career(long, context)),
+        ("cohort", lambda: derive_cohort(long, context)),
+        ("start_wealth", lambda: derive_start_wealth(long, context)),
+        ("us_history", lambda: derive_us_history(long, context)),
+        ("eu_history", lambda: derive_eu_history(long, context)),
         ("hfcs_tables", lambda: hfcs_tables(long)),
-        ("scf_tables", lambda: scf_hfcs_tables(f)),
-        ("part_time", lambda: derive_part_time(long, ctx)),
-        ("scf_households", lambda: scf_households(f)),
+        ("scf_tables", lambda: scf_hfcs_tables(fetcher)),
+        ("part_time", lambda: derive_part_time(long, context)),
+        ("scf_households", lambda: scf_households(fetcher)),
     ]
-    derived = {name: timed(name, fn) for name, fn in steps}
+    derived = {name: timed(name, function) for name, function in steps}
     derived["country_snapshot"] = timed(
         "country_snapshot",
         lambda: derive_snapshot(
-            long, ctx, derived["couple_budget"], derived["life_events"], derived["earnings_ppp"]
+            long,
+            context,
+            derived["couple_budget"],
+            derived["life_events"],
+            derived["earnings_ppp"],
         ),
     )
     return derived
@@ -621,37 +633,37 @@ def derive_tables(
 def write_tables(
     out: Path,
     long: pd.DataFrame,
-    refs: pd.DataFrame,
+    references: pd.DataFrame,
     derived: dict[str, pd.DataFrame],
     log_rows: list[dict],
     timings: list[tuple[str, float]],
     derive_only: bool,
 ) -> None:
-    t0 = time.time()
+    started = time.time()
     if not derive_only:  # unchanged in --derive-only mode (and ~1 min to write)
         write(long, out / "econ_long")
         write(to_annual(long), out / "econ_annual")
-    refs.to_csv(out / "reference_values.csv", index=False)
+    references.to_csv(out / "reference_values.csv", index=False)
     for name, df in derived.items():
         if not df.empty:
             write(df, out / name)
     pd.DataFrame(log_rows).to_csv(out / "fetch_log.csv", index=False)
-    timings.append(("write CSVs", time.time() - t0))
+    timings.append(("write CSVs", time.time() - started))
 
 
 def calibrate_levels(out: Path, status: list[tuple], timings: list[tuple[str, float]]) -> None:
     """Each country's spending level: the simulated population saves the national rate
     (needs the tables just written; econsim.calibrate)."""
-    t0 = time.time()
+    started = time.time()
     try:
-        lv = write_levels(str(out))
-        status.append(("derived", "spending_level", "ok", len(lv), ""))
+        levels = write_levels(str(out))
+        status.append(("derived", "spending_level", "ok", len(levels), ""))
     except Exception as e:  # noqa: BLE001 - the app falls back to level 1
         status.append(
             ("derived", "spending_level", "FAILED", 0, f"{type(e).__name__}: {str(e)[:200]}")
         )
         log.exception("spending level calibration failed")
-    timings.append(("spending levels", time.time() - t0))
+    timings.append(("spending levels", time.time() - started))
 
 
 def print_timings(timings: list[tuple[str, float]], log_rows: list[dict], total: float) -> None:
@@ -660,7 +672,7 @@ def print_timings(timings: list[tuple[str, float]], log_rows: list[dict], total:
         print(f"  {n:<24} {t:7.1f}s")
     net = pd.DataFrame(log_rows)
     if not net.empty and "elapsed_s" in net:
-        net["host"] = net["url"].map(lambda u: urlparse(u).netloc)
+        net["host"] = net["url"].map(lambda url: urlparse(url).netloc)
         by_host = (
             net.groupby("host")["elapsed_s"]
             .agg(["count", "sum", "max"])
@@ -703,9 +715,9 @@ def print_failed_requests(log_rows: list[dict]) -> None:
     )
     if bad.empty:
         return
-    bad = bad.assign(host=bad["url"].map(lambda u: urlparse(u).netloc))
+    bad = bad.assign(host=bad["url"].map(lambda url: urlparse(url).netloc))
     print(f"\nRequests that got no fresh data ({len(bad)}; stale cache or nothing used)")
-    for (host, how), g in bad.groupby(["host", "how"]):
-        labels = [str(x) for x in g["label"]]
+    for (host, how), rows in bad.groupby(["host", "how"]):
+        labels = [str(x) for x in rows["label"]]
         more = f" (+{len(labels) - 6} more)" if len(labels) > 6 else ""
-        print(f"  {host:<28} {how:<12} {len(g):>3}  {', '.join(labels[:6])}{more}")
+        print(f"  {host:<28} {how:<12} {len(rows):>3}  {', '.join(labels[:6])}{more}")

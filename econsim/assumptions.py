@@ -15,7 +15,7 @@ WEALTH_MPC = 0.04  # share of free savings spent per year before retirement
 BUDGET_ELASTICITY_HIGH = 0.4  # spending vs income above the survey couple's (below:
 #                                   Plan.budget_elasticity, 1.0); both fitted on the US and
 #                                   euro-area backtests incl. the spread within cohorts
-PORTFOLIO_K = 1.0  # free savings (years of income) at which a household's
+PORTFOLIO_HALFWAY_WEALTH = 1.0  # free savings (years of income) at which a household's
 #                                   mix is halfway from typical households' (bottom 70%) to
 #                                   the whole household sector's (led by the wealthiest)
 WEALTH_MPC_DECLINE = 0.0  # share of savings spent x (1 + savings/income)^-this
@@ -33,7 +33,7 @@ HOME_DRIFT = ((999, 0.0),)  # owned home vs the price index, by age: none - a re
 # A household that would run out of money cuts discretionary spending (up to MAX_SQUEEZE
 # of it) before borrowing - liquidity constraints (Deaton 1991, Zeldes 1989); children's
 # costs count CHILD_DISCRETIONARY. Beyond BORROW_LIMIT, living costs are cut by up to
-# SUBSIST_CUT.
+# SUBSISTENCE_CUT.
 DISCRETIONARY = {
     "budget:recreation",
     "budget:restaurants_hotels",
@@ -45,10 +45,10 @@ DISCRETIONARY = {
 MAX_SQUEEZE = 0.5
 CHILD_DISCRETIONARY = 0.4
 BORROW_LIMIT = 0.25  # unsecured debt a household can carry, x a year's net income
-SUBSIST_CUT = 0.3  # beyond it, living costs are cut by up to this share
+SUBSISTENCE_CUT = 0.3  # beyond it, living costs are cut by up to this share
 
 # ---------------------------------------------------------------- living budget
-VEHICLE_CATS = {
+VEHICLE_LINES = {
     "vehicle_purchase",
     "fuel_vehicle",
     "vehicle_maintenance",
@@ -57,10 +57,10 @@ VEHICLE_CATS = {
     "vehicle_running",
     "vehicle_all",
 }
-HEALTH_INS_CATS = {"insurance_health", "health_insurance_mandatory"}
+HEALTH_INSURANCE_LINES = {"insurance_health", "health_insurance_mandatory"}
 # spending per person (scaled for children): food, clothes, recreation, ... - energy,
 # internet, furnishings, insurance or council tax barely change with children
-PER_PERSON_CATS = {
+PER_PERSON_LINES = {
     "groceries",
     "clothing",
     "recreation",
@@ -76,7 +76,7 @@ PER_PERSON_CATS = {
 PRICE_TREND_YEARS = 10  # how long today's relative price trends continue
 YOUNG_DRIVER = ((25, 1.7), (30, 1.25))  # car insurance x this below these ages
 FPL_2025 = (10_150.0, 5_500.0)  # HHS poverty guideline 2025: 10,150 + 5,500 per person
-IRL_PRIVATE_HEALTH = (1600.0, 400.0)  # EUR/yr adult, child (VHI/Laya/Irish Life mid plan)
+IRELAND_PRIVATE_HEALTH = (1600.0, 400.0)  # EUR/yr adult, child (VHI/Laya/Irish Life mid plan)
 LTC_DEFAULT = {
     "USA": (
         74_400,
@@ -95,13 +95,12 @@ RENT_ELASTICITY = 0.4  # US: rent of a new lease vs (permanent) income: 0.41-0.4
 #                        education x age as the instrument (0.2 on one year's income);
 #                        renter-movers 0.38 (Goodman & Kawai 1986), most studies 0.3-0.5
 #                        (Mayo 1981)
-TENURE_DISCOUNT = 0.015  # sitting tenants' rent rises this much less a year than market
-#                          rents: -7 to -8% after 2-4 years, -13 to -17% after 5-9 (2013,
-#                          2018; same size of home, area, income - partly tenants keeping
-#                          cheap homes); Austria 1.3%/yr (Knell 2025), Canada -19% after
-#                          5+ years (StatCan 2025). x the country's mover_scale: the
-#                          rent index follows all tenancies, and leases reset on moving
-#                          are what lift it above a sitting tenant's rent
+TENURE_DISCOUNT = 0.015  # US: sitting tenants' rent rises this much less a year than the
+#                          rent index (Knell 2025; ACS 2013/2018: -7 to -8% after 2-4 years,
+#                          -13 to -17% after 5-9, same size of home, area and income).
+#                          Countries without a row in renting.csv; each country's own
+#                          value (measured in DEU, AUT; elsewhere by how often renters
+#                          move) is in renting.csv (tools/rent_research.py)
 RENTER_MOVES = (  # US: married renters who moved in the last year, by age (CPS ASEC);
     #               x the country's renting.csv mover_scale
     (25, 0.35),
@@ -115,20 +114,21 @@ RENTER_MOVES = (  # US: married renters who moved in the last year, by age (CPS 
 )
 RENT_BURDEN_MAX = 0.6  # rent above this share of net income (HUD's "severe" burden: half
 #                        of gross income) and a cheaper place is found: move
-RENT_CHILD_FACTOR = (1.07, 1.16)  # new lease with 1 / 2+ children vs none, same income and
-#                                   area (ACS: +5-8% / +11-16%); a country's own data first
+RENT_CHILD_FACTOR = (1.07, 1.16)  # US: new lease with 1 / 2+ children vs none, same income
+#                                   and area (ACS: +5-8% / +11-16%); each country's own
+#                                   (Eurostat tables, at the same income) in renting.csv
 
 # ---------------------------------------------------------------- homes and mortgages
-CH_STYLE = {"CHE", "LIE"}  # interest-only first mortgage, 2nd tranche amortised
+SWISS_STYLE_MORTGAGE = {"CHE", "LIE"}  # interest-only first mortgage, 2nd tranche amortised
 OWNER_MAINTENANCE_PCT = 0.7  # upkeep beyond the minor repairs already in the budget
 MOVING_PCT = 1.0  # removals + furnishing a bigger home, % of the price
-REFI_COUNTRIES = {"USA", "DNK"}  # loans repaid without penalty: refinanced when cheaper
-REFI_GAP = 0.01  # refinance when new loans cost this much less
-REFI_COST = 0.01  # closing costs, added to the balance
+REFINANCE_COUNTRIES = {"USA", "DNK"}  # loans repaid without penalty: refinanced when cheaper
+REFINANCE_GAP = 0.01  # refinance when new loans cost this much less
+REFINANCE_COST = 0.01  # closing costs, added to the balance
 
 # ---------------------------------------------------------------- people
 PAY_BANDS = ((30, "25-34"), (40, "35-44"), (50, "45-54"), (60, "55-64"))  # band midpoints
-SW_EDU = {
+START_WEALTH_EDUCATION = {
     "bachelor": "degree",
     "master_plus": "degree",
     "short_tertiary": "no_degree",

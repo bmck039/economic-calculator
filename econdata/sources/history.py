@@ -16,7 +16,7 @@ from econdata.tidy import frame
 log = logging.getLogger("econ")
 
 
-FF_FACTORS = (
+FAMA_FRENCH_US = (
     "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/F-F_Research_Data_Factors_CSV.zip"
 )
 
@@ -36,24 +36,26 @@ US_HISTORY = {
 }
 
 
-FF_EUROPE = "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/Europe_3_Factors_CSV.zip"
+FAMA_FRENCH_EUROPE = (
+    "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/Europe_3_Factors_CSV.zip"
+)
 
 
-def french_annual(f: CachedFetcher, url: str, label: str) -> dict[int, tuple[float, float]]:
+def french_annual(fetcher: CachedFetcher, url: str, label: str) -> dict[int, tuple[float, float]]:
     """Kenneth French data library: year -> (market minus risk-free, risk-free), % (USD)."""
-    b = f.get(url, label=label, validate=is_zip, timeout=120)
-    z = zipfile.ZipFile(io.BytesIO(b))
-    txt = z.open(z.namelist()[0]).read().decode("latin-1")
-    ann = txt[txt.index("Annual Factors") :]
+    body = fetcher.get(url, label=label, validate=is_zip, timeout=120)
+    archive = zipfile.ZipFile(io.BytesIO(body))
+    text = archive.open(archive.namelist()[0]).read().decode("latin-1")
+    annual_part = text[text.index("Annual Factors") :]
     out = {}
-    for line in ann.splitlines()[2:]:
-        p = [x.strip() for x in line.split(",")]
-        if len(p) >= 5 and p[0].isdigit():
-            out[int(p[0])] = (float(p[1]), float(p[4]))
+    for line in annual_part.splitlines()[2:]:
+        fields = [x.strip() for x in line.split(",")]
+        if len(fields) >= 5 and fields[0].isdigit():
+            out[int(fields[0])] = (float(fields[1]), float(fields[4]))
     return out
 
 
-def history_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def history_europe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """European stock market total returns in USD (Kenneth French data library: developed
     Europe, value-weighted); converted to each currency in derive_eu_history."""
     rows = [
@@ -61,10 +63,12 @@ def history_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
             "iso3": "EA",
             "statistic": "equity_return_usd",
             "period": str(y),
-            "value": mkt + rf,
+            "value": market + risk_free,
             "series": "Kenneth French data library (Europe market)",
         }
-        for y, (mkt, rf) in french_annual(f, FF_EUROPE, "french:europe3").items()
+        for y, (market, risk_free) in french_annual(
+            fetcher, FAMA_FRENCH_EUROPE, "french:europe3"
+        ).items()
     ]
     return frame(
         pd.DataFrame(rows),
@@ -75,33 +79,35 @@ def history_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def history_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def history_us(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """What US prices, rates, returns and wages did, year by year (FRED; stock market
     returns from the Kenneth French data library: CRSP value-weighted market)."""
     rows = []
-    for key, sid in list(US_HISTORY.items()) + [(f"cpi:{k}", v) for k, v in US_CPI_PARTS.items()]:
+    for key, series_id in list(US_HISTORY.items()) + [
+        (f"cpi:{k}", value) for k, value in US_CPI_PARTS.items()
+    ]:
         try:
-            a = _annual(cpi_series(f, sid))
+            annual = _annual(cpi_series(fetcher, series_id))
         except FetchError as e:
-            log.warning("history %s skipped: %s", sid, str(e)[:120])
+            log.warning("history %s skipped: %s", series_id, str(e)[:120])
             continue
         rows += [
             {
                 "iso3": "USA",
                 "statistic": key,
                 "period": str(y),
-                "value": v,
-                "series": f"FRED {sid}",
+                "value": value,
+                "series": f"FRED {series_id}",
             }
-            for y, v in a.items()
+            for y, value in annual.items()
         ]
-    for y, (mkt, rf) in french_annual(f, FF_FACTORS, "french:ff3").items():
+    for y, (market, risk_free) in french_annual(fetcher, FAMA_FRENCH_US, "french:ff3").items():
         rows.append(
             {
                 "iso3": "USA",
                 "statistic": "equity_return",
                 "period": str(y),
-                "value": mkt + rf,
+                "value": market + risk_free,
                 "series": "Kenneth French data library (CRSP market)",
             }
         )
@@ -110,7 +116,7 @@ def history_us(f: CachedFetcher, since: int | None) -> pd.DataFrame:
                 "iso3": "USA",
                 "statistic": "tbill_return",
                 "period": str(y),
-                "value": rf,
+                "value": risk_free,
                 "series": "Kenneth French data library",
             }
         )

@@ -351,9 +351,9 @@ microdata (`python -m tools.rent_research`, Census ACS PUMS 2013-2023 and CPS AS
 |---|---|---|
 | Couples who move each year | 35% under 25, 28% at 25-29, 19% at 30-34, 16% at 35-39, ~10% after 40 (CPS ASEC) | The same, by partner 1's age; other countries scaled (below) |
 | Why they move | Job 27%, a better or bigger home or area 26%, family 21%, a cheaper home 10% | A move takes a new lease at today's market for the household |
-| Sitting tenants vs new leases | −7 to −8% after 2-4 years, −13 to −17% after 5-9 (same size of home, area and income) | Their rent rises 1.5%/yr less than the rent index (× how often the country's renters move: the index follows all tenancies, and leases reset on moving are what lift it) |
+| Sitting tenants vs new leases | −7 to −8% after 2-4 years, −13 to −17% after 5-9 (same size of home, area and income) | Their rent rises 1.5%/yr less than the rent index (Knell 2025); each country's own discount below |
 | Rent vs income (new leases) | 0.41-0.43 with permanent income (education × age as instruments; 0.2 on one year's income). Studies: renters 0.3-0.5 (Mayo 1981; Goodman & Kawai) | ^0.4 in the US (before v0.9.2: ^0.75, every year); other countries below |
-| Children (new leases, same income) | +5-8% with one, +11-16% with two | +7% / +16% (US; a country's own EU-SILC ratios where published) |
+| Children (new leases, same income) | +5-8% with one, +11-16% with two | +7% / +16% (US); each country's own below |
 | Unaffordable rent | | Above 60% of net income (HUD's "severe" burden is half of gross), the household moves somewhere cheaper |
 
 **Every other country** (`econsim/params/renting.csv`, `python -m tools.rent_research
@@ -369,8 +369,33 @@ microdata (`python -m tools.rent_research`, Census ACS PUMS 2013-2023 and CPS AS
 - **How often renters move.** The share of tenants at market rent who moved in the last
   five years (EU-SILC 2012, `ilc_hcmp05`; the US from the ACS 2013, 73%), turned into a
   yearly hazard relative to the US, scales the US rates by age.
+- **What children add.** Eurostat's tenant housing costs of couples with one and two
+  children against couples under 65 without (`ilc_mded03`, 2015 on), less the part due
+  to those families' different incomes (`ilc_di04`, at the country's slope of rent on
+  income). The same method on US microdata gives +8% / +13%, against +7% / +16% measured
+  directly at the same income and in the same area. The tables also count tenants at a
+  reduced rent, who are more often families (`ilc_lvho02`), so each ratio is corrected for
+  that; the cost of a reduced-rent home (0.44 × market) is estimated as the value at which
+  the corrected ratios no longer depend on how many more families than couples rent at a
+  reduced rent. Countries with small samples are pulled toward the European average, and a
+  family renting at market rent pays at least what a couple does.
+- **The sitting-tenant discount.** Germany (Mikrozensus 2022: tenants who moved in from
+  2019 pay 9.1 €/m² against 8.0 for all) and Austria (Mikrozensus Wohnen 2024: contracts
+  under 2 years 9.3 €/m² against 7.4) publish rent by when the tenancy began. A
+  cross-section overstates the discount, because long tenancies are in cheaper homes (on
+  US microdata it implies about 3 times Knell's 1.5%). So each country's gap per year of
+  tenure is set against the US gap measured the same way (ACS 2023): Germany 0.7%/yr,
+  Austria 1.1%/yr. Elsewhere the discount follows how often renters move, at the power
+  fitted on those two (0.53): Italy 0.6%, France 1.1%, the UK 1.6%.
 - Countries with too few tenants in the upper quintiles take the European median (0.31);
   Canada takes the US values, and Liechtenstein Switzerland's moves.
+
+Europe's household survey microdata (EU-SILC) are released only to research institutions
+on application (as are the ECB's HFCS, LIS and the national surveys). Eurostat's free
+public-use files are synthetic: tested against the OECD's tables from the real survey,
+they reproduce rent levels by income quintile (correlation 0.94 in logs) but not how rent
+varies with income (rent burden falling 1.4 log points from the 2nd quintile to the top,
+against 0.5 in the real data), so they are not used.
 
 Elasticity / moves vs the US:
 
@@ -721,6 +746,9 @@ rebuild.
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 ```
 
+Code style: [STYLE.md](STYLE.md) (names, units, numbers, docstrings, which names are
+contracts). `tests/test_style.py` checks every name against `tests/vocabulary.txt`.
+
 CI runs the linter, the formatter check and the tests on every push. On a release, it
 runs the full suite on the built data (above). `FRED_SMOKE=1 pytest tests/test_fred.py`
 checks the live FRED endpoints.
@@ -775,12 +803,13 @@ them.
 - **Generation gaps for Europe** rest on four SES waves in 10-year bands, and borrow from
   the US how long gaps last.
 - **Singles.** The US backtest is on couples: singles are not tested.
-- **Renting outside the US.** How rent follows income and how often renters move are
-  measured for each country from published tables (OECD, EU-SILC), scaled by the US
-  microdata, not from each country's own microdata. The moves are from 2012. The
-  tenure discount is the US one, scaled by how often renters move. European rent
-  factors for children are EU-SILC averages without an income control (some are noisy,
-  e.g. Lithuania 1.9 for two children).
+- **Renting outside the US.** Every renting value is measured from published tables
+  (OECD, Eurostat, national statistics) and checked on US microdata, not computed from
+  each country's own microdata (available only to research institutions). The moves are
+  from 2012. The sitting-tenant discount is measured in Germany and Austria only;
+  elsewhere it follows how often renters move. Child factors at 1.00 (Ireland, Poland,
+  Portugal, Romania) mean the tables show no extra rent for families once income and
+  reduced rents are allowed for, more likely a limit of the tables than of families.
 - **Young buyers.** Forward from today, couples who start with little saved rarely manage
   a down payment. For example, two US graduates at 25 buy at 68 in the default plan, while
   the US median first-time buyer is 40. This is today's prices and rates set against young

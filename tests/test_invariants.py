@@ -15,15 +15,15 @@ pytestmark = pytest.mark.skipif(not DATA, reason="run build_econ_dataset.py firs
 
 
 @pytest.fixture(scope="module")
-def ds():
+def store():
     from econsim.data import DataStore
 
     return DataStore()
 
 
-def base(iso, **kw):
-    p = dict(
-        country=iso,
+def base(iso3, **options):
+    plan_options = dict(
+        country=iso3,
         earners=(Earner(23), Earner(24)),
         marriage_age=28,
         child_ages=(30, 33),
@@ -31,33 +31,33 @@ def base(iso, **kw):
         horizon_age=66,
         us_citizens=False,
     )
-    p.update(kw)
-    return Plan(**p)
+    plan_options.update(options)
+    return Plan(**plan_options)
 
 
-def run(ds, plan, cd=None):
+def run(store, plan, country_data=None):
     from econsim.engine import simulate
 
-    return simulate(plan, cd or ds.country(plan.country), ds.us_params())
+    return simulate(plan, country_data or store.country(plan.country), store.us_params())
 
 
-def isos(ds):
-    return [c for c, _ in ds.countries()]
+def countries(store):
+    return [iso3 for iso3, _ in store.countries()]
 
 
-def test_no_nan_inf_or_negative_costs(ds):
-    for iso in isos(ds):
-        y = run(ds, base(iso)).years
-        num = y.select_dtypes("number")
-        assert np.isfinite(num.to_numpy()).all(), iso
+def test_no_missing_infinite_or_negative_costs(store):
+    for iso3 in countries(store):
+        y = run(store, base(iso3)).years
+        count = y.select_dtypes("number")
+        assert np.isfinite(count.to_numpy()).all(), iso3
         costs = [
-            c
-            for c in y
-            if c.startswith("budget:")
-            or c in ("rent", "childcare", "children", "health", "cars", "owner_costs")
+            column
+            for column in y
+            if column.startswith("budget:")
+            or column in ("rent", "childcare", "children", "health", "cars", "owner_costs")
         ]
-        assert (y[costs] >= -1e-6).all().all(), (iso, y[costs].min()[y[costs].min() < 0])
-        assert (y["income_tax_local"] >= -1e-6).all() or iso == "USA", iso
+        assert (y[costs] >= -1e-6).all().all(), (iso3, y[costs].min()[y[costs].min() < 0])
+        assert (y["income_tax_local"] >= -1e-6).all() or iso3 == "USA", iso3
         assert (
             y["net_income"]
             <= y["gross"]
@@ -66,17 +66,17 @@ def test_no_nan_inf_or_negative_costs(ds):
             + y["pension_income"]
             + y["old_age_assistance"]
             + 1e-6
-        ).all(), iso
+        ).all(), iso3
 
 
-def test_more_rent_less_wealth_and_more_pay_more_wealth(ds):
-    for iso in isos(ds):
-        cd = ds.country(iso)
+def test_more_rent_less_wealth_and_more_pay_more_wealth(store):
+    for iso3 in countries(store):
+        country_data = store.country(iso3)
 
-        def nw(p, c=cd):
+        def net_worth_at_end(plan_now, country_now=country_data):
             """Net worth in the last working year, plus the old-age assistance needed
             later (two renters who both run out end at 0 whatever their rent)."""
-            y = run(ds, p, c).years
+            y = run(store, plan_now, country_now).years
             return (
                 y.loc[~y["retired"].astype(bool), "net_worth"].iloc[-1]
                 - y["old_age_assistance"].sum()
@@ -84,42 +84,51 @@ def test_more_rent_less_wealth_and_more_pay_more_wealth(ds):
 
         # couples without children, who save (with children many live pay cheque to pay
         # cheque, and then more rent means less spending, not less wealth)
-        p = base(
-            iso, buy_house_age=None, horizon_age=None, rent=cd.rent.value, child_ages=(None, None)
+        custom_plan = base(
+            iso3,
+            buy_house_age=None,
+            horizon_age=None,
+            rent=country_data.rent.value,
+            child_ages=(None, None),
         )
-        hi_rent = replace(p, rent=cd.rent.value * 1.3)
+        higher_rent = replace(custom_plan, rent=country_data.rent.value * 1.3)
         # a couple living pay cheque to pay cheque cuts other spending instead: no richer
-        assert nw(hi_rent) <= nw(p) + 0.01 * abs(nw(p)) + 1000, iso
-        if "p75" in cd.earnings:
-            rich = replace(p, earners=(Earner(23, "p75"), Earner(24, "p75")))
-            assert nw(rich) > nw(p), iso
+        assert (
+            net_worth_at_end(higher_rent)
+            <= net_worth_at_end(custom_plan) + 0.01 * abs(net_worth_at_end(custom_plan)) + 1000
+        ), iso3
+        if "p75" in country_data.earnings:
+            rich = replace(custom_plan, earners=(Earner(23, "p75"), Earner(24, "p75")))
+            assert net_worth_at_end(rich) > net_worth_at_end(custom_plan), iso3
             # a couple that saves (modest lifestyle): strictly less
             saver = replace(rich, budget_scale=0.6)
-            assert nw(replace(saver, rent=cd.rent.value * 1.3)) < nw(saver), iso
+            assert net_worth_at_end(
+                replace(saver, rent=country_data.rent.value * 1.3)
+            ) < net_worth_at_end(saver), iso3
 
 
-def test_purchase_event_matches_ownership(ds):
-    for iso in isos(ds):
-        r = run(ds, base(iso))
-        y = r.years
-        bought = [e for e in r.events if e["event"] == "House purchase"]
-        assert bool(bought) == bool(y["owned"].any()), iso
+def test_purchase_event_matches_ownership(store):
+    for iso3 in countries(store):
+        result = run(store, base(iso3))
+        y = result.years
+        bought = [e for e in result.events if e["event"] == "House purchase"]
+        assert bool(bought) == bool(y["owned"].any()), iso3
         if bought:
             first = int(y.loc[y["owned"], "age1"].iloc[0])
-            assert first == bought[0]["age"], iso
-            assert (y.loc[y["owned"], "home_value"] > 0).all(), iso
+            assert first == bought[0]["age"], iso3
+            assert (y.loc[y["owned"], "home_value"] > 0).all(), iso3
 
 
-def test_saving_rate_does_not_trend_with_economic_growth_alone(ds):
+def test_saving_rate_does_not_trend_with_economic_growth_alone(store):
     """With a flat career and no life events, faster economy-wide wage growth must not
     raise the saving rate over time (spending norms rise with average incomes). Not the
     US: its brackets are indexed to prices, so real growth means bracket creep."""
     from econsim.engine import simulate
 
-    for iso in ("DEU", "POL", "FRA"):
-        cd = ds.country(iso)
-        p = base(
-            iso,
+    for iso3 in ("DEU", "POL", "FRA"):
+        country_data = store.country(iso3)
+        custom_plan = base(
+            iso3,
             earners=(Earner(30, career_growth=0), Earner(30, career_growth=0)),
             marriage_age=None,
             child_ages=(None, None),
@@ -127,39 +136,57 @@ def test_saving_rate_does_not_trend_with_economic_growth_alone(ds):
             horizon_age=60,
             unemployment_risk=False,
         )
-        s = {}
-        for g in (0.0, 2.0):
+        saving_change = {}
+        for growth_pct in (0.0, 2.0):
             y = simulate(
-                replace(p, real_wage_growth=g, home_real_appreciation=g), cd, ds.us_params()
+                replace(
+                    custom_plan, real_wage_growth=growth_pct, home_real_appreciation=growth_pct
+                ),
+                country_data,
+                store.us_params(),
             ).years
-            s[g] = y["saving_rate"].iloc[-1] - y["saving_rate"].iloc[1]
-        assert abs(s[2.0] - s[0.0]) < 0.03, (iso, s)
+            saving_change[growth_pct] = y["saving_rate"].iloc[-1] - y["saving_rate"].iloc[1]
+        assert abs(saving_change[2.0] - saving_change[0.0]) < 0.03, (iso3, saving_change)
 
 
-def test_pension_only_keeps_savings_and_households_hold_deposits(ds):
-    for iso in ("DEU", "USA", "POL"):
-        cd = ds.country(iso)
+def test_pension_only_keeps_savings_and_households_hold_deposits(store):
+    for iso3 in ("DEU", "USA", "POL"):
+        country_data = store.country(iso3)
         # a couple with savings to spend down (modest lifestyle)
-        p = base(
-            iso, horizon_age=None, earners=(Earner(23, "p75"), Earner(24, "p75")), budget_scale=0.6
+        custom_plan = base(
+            iso3,
+            horizon_age=None,
+            earners=(Earner(23, "p75"), Earner(24, "p75")),
+            budget_scale=0.6,
         )
-        down, keep = run(ds, p, cd), run(ds, replace(p, spend_down=False), cd)
+        down, keep = (
+            run(store, custom_plan, country_data),
+            run(store, replace(custom_plan, spend_down=False), country_data),
+        )
         old = down.years["retired"].astype(bool)
-        assert keep.years["net_worth"].iloc[-1] > down.years["net_worth"].iloc[-1], iso
+        assert keep.years["net_worth"].iloc[-1] > down.years["net_worth"].iloc[-1], iso3
         assert (
             keep.years.loc[old, "expenses_recurring"].sum()
             < down.years.loc[old, "expenses_recurring"].sum()
-        ), iso
+        ), iso3
         # households' own mix: some savings stay in the bank at (low) deposit rates
-        inp = down.inputs
-        assert 5 < inp["deposit_share"]["value"] < 95, iso
-        assert inp["deposit_return"]["value"] < inp["return_nominal"]["value"], iso
+        inputs = down.inputs
+        assert 5 < inputs["deposit_share"]["value"] < 95, iso3
+        assert inputs["deposit_return"]["value"] < inputs["return_nominal"]["value"], iso3
         # (a couple with savings, without the wealth effect that spends them, and in
         # typical households' mix throughout - not moving toward the sector's)
-        p = replace(p, wealth_mpc=0.0, starting_savings=200_000.0, portfolio_wealth_k=0.0)
-        down = run(ds, p, cd)
-        all_in = run(
-            ds, replace(p, deposit_share=0.0, equity_share=inp["equity_share"]["value"] / 100), cd
+        custom_plan = replace(
+            custom_plan, wealth_mpc=0.0, starting_savings=200_000.0, portfolio_wealth_k=0.0
         )
-        at_ret = lambda y: y.loc[~y["retired"].astype(bool), "net_worth"].iloc[-1]  # noqa
-        assert at_ret(all_in.years) > at_ret(down.years), iso
+        down = run(store, custom_plan, country_data)
+        all_in = run(
+            store,
+            replace(
+                custom_plan, deposit_share=0.0, equity_share=inputs["equity_share"]["value"] / 100
+            ),
+            country_data,
+        )
+        net_worth_at_retirement = lambda years: years.loc[
+            ~years["retired"].astype(bool), "net_worth"
+        ].iloc[-1]  # noqa
+        assert net_worth_at_retirement(all_in.years) > net_worth_at_retirement(down.years), iso3

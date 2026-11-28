@@ -24,83 +24,108 @@ import warnings
 import numpy as np
 import pandas as pd
 
-from .data import DATA_DIR, DataStore
+from .data import DATA_FOLDER, DataStore
 from .engine import simulate
 from .model import Earner, Plan
 
 AGES = (28, 38, 48, 58)
-PCTS = (("p25", 0.3), ("median", 0.4), ("p75", 0.3))
+PERCENTILE_WEIGHTS = (("p25", 0.3), ("median", 0.4), ("p75", 0.3))
 KIDS = ((None, None), "two")  # no children / two (born at 30 and 33)
 
 
-def population_saving(cd, us=None, **kw) -> dict:
-    num = den = 0.0
+def population_saving(country_data, us=None, **plan_options) -> dict:
+    saving_total = income_total = 0.0
     rows = []
-    for a in AGES:
-        for pct, w in PCTS:
-            if pct not in cd.earnings and pct != "median":
+    for age in AGES:
+        for pct, weight in PERCENTILE_WEIGHTS:
+            if pct not in country_data.earnings and pct != "median":
                 continue
             for kids in KIDS:
-                ca = (None, None) if kids != "two" else (30, 33)
-                p = Plan(
-                    cd.iso3,
-                    (Earner(a, pct), Earner(a, pct)),
-                    horizon_age=a + 2,
-                    child_ages=ca,
-                    marriage_age=a,
+                child_ages = (None, None) if kids != "two" else (30, 33)
+                plan = Plan(
+                    country_data.iso3,
+                    (Earner(age, pct), Earner(age, pct)),
+                    horizon_age=age + 2,
+                    child_ages=child_ages,
+                    marriage_age=age,
                     buy_house_age=None,
-                    **kw,
+                    **plan_options,
                 )
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    y = simulate(p, cd, us).years
-                r = y.iloc[1]
-                s = r["saving"] + r.get("employer_pension", 0.0)
-                inc = r["net_income"] + r.get("employer_pension", 0.0)
-                num += w * s
-                den += w * inc
-                rows.append((a, pct, kids, s / inc if inc else np.nan))
-    return {"rate": 100 * num / den if den else float("nan"), "cells": rows}
+                    years = simulate(plan, country_data, us).years
+                year2 = years.iloc[1]
+                saving = year2["saving"] + year2.get("employer_pension", 0.0)
+                income = year2["net_income"] + year2.get("employer_pension", 0.0)
+                saving_total += weight * saving
+                income_total += weight * income
+                rows.append((age, pct, kids, saving / income if income else np.nan))
+    return {
+        "rate": 100 * saving_total / income_total if income_total else float("nan"),
+        "cells": rows,
+    }
 
 
 def fit_level(
-    cd, national: float, us=None, lo: float = 0.7, hi: float = 2.0, tol: float = 0.25, **kw
+    country_data,
+    national: float,
+    us=None,
+    lowest: float = 0.7,
+    highest: float = 2.0,
+    tolerance: float = 0.25,
+    **plan_options,
 ) -> tuple[float, float]:
     """Spending level (x the survey basket raised to national accounts) at which the
     population saves the national rate: secant on [lo, hi]."""
 
-    def f(k):
+    def gap_to_national(level):
         return (
-            population_saving(cd, us, spending_level=k, budget_constraint=False, **kw)["rate"]
+            population_saving(
+                country_data, us, spending_level=level, budget_constraint=False, **plan_options
+            )["rate"]
             - national
         )
 
-    a, b = 1.0, 1.4
-    fa, fb = f(a), f(b)
+    level_before, level_now = 1.0, 1.4
+    gap_before, gap_now = gap_to_national(level_before), gap_to_national(level_now)
     for _ in range(6):
-        if abs(fb) < tol or fb == fa:
+        if abs(gap_now) < tolerance or gap_now == gap_before:
             break
-        c = min(max(b - fb * (b - a) / (fb - fa), lo), hi)
-        a, fa, b, fb = b, fb, c, f(c)
-    return round(b, 3), round(fb + national, 2)
+        level_next = min(
+            max(level_now - gap_now * (level_now - level_before) / (gap_now - gap_before), lowest),
+            highest,
+        )
+        level_before, gap_before, level_now, gap_now = (
+            level_now,
+            gap_now,
+            level_next,
+            gap_to_national(level_next),
+        )
+    return round(level_now, 3), round(gap_now + national, 2)
 
 
 def _fit_one(args):
-    data_dir, iso, kw = args
-    global _GROSS_DIR
-    _GROSS_DIR = data_dir
+    data_folder, iso3, plan_options = args
+    global _GROSS_FOLDER
+    _GROSS_FOLDER = data_folder
     warnings.simplefilter("ignore")
-    ds = DataStore(data_dir)
-    nat = target(ds, iso)
-    if nat is None:
+    store = DataStore(data_folder)
+    national = target(store, iso3)
+    if national is None:
         return None
-    cd = ds.country(iso)
-    k, got = fit_level(cd, nat, ds.us_params() if iso == "USA" else None, spending_fit=False, **kw)
+    country_data = store.country(iso3)
+    level, saving_model = fit_level(
+        country_data,
+        national,
+        store.us_params() if iso3 == "USA" else None,
+        spending_fit=False,
+        **plan_options,
+    )
     return {
-        "iso3": iso,
-        "spending_level": k,
-        "saving_model": got,
-        "saving_national": nat,
+        "iso3": iso3,
+        "spending_level": level,
+        "saving_model": saving_model,
+        "saving_national": national,
         "source": "fitted: a population of couples (25-64, pay percentiles 25-75, with "
         "and without children) saves the national accounts' household net saving rate "
         "(OECD; else Eurostat gross less the usual depreciation; at least 0%), on planned "
@@ -109,37 +134,41 @@ def _fit_one(args):
     }
 
 
-def write_levels(data_dir, workers: int = 16, **kw) -> pd.DataFrame:
+def write_levels(data_folder, workers: int = 16, **plan_options) -> pd.DataFrame:
     """spending_level.csv for every country (run after the data build). kw: plan settings
     (for trying other behaviour)."""
     from concurrent.futures import ProcessPoolExecutor
     from pathlib import Path
 
-    Path(f"{data_dir}/spending_level.csv").unlink(missing_ok=True)  # fit from scratch
-    isos = [i for i, _ in DataStore(data_dir).countries()]
-    with ProcessPoolExecutor(workers) as ex:
-        rows = [r for r in ex.map(_fit_one, [(data_dir, i, kw) for i in isos]) if r]
-    t = pd.DataFrame(rows)
+    Path(f"{data_folder}/spending_level.csv").unlink(missing_ok=True)  # fit from scratch
+    countries = [i for i, _ in DataStore(data_folder).countries()]
+    with ProcessPoolExecutor(workers) as pool:
+        rows = [
+            row
+            for row in pool.map(_fit_one, [(data_folder, i, plan_options) for i in countries])
+            if row
+        ]
+    levels = pd.DataFrame(rows)
     # each country as fitted (the 0% floor already tames national accounts that miss
     # informal income); countries without any saving rate take the median
-    med = float(np.exp(np.log(t["spending_level"]).median()))
-    t["level_fit"] = t["spending_level"]
-    have = set(t["iso3"])
+    median_level = float(np.exp(np.log(levels["spending_level"]).median()))
+    levels["level_fit"] = levels["spending_level"]
+    have = set(levels["iso3"])
     extra = [
         {
             "iso3": i,
-            "spending_level": round(med, 3),
+            "spending_level": round(median_level, 3),
             "level_fit": None,
             "saving_model": None,
             "saving_national": None,
             "source": "median of the countries with a national household saving rate",
         }
-        for i in isos
+        for i in countries
         if i not in have
     ]
-    t = pd.concat([t, pd.DataFrame(extra)], ignore_index=True)
-    t.to_csv(f"{data_dir}/spending_level.csv", index=False)
-    return t
+    levels = pd.concat([levels, pd.DataFrame(extra)], ignore_index=True)
+    levels.to_csv(f"{data_folder}/spending_level.csv", index=False)
+    return levels
 
 
 SAVING_FLOOR = 0.0  # national accounts where households "dissave" (Greece, Bulgaria,
@@ -147,19 +176,23 @@ SAVING_FLOOR = 0.0  # national accounts where households "dissave" (Greece, Bulg
 #                      working-age couple cannot run down savings for decades
 
 
-def target(ds, iso3: str):
+def target(store, iso3: str):
     """Household net saving rate (%), latest year: OECD national accounts; else Eurostat's
     gross rate less the median gross-net gap of countries with both. Floored at 0."""
-    snap = ds.snap[ds.snap["iso3"] == iso3] if not ds.snap.empty else ds.snap
-    v = None
+    snap = (
+        store.snapshot[store.snapshot["iso3"] == iso3]
+        if not store.snapshot.empty
+        else store.snapshot
+    )
+    rate = None
     if "household_net_saving_rate" in snap and snap["household_net_saving_rate"].notna().any():
-        v = float(snap["household_net_saving_rate"].iloc[0])
+        rate = float(snap["household_net_saving_rate"].iloc[0])
     else:
-        g = _gross().get("CHE" if iso3 == "LIE" else iso3)
+        gross = _gross().get("CHE" if iso3 == "LIE" else iso3)
         gap = _gross().get("_gap")
-        if g is not None and gap is not None:
-            v = g - gap
-    return None if v is None else max(v, SAVING_FLOOR)
+        if gross is not None and gap is not None:
+            rate = gross - gap
+    return None if rate is None else max(rate, SAVING_FLOOR)
 
 
 _GROSS: dict = {}
@@ -170,49 +203,51 @@ def _gross() -> dict:
     if not _GROSS:
         from pathlib import Path
 
-        p = Path(_GROSS_DIR or DATA_DIR) / "econ_long.parquet"
-        if p.exists():
-            L = pd.read_parquet(p, columns=["iso3", "measure", "year", "value"])
-            g = (
-                L[L["measure"] == "saving_rate_gross"]
+        path = Path(_GROSS_FOLDER or DATA_FOLDER) / "econ_long.parquet"
+        if path.exists():
+            long = pd.read_parquet(path, columns=["iso3", "measure", "year", "value"])
+            gross = (
+                long[long["measure"] == "saving_rate_gross"]
                 .dropna()
                 .sort_values("year")
                 .groupby("iso3")
                 .tail(1)
                 .set_index("iso3")["value"]
             )
-            n = (
-                L[L["measure"] == "saving_rate_net"]
+            net = (
+                long[long["measure"] == "saving_rate_net"]
                 .dropna()
                 .sort_values("year")
                 .groupby("iso3")
                 .tail(1)
                 .set_index("iso3")["value"]
             )
-            both = [i for i in g.index if i in n.index]
-            _GROSS.update({k: float(v) for k, v in g.items()})
+            both = [i for i in gross.index if i in net.index]
+            _GROSS.update({k: float(rate) for k, rate in gross.items()})
             if both:
-                _GROSS["_gap"] = float(np.median([g[i] - n[i] for i in both]))
+                _GROSS["_gap"] = float(np.median([gross[i] - net[i] for i in both]))
         _GROSS.setdefault("_none", 0)
     return _GROSS
 
 
-_GROSS_DIR = None
+_GROSS_FOLDER = None
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--countries", nargs="*")
-    a = ap.parse_args()
-    ds = DataStore()
-    us = ds.us_params()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--countries", nargs="*")
+    args = parser.parse_args()
+    store = DataStore()
+    us = store.us_params()
     out = []
-    for iso, name in ds.countries():
-        if a.countries and iso not in a.countries:
+    for iso3, name in store.countries():
+        if args.countries and iso3 not in args.countries:
             continue
-        cd = ds.country(iso)
-        r = population_saving(cd, us if iso == "USA" else None)
-        out.append({"iso3": iso, "model": round(r["rate"], 1), "national": target(ds, iso)})
+        country_data = store.country(iso3)
+        result = population_saving(country_data, us if iso3 == "USA" else None)
+        out.append(
+            {"iso3": iso3, "model": round(result["rate"], 1), "national": target(store, iso3)}
+        )
         print(out[-1], flush=True)
     pd.DataFrame(out).to_csv("saving_check.csv", index=False)
 

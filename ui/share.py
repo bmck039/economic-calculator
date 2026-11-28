@@ -10,12 +10,12 @@ import zlib
 from ui.names import VERSION
 
 
-def plain(v) -> bool:
+def plain(value) -> bool:
     """A value JSON keeps as it is (what widgets hold)."""
     return (
-        v is None
-        or isinstance(v, (bool, int, float, str))
-        or (isinstance(v, (list, tuple)) and all(plain(x) for x in v))
+        value is None
+        or isinstance(value, (bool, int, float, str))
+        or (isinstance(value, (list, tuple)) and all(plain(x) for x in value))
     )
 
 
@@ -29,19 +29,19 @@ def decode_share(text: str) -> dict | None:
     """Inverse of encode_share: {"v": version, "s": settings}, or None if the text is not
     a valid shared plan (ui.settings migrates older versions' names)."""
     try:
-        z = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-        d = zlib.decompressobj()
-        raw = d.decompress(z, 1_000_000)
-        if d.unconsumed_tail:  # refuse anything implausibly large
+        compressed = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(compressed, 1_000_000)
+        if decompressor.unconsumed_tail:  # refuse anything implausibly large
             return None
-        obj = json.loads(raw)
+        decoded = json.loads(raw)
     except (ValueError, zlib.error, TypeError):
         return None
     if (
-        not isinstance(obj, dict)
-        or not isinstance(obj.get("s"), dict)
-        or not isinstance(obj.get("v"), int)
-        or obj["v"] > VERSION
+        not isinstance(decoded, dict)
+        or not isinstance(decoded.get("s"), dict)
+        or not isinstance(decoded.get("v"), int)
+        or decoded["v"] > VERSION
     ):
         return None
-    return obj
+    return decoded

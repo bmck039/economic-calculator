@@ -26,8 +26,8 @@ class FetchError(RuntimeError):
 
 @dataclass
 class CachedFetcher:
-    cache_dir: Path
-    ttl_days: float = 30.0
+    cache_folder: Path
+    max_age_days: float = 30.0
     refresh: bool = False
     min_interval: dict[str, float] = field(
         default_factory=lambda: {
@@ -46,7 +46,7 @@ class CachedFetcher:
     _last_hit: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_folder.mkdir(parents=True, exist_ok=True)
         self.session = requests.Session()
         self.session.headers["User-Agent"] = USER_AGENT
 
@@ -58,8 +58,8 @@ class CachedFetcher:
         return url + ("&" if "?" in url else "?") + urlencode(items, safe="+,:")
 
     def _paths(self, full: str) -> tuple[Path, Path]:
-        h = hashlib.sha256(full.encode()).hexdigest()[:32]
-        return self.cache_dir / f"{h}.bin", self.cache_dir / f"{h}.json"
+        digest = hashlib.sha256(full.encode()).hexdigest()[:32]
+        return self.cache_folder / f"{digest}.bin", self.cache_folder / f"{digest}.json"
 
     def _throttle(self, host: str) -> None:
         gap = self.min_interval.get(host, self.default_interval)
@@ -92,12 +92,12 @@ class CachedFetcher:
         cached; otherwise FetchError (so an HTML error page is never cached as data)."""
         full = self.full_url(url, params)
         key = full if json_body is None else full + "#" + json.dumps(json_body, sort_keys=True)
-        body_p, meta_p = self._paths(key)
-        if body_p.exists() and meta_p.exists() and not self.refresh:
-            meta = json.loads(meta_p.read_text())
+        body_path, meta_path = self._paths(key)
+        if body_path.exists() and meta_path.exists() and not self.refresh:
+            meta = json.loads(meta_path.read_text())
             age_days = (time.time() - meta["fetched_ts"]) / 86400
-            body = body_p.read_bytes()
-            if age_days < self.ttl_days and (validate is None or validate(body)):
+            body = body_path.read_bytes()
+            if age_days < self.max_age_days and (validate is None or validate(body)):
                 self._log(label, full, "cache", age_days=round(age_days, 2), elapsed_s=0.0)
                 return body
 
@@ -105,81 +105,90 @@ class CachedFetcher:
         if self._host_fails.get(host, 0) >= self.host_fail_limit:
             self._log(label, full, "skipped")
             return self._fallback(
-                body_p, label, full, FetchError(f"{host} skipped: failed {self.host_fail_limit}x")
+                body_path,
+                label,
+                full,
+                FetchError(f"{host} skipped: failed {self.host_fail_limit}x"),
             )
-        last_err: Exception | None = None
+        last_error: Exception | None = None
         timeouts = 0
         for attempt in range(self.max_attempts):
             self._throttle(host)
-            t0 = time.monotonic()
+            started = time.monotonic()
             try:
-                r = self.session.request(
+                response = self.session.request(
                     method, full, timeout=(15, timeout), headers=headers, json=json_body
                 )
-                el = round(time.monotonic() - t0, 2)
-                if r.status_code == 429 or r.status_code >= 500:
-                    retry_after = r.headers.get("Retry-After")
+                seconds = round(time.monotonic() - started, 2)
+                if response.status_code == 429 or response.status_code >= 500:
+                    retry_after = response.headers.get("Retry-After")
                     delay = (
                         float(retry_after)
                         if retry_after and retry_after.isdigit()
                         else 5 * 2**attempt
                     )
-                    log.warning("%s -> HTTP %s, retrying in %.0fs", host, r.status_code, delay)
-                    self._log(label, full, f"http-{r.status_code}", elapsed_s=el)
+                    log.warning(
+                        "%s -> HTTP %s, retrying in %.0fs", host, response.status_code, delay
+                    )
+                    self._log(label, full, f"http-{response.status_code}", elapsed_s=seconds)
                     time.sleep(min(delay, 60))
-                    last_err = FetchError(f"HTTP {r.status_code}")
+                    last_error = FetchError(f"HTTP {response.status_code}")
                     continue
-                if r.status_code >= 400:
-                    self._log(label, full, f"http-{r.status_code}", elapsed_s=el)
-                    raise FetchError(f"HTTP {r.status_code}: {r.text[:300]}")
-                if validate is not None and not validate(r.content):
-                    self._log(label, full, "invalid-body", elapsed_s=el, bytes=len(r.content))
-                    raise FetchError(f"unexpected response body: {r.content[:160]!r}")
-                body_p.write_bytes(r.content)
-                meta_p.write_text(
+                if response.status_code >= 400:
+                    self._log(label, full, f"http-{response.status_code}", elapsed_s=seconds)
+                    raise FetchError(f"HTTP {response.status_code}: {response.text[:300]}")
+                if validate is not None and not validate(response.content):
+                    self._log(
+                        label, full, "invalid-body", elapsed_s=seconds, bytes=len(response.content)
+                    )
+                    raise FetchError(f"unexpected response body: {response.content[:160]!r}")
+                body_path.write_bytes(response.content)
+                meta_path.write_text(
                     json.dumps(
                         {
                             "url": redact(full),
                             "fetched_ts": time.time(),
                             "fetched_utc": datetime.now(timezone.utc).isoformat(),
-                            "bytes": len(r.content),
+                            "bytes": len(response.content),
                             "label": label,
                         }
                     )
                 )
                 self._host_fails[host] = 0
-                self._log(label, full, "network", bytes=len(r.content), elapsed_s=el)
-                return r.content
+                self._log(label, full, "network", bytes=len(response.content), elapsed_s=seconds)
+                return response.content
             except FetchError:
                 raise
             except requests.Timeout as e:
-                last_err = e
+                last_error = e
                 timeouts += 1
-                self._log(label, full, "timeout", elapsed_s=round(time.monotonic() - t0, 2))
+                self._log(label, full, "timeout", elapsed_s=round(time.monotonic() - started, 2))
                 if timeouts > self.max_timeout_retries:
                     break
             except requests.RequestException as e:
-                last_err = e
-                self._log(label, full, "conn-error", elapsed_s=round(time.monotonic() - t0, 2))
+                last_error = e
+                self._log(
+                    label, full, "conn-error", elapsed_s=round(time.monotonic() - started, 2)
+                )
                 time.sleep(3 * 2**attempt)
         self._host_fails[host] = self._host_fails.get(host, 0) + 1
-        return self._fallback(body_p, label, full, last_err)
+        return self._fallback(body_path, label, full, last_error)
 
-    def _fallback(self, body_p: Path, label: str, full: str, err) -> bytes:
-        if body_p.exists():  # stale cache beats nothing
-            log.warning("Using STALE cache for %s (%s)", label or full, err)
-            self._log(label, full, "stale-cache", error=str(err))
-            return body_p.read_bytes()
-        raise FetchError(f"{redact(full)}: {err}")
+    def _fallback(self, body_path: Path, label: str, full: str, error) -> bytes:
+        if body_path.exists():  # stale cache beats nothing
+            log.warning("Using STALE cache for %s (%s)", label or full, error)
+            self._log(label, full, "stale-cache", error=str(error))
+            return body_path.read_bytes()
+        raise FetchError(f"{redact(full)}: {error}")
 
-    def _log(self, label: str, url: str, how: str, **kw) -> None:
+    def _log(self, label: str, url: str, how: str, **fields) -> None:
         self.log_rows.append(
             {
                 "label": label,
                 "url": redact(url),
                 "how": how,
                 "time_utc": datetime.now(timezone.utc).isoformat(),
-                **kw,
+                **fields,
             }
         )
 
@@ -189,9 +198,9 @@ def redact(url: str) -> str:
     return re.sub(r"([?&](?:api_key|key)=)[^&]+", r"\1***", url)
 
 
-def is_json(b: bytes) -> bool:
-    return b.lstrip()[:1] in (b"{", b"[")
+def is_json(body: bytes) -> bool:
+    return body.lstrip()[:1] in (b"{", b"[")
 
 
-def is_zip(b: bytes) -> bool:
-    return b[:2] == b"PK"
+def is_zip(body: bytes) -> bool:
+    return body[:2] == b"PK"

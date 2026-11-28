@@ -23,78 +23,81 @@ log = logging.getLogger("econ")
 def parse_jsonstat(raw: bytes) -> pd.DataFrame:
     """Eurostat JSON-stat 2.0 -> long DataFrame: one column per dimension, plus
     '<dim>_label' columns, 'value' and 'flag'."""
-    js = json.loads(raw)
-    if "error" in js:
-        raise FetchError(f"Eurostat error: {js['error']}")
-    ids: list[str] = js["id"]
-    sizes: list[int] = js["size"]
+    document = json.loads(raw)
+    if "error" in document:
+        raise FetchError(f"Eurostat error: {document['error']}")
+    ids: list[str] = document["id"]
+    sizes: list[int] = document["size"]
     cats, labels = [], []
-    for d in ids:
-        cat = js["dimension"][d]["category"]
-        idx = cat.get("index")
-        if idx is None:
+    for dimension in ids:
+        cat = document["dimension"][dimension]["category"]
+        index = cat.get("index")
+        if index is None:
             codes = list(cat.get("label", {}).keys())
-        elif isinstance(idx, list):
-            codes = idx
+        elif isinstance(index, list):
+            codes = index
         else:
-            codes = [c for c, _ in sorted(idx.items(), key=lambda kv: kv[1])]
+            codes = [code for code, _ in sorted(index.items(), key=lambda item: item[1])]
         cats.append(codes)
         labels.append(cat.get("label", {}))
-    values = js.get("value", {})
+    values = document.get("value", {})
     items = (
         values.items()
         if isinstance(values, dict)
-        else ((i, v) for i, v in enumerate(values) if v is not None)
+        else ((i, value) for i, value in enumerate(values) if value is not None)
     )
-    status = js.get("status", {}) if isinstance(js.get("status"), dict) else {}
+    status = document.get("status", {}) if isinstance(document.get("status"), dict) else {}
     strides = [1] * len(sizes)
     for i in range(len(sizes) - 2, -1, -1):
         strides[i] = strides[i + 1] * sizes[i + 1]
     rows = []
-    for k, v in items:
+    for k, value in items:
         k = int(k)
-        rec, rem = {}, k
-        for d, s, codes, lab in zip(ids, strides, cats, labels):
-            pos, rem = divmod(rem, s)
-            rec[d] = codes[pos]
-            rec[d + "_label"] = lab.get(codes[pos], codes[pos])
-        rec["value"] = v
-        rec["flag"] = status.get(str(k), "")
-        rows.append(rec)
-    cols = [c for d in ids for c in (d, d + "_label")] + ["value", "flag"]
-    return pd.DataFrame(rows, columns=cols)
+        record, remainder = {}, k
+        for dimension, stride, codes, dimension_labels in zip(ids, strides, cats, labels):
+            position, remainder = divmod(remainder, stride)
+            record[dimension] = codes[position]
+            record[dimension + "_label"] = dimension_labels.get(codes[position], codes[position])
+        record["value"] = value
+        record["flag"] = status.get(str(k), "")
+        rows.append(record)
+    columns = [column for dimension in ids for column in (dimension, dimension + "_label")] + [
+        "value",
+        "flag",
+    ]
+    return pd.DataFrame(rows, columns=columns)
 
 
 EUROSTAT_API = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/"
 
 
 def eurostat(
-    f: CachedFetcher,
+    fetcher: CachedFetcher,
     dataset: str,
     required: dict[str, list[str]] | None = None,
     optional: dict[str, list[str]] | None = None,
     since: int | None = None,
-    geo: list[str] | None = None,
+    countries: list[str] | None = None,
 ) -> pd.DataFrame:
     """Query Eurostat. `optional` filters are dropped (and applied locally) if the
     server rejects them, e.g. because a code doesn't exist in that dataset."""
     required = dict(required or {})
     optional = dict(optional or {})
 
-    def build(filters: dict[str, list[str]], geos):
-        p: list[tuple[str, str]] = [("format", "JSON"), ("lang", "EN")]
-        for k, vals in filters.items():
-            p += [(k, v) for v in vals]
-        p += [("geo", g) for g in (geos or [])]
+    def build(filters: dict[str, list[str]], country_codes):
+        params: list[tuple[str, str]] = [("format", "JSON"), ("lang", "EN")]
+        for k, values in filters.items():
+            params += [(k, value) for value in values]
+        params += [("geo", code) for code in (country_codes or [])]
         if since:
-            p.append(("sinceTimePeriod", str(since)))
-        return p
+            params.append(("sinceTimePeriod", str(since)))
+        return params
 
     try:
         df = parse_jsonstat(
-            f.get(
+            fetcher.get(
                 EUROSTAT_API + dataset,
-                build({**required, **optional}, geo),
+                build({**required, **optional}, countries),
                 label=f"eurostat:{dataset}",
                 validate=is_json,
             )
@@ -105,28 +108,39 @@ def eurostat(
         # Ask the dataset for its real structure (one tiny request), then keep only the
         # filters that exist. The country filter is never dropped: dropping it used to
         # download every country in the world.
-        dims = eurostat_dims(f, dataset)
-        bad_req = {k: v for k, v in required.items() if k not in dims or not set(v) & dims[k]}
-        if bad_req:
+        dimensions = eurostat_dimensions(fetcher, dataset)
+        unknown_required = {
+            k: codes
+            for k, codes in required.items()
+            if k not in dimensions or not set(codes) & dimensions[k]
+        }
+        if unknown_required:
+            structure = ", ".join(f"{k}: {sorted(codes)[:8]}" for k, codes in dimensions.items())
             raise FetchError(
-                f"Eurostat {dataset}: required filters {bad_req} not in "
-                f"structure {{{', '.join(f'{k}: {sorted(v)[:8]}' for k, v in dims.items())}}}"
+                f"Eurostat {dataset}: required filters {unknown_required} not in "
+                f"structure {{{structure}}}"
             )
-        pruned = {k: [c for c in v if c in dims[k]] for k, v in optional.items() if k in dims}
-        pruned = {k: v for k, v in pruned.items() if v}
+        pruned = {
+            k: [code for code in codes if code in dimensions[k]]
+            for k, codes in optional.items()
+            if k in dimensions
+        }
+        pruned = {k: codes for k, codes in pruned.items() if codes}
         dropped = sorted(set(optional) - set(pruned))
-        geos = [g for g in (geo or []) if g in dims.get("geo", set())] or None
+        known_countries = [
+            code for code in (countries or []) if code in dimensions.get("geo", set())
+        ] or None
         log.warning(
             "Eurostat %s rejected the query; dimensions are %s. Dropping filters %s "
             "and retrying (country filter kept)",
             dataset,
-            list(dims),
+            list(dimensions),
             dropped,
         )
         df = parse_jsonstat(
-            f.get(
+            fetcher.get(
                 EUROSTAT_API + dataset,
-                build({**required, **pruned}, geos),
+                build({**required, **pruned}, known_countries),
                 label=f"eurostat:{dataset}:pruned",
                 validate=is_json,
             )
@@ -136,51 +150,50 @@ def eurostat(
     return df
 
 
-def eurostat_dims(f: CachedFetcher, dataset: str) -> dict[str, set[str]]:
+def eurostat_dimensions(fetcher: CachedFetcher, dataset: str) -> dict[str, set[str]]:
     """Dimension -> set of codes, from a 1-period, 1-country query."""
-    js = json.loads(
-        f.get(
+    document = json.loads(
+        fetcher.get(
             EUROSTAT_API + dataset,
             [("format", "JSON"), ("lang", "EN"), ("lastTimePeriod", "1"), ("geo", "DE")],
             label=f"eurostat:{dataset}:structure",
             validate=is_json,
         )
     )
-    dims = {}
-    for d in js["id"]:
-        cat = js["dimension"][d]["category"]
-        dims[d] = set(cat.get("label", {}).keys()) | set(
+    dimensions = {}
+    for dimension in document["id"]:
+        cat = document["dimension"][dimension]["category"]
+        dimensions[dimension] = set(cat.get("label", {}).keys()) | set(
             cat["index"] if isinstance(cat.get("index"), list) else cat.get("index", {})
         )
-    dims["geo"] = set(EU_GEOS)  # the probe only had DE; geo codes are standard
-    return dims
+    dimensions["geo"] = set(EU_EUROSTAT_CODES)  # the probe only had DE; geo codes are standard
+    return dimensions
 
 
-def dimcol(df: pd.DataFrame, *names: str) -> str:
+def dimension_column(df: pd.DataFrame, *names: str) -> str:
     """First of `names` that is a column (Eurostat renames dimensions, e.g.
     indic_il -> statinfo, hhtyp -> hhcomp, quantile -> quant_inc)."""
     for n in names:
         if n in df.columns:
             return n
-    raise FetchError(
-        f"none of {names} in columns {[c for c in df.columns if not c.endswith('_label')]}"
-    )
+    columns = [column for column in df.columns if not column.endswith("_label")]
+    raise FetchError(f"none of {names} in columns {columns}")
 
 
-EU_GEOS = [COUNTRIES[c][1] for c in EUROPE]
+EU_EUROSTAT_CODES = [COUNTRIES[iso3][1] for iso3 in EUROPE]
 
 
 OECD_API = "https://sdmx.oecd.org/public/rest/data/"
 
 
-def sdmx_key(dims: list[str], filters: dict[str, list[str]]) -> str:
-    return ".".join("+".join(filters.get(d, [])) for d in dims)
+def sdmx_filter_key(dimensions: list[str], filters: dict[str, list[str]]) -> str:
+    return ".".join("+".join(filters.get(dimension, [])) for dimension in dimensions)
 
 
 def oecd(
-    f: CachedFetcher,
+    fetcher: CachedFetcher,
     flow: str,
-    dims: list[str],
+    dimensions: list[str],
     filters: dict[str, list[str]],
     since: int | None,
     version: str = "latest",
@@ -188,14 +201,14 @@ def oecd(
     """OECD SDMX query. On rejection, retries with only REF_AREA filtered and
     applies the other filters locally."""
 
-    def run(flt):
-        ref = flow if version == "latest" else f"{flow},{version}"
-        key = sdmx_key(dims, flt)
-        url = f"{OECD_API}{ref}/{key if key.strip('.') else 'all'}"
+    def run(filters_now):
+        flow_reference = flow if version == "latest" else f"{flow},{version}"
+        key = sdmx_filter_key(dimensions, filters_now)
+        url = f"{OECD_API}{flow_reference}/{key if key.strip('.') else 'all'}"
         params = {"format": "csvfile", "dimensionAtObservation": "AllDimensions"}
         if since:
             params["startPeriod"] = str(since)
-        raw = f.get(url, params, label=f"oecd:{flow}")
+        raw = fetcher.get(url, params, label=f"oecd:{flow}")
         if not raw.strip() or raw.lstrip().startswith(b"<"):
             raise FetchError(f"OECD {flow}: non-CSV response")
         return pd.read_csv(io.BytesIO(raw), dtype=str)
@@ -203,7 +216,7 @@ def oecd(
     try:
         return run(filters)
     except FetchError as e:
-        minimal = {k: v for k, v in filters.items() if k == "REF_AREA"}
+        minimal = {k: codes for k, codes in filters.items() if k == "REF_AREA"}
         if minimal == filters:
             raise
         log.warning("OECD %s rejected key (%s); retrying with REF_AREA only", flow, str(e)[:120])
@@ -212,16 +225,16 @@ def oecd(
         except FetchError:
             log.warning("OECD %s: retrying with no key at all (larger download)", flow)
             df = run({})
-        for k, vals in filters.items():
-            if k in df.columns and df[k].isin(vals).any():
-                df = df[df[k].isin(vals)]
+        for k, values in filters.items():
+            if k in df.columns and df[k].isin(values).any():
+                df = df[df[k].isin(values)]
         return df
 
 
-def oecd_rows(df: pd.DataFrame, cols: dict) -> pd.DataFrame:
+def oecd_rows(df: pd.DataFrame, columns: dict) -> pd.DataFrame:
     """An OECD SDMX table's country, period and value, plus `cols` (other tidy columns)."""
     return pd.DataFrame(
-        {"iso3": df["REF_AREA"], "period": df["TIME_PERIOD"], "value": df["OBS_VALUE"], **cols}
+        {"iso3": df["REF_AREA"], "period": df["TIME_PERIOD"], "value": df["OBS_VALUE"], **columns}
     )
 
 
@@ -241,14 +254,14 @@ FRED_CSV_HEADERS = {"User-Agent": requests.utils.default_user_agent()}
 FRED_CSV_TIMEOUT = 20
 
 
-def fred(f: CachedFetcher, series_id: str) -> pd.DataFrame:
+def fred(fetcher: CachedFetcher, series_id: str) -> pd.DataFrame:
     """One FRED series as date/value. Uses the official API when FRED_API_KEY is set (falls
     back to the CSV endpoint if the API fails), otherwise the fredgraph.csv endpoint."""
     key = os.environ.get("FRED_API_KEY", "").strip()
     api_host = urlparse(FRED_API).netloc
-    if key and f._host_fails.get(api_host, 0) < f.host_fail_limit:
+    if key and fetcher._host_fails.get(api_host, 0) < fetcher.host_fail_limit:
         try:
-            raw = f.get(
+            raw = fetcher.get(
                 FRED_API,
                 {"series_id": series_id, "api_key": key, "file_type": "json"},
                 label=f"fred-api:{series_id}",
@@ -259,10 +272,10 @@ def fred(f: CachedFetcher, series_id: str) -> pd.DataFrame:
         except FetchError as e:
             if "api_key" in str(e):  # bad key: say so once, then use the CSV endpoint
                 log.error("FRED_API_KEY was rejected (%s); using the CSV endpoint", str(e)[:200])
-                f._host_fails[api_host] = f.host_fail_limit
+                fetcher._host_fails[api_host] = fetcher.host_fail_limit
             else:
                 log.warning("FRED API %s failed (%s); trying the CSV endpoint", series_id, e)
-    raw = f.get(
+    raw = fetcher.get(
         FRED_CSV,
         {"id": series_id},
         label=f"fred:{series_id}",
@@ -273,12 +286,12 @@ def fred(f: CachedFetcher, series_id: str) -> pd.DataFrame:
 
 
 def fred_api_frame(raw: bytes, series_id: str) -> pd.DataFrame:
-    obs = json.loads(raw).get("observations")
-    if obs is None:
+    observations = json.loads(raw).get("observations")
+    if observations is None:
         raise FetchError(f"FRED API {series_id}: no observations in the response")
     df = (
-        pd.DataFrame(obs, columns=["date", "value"])
-        if obs
+        pd.DataFrame(observations, columns=["date", "value"])
+        if observations
         else pd.DataFrame(columns=["date", "value"])
     )
     df = df[["date", "value"]].astype({"date": str})
@@ -296,12 +309,13 @@ def fred_csv_frame(raw: bytes, series_id: str) -> pd.DataFrame:
     return df.dropna()
 
 
-def _annual(d: pd.DataFrame) -> pd.Series:
+def _annual(rows: pd.DataFrame) -> pd.Series:
     """Monthly (or weekly / daily) FRED values -> calendar-year means; a year counts when
     at least 11 months are there (October 2025 was not collected: federal shutdown)."""
     x = (
         pd.Series(
-            pd.to_numeric(d["value"], errors="coerce").to_numpy(), index=pd.to_datetime(d["date"])
+            pd.to_numeric(rows["value"], errors="coerce").to_numpy(),
+            index=pd.to_datetime(rows["date"]),
         )
         .dropna()
         .resample("MS")
@@ -309,47 +323,53 @@ def _annual(d: pd.DataFrame) -> pd.Series:
     )
     x = x.interpolate(limit=1, limit_area="inside")
     n = x.groupby(x.index.year).count()
-    a = x.groupby(x.index.year).mean()
-    return a[n >= 12]
+    annual = x.groupby(x.index.year).mean()
+    return annual[n >= 12]
 
 
 def fred_annual_chained(
-    f: CachedFetcher, series_id: str, annual: pd.Series
+    fetcher: CachedFetcher, series_id: str, annual: pd.Series
 ) -> tuple[pd.DataFrame, int, float]:
     """A monthly FRED series as calendar-year means ("mean", with "size" = months), the
     last complete year it shares with `annual` (year -> value), and the factor that chains
     the series to `annual` in that year."""
-    m = fred(f, series_id)
-    m["year"] = m["date"].str[:4].astype(int)
-    a = m.groupby("year")["value"].agg(["mean", "size"])
-    base = int(max(y for y in annual.index if y in a.index and a.loc[y, "size"] == 12))
-    return a, base, annual.loc[base] / a.loc[base, "mean"]
+    monthly = fred(fetcher, series_id)
+    monthly["year"] = monthly["date"].str[:4].astype(int)
+    annual_from_monthly = monthly.groupby("year")["value"].agg(["mean", "size"])
+    base = int(
+        max(
+            y
+            for y in annual.index
+            if y in annual_from_monthly.index and annual_from_monthly.loc[y, "size"] == 12
+        )
+    )
+    return annual_from_monthly, base, annual.loc[base] / annual_from_monthly.loc[base, "mean"]
 
 
-WB_API = "https://api.worldbank.org/v2/country/{c}/indicator/{i}"
+WORLD_BANK_API = "https://api.worldbank.org/v2/country/{c}/indicator/{i}"
 
 
 def worldbank(
-    f: CachedFetcher,
+    fetcher: CachedFetcher,
     indicator: str,
     iso3: list[str],
     since: int | None,
     sources: tuple[str | None, ...] = (None,),
 ) -> pd.DataFrame:
     last = None
-    for src in sources:
+    for source in sources:
         params = {"format": "json", "per_page": "20000"}
         if since:
             params["date"] = f"{since}:{datetime.now().year}"
-        if src:
-            params["source"] = src
-        url = WB_API.format(c=";".join(iso3), i=indicator)
+        if source:
+            params["source"] = source
+        url = WORLD_BANK_API.format(c=";".join(iso3), i=indicator)
         try:
-            js = json.loads(
-                f.get(
+            document = json.loads(
+                fetcher.get(
                     url,
                     params,
-                    label=f"worldbank:{indicator}:{src}",
+                    label=f"worldbank:{indicator}:{source}",
                     validate=is_json,
                     timeout=120,  # all countries at once: slow at times
                 )
@@ -357,13 +377,13 @@ def worldbank(
         except FetchError as e:
             last = e
             continue
-        if not isinstance(js, list) or len(js) < 2 or js[1] is None:
-            last = FetchError(f"World Bank {indicator} source={src}: {str(js)[:200]}")
+        if not isinstance(document, list) or len(document) < 2 or document[1] is None:
+            last = FetchError(f"World Bank {indicator} source={source}: {str(document)[:200]}")
             continue
         rows = [
-            {"iso3": r["countryiso3code"], "date": r["date"], "value": r["value"]}
-            for r in js[1]
-            if r.get("value") is not None
+            {"iso3": record["countryiso3code"], "date": record["date"], "value": record["value"]}
+            for record in document[1]
+            if record.get("value") is not None
         ]
         if rows:
             return pd.DataFrame(rows)
@@ -372,7 +392,7 @@ def worldbank(
 
 
 def worldbank_indicators(
-    f: CachedFetcher,
+    fetcher: CachedFetcher,
     indicators: dict[str, tuple[str, str]],
     iso3: list[str],
     since: int | None,
@@ -381,14 +401,16 @@ def worldbank_indicators(
     """Several World Bank indicators ({code: (statistic, unit)}) as rows with period,
     statistic, unit and series; one that fails is skipped (with a warning)."""
     parts = []
-    for ind, (stat, unit) in indicators.items():
+    for indicator, (statistic, unit) in indicators.items():
         try:
-            d = worldbank(f, ind, iso3, since, sources=sources)
+            rows = worldbank(fetcher, indicator, iso3, since, sources=sources)
         except FetchError as e:
-            log.warning("WB %s skipped: %s", ind, e)
+            log.warning("WB %s skipped: %s", indicator, e)
             continue
         parts.append(
-            d.rename(columns={"date": "period"}).assign(statistic=stat, unit=unit, series=ind)
+            rows.rename(columns={"date": "period"}).assign(
+                statistic=statistic, unit=unit, series=indicator
+            )
         )
     return parts
 
@@ -396,7 +418,7 @@ def worldbank_indicators(
 STATCAN_ZIP = "https://www150.statcan.gc.ca/n1/tbl/csv/{pid}-eng.zip"
 
 
-STATCAN_STD = {
+STATCAN_STANDARD_COLUMNS = {
     "REF_DATE",
     "GEO",
     "DGUID",
@@ -415,9 +437,9 @@ STATCAN_STD = {
 
 
 def statcan(
-    f: CachedFetcher,
-    pid: str,
-    geo: str | list[str] | None = "Canada",
+    fetcher: CachedFetcher,
+    product_id: str,
+    places: str | list[str] | None = "Canada",
     match: dict[str, str | list[str] | None] | None = None,
     since: int | None = None,
 ) -> pd.DataFrame:
@@ -425,44 +447,57 @@ def statcan(
 
     `match` maps a keyword found in a dimension column's name (case-insensitive)
     to a substring (or list of substrings) its value must contain; None keeps all."""
-    raw = f.get(STATCAN_ZIP.format(pid=pid), label=f"statcan:{pid}", timeout=900, validate=is_zip)
+    raw = fetcher.get(
+        STATCAN_ZIP.format(pid=product_id),
+        label=f"statcan:{product_id}",
+        timeout=900,
+        validate=is_zip,
+    )
     match = match or {}
-    geos = [geo] if isinstance(geo, str) else geo
+    place_list = [places] if isinstance(places, str) else places
     # Parsing a multi-million-row CSV costs 1-2 minutes even from cache: keep the
     # filtered result, keyed by the zip's content hash and the filters.
     key = hashlib.sha256(
         raw[: 1 << 20]
         + str(len(raw)).encode()
-        + json.dumps([geos, match, since], sort_keys=True, default=str).encode()
+        + json.dumps([place_list, match, since], sort_keys=True, default=str).encode()
     ).hexdigest()[:24]
-    filtered = f.cache_dir / f"statcan_{pid}_{key}.pkl"
-    if filtered.exists() and not f.refresh:
+    filtered = fetcher.cache_folder / f"statcan_{product_id}_{key}.pkl"
+    if filtered.exists() and not fetcher.refresh:
         return pd.read_pickle(filtered)
-    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         name = next(
-            n for n in z.namelist() if n.lower().endswith(".csv") and "metadata" not in n.lower()
+            n
+            for n in archive.namelist()
+            if n.lower().endswith(".csv") and "metadata" not in n.lower()
         )
         out = []
-        with z.open(name) as fh:
-            for chunk in pd.read_csv(fh, dtype=str, chunksize=200_000, encoding="utf-8-sig"):
-                if geos is not None:
-                    chunk = chunk[chunk["GEO"].isin(geos)]
+        with archive.open(name) as handle:
+            for chunk in pd.read_csv(handle, dtype=str, chunksize=200_000, encoding="utf-8-sig"):
+                if place_list is not None:
+                    chunk = chunk[chunk["GEO"].isin(place_list)]
                 if since:
                     chunk = chunk[
                         pd.to_numeric(chunk["REF_DATE"].str[:4], errors="coerce") >= since
                     ]
-                dims = [c for c in chunk.columns if c not in STATCAN_STD]
-                for kw, want in match.items():
-                    cols = [c for c in dims if kw.lower() in c.lower()]
-                    if not cols:
-                        raise FetchError(f"StatCan {pid}: no column matching '{kw}' in {dims}")
+                dimensions = [
+                    column for column in chunk.columns if column not in STATCAN_STANDARD_COLUMNS
+                ]
+                for keyword, want in match.items():
+                    columns = [
+                        column for column in dimensions if keyword.lower() in column.lower()
+                    ]
+                    if not columns:
+                        raise FetchError(
+                            f"StatCan {product_id}: no column matching '{keyword}' in {dimensions}"
+                        )
                     if want is None:
                         continue
                     wants = [want] if isinstance(want, str) else want
-                    s = chunk[cols[0]].str.lower()
+                    values = chunk[columns[0]].str.lower()
                     keep = pd.Series(False, index=chunk.index)
-                    for w in wants:
-                        keep |= s.str.contains(w.lower(), regex=False, na=False)
+                    for wanted in wants:
+                        keep |= values.str.contains(wanted.lower(), regex=False, na=False)
                     chunk = chunk[keep]
                 out.append(chunk)
     df = pd.concat(out, ignore_index=True)
@@ -471,13 +506,13 @@ def statcan(
     return df
 
 
-def statcan_dims(df: pd.DataFrame) -> list[str]:
-    return [c for c in df.columns if c not in STATCAN_STD]
+def statcan_dimensions(df: pd.DataFrame) -> list[str]:
+    return [column for column in df.columns if column not in STATCAN_STANDARD_COLUMNS]
 
 
-def col_like(df: pd.DataFrame, *keywords: str) -> str | None:
-    for kw in keywords:
-        for c in df.columns:
-            if kw.lower() in c.lower():
-                return c
+def column_like(df: pd.DataFrame, *keywords: str) -> str | None:
+    for keyword in keywords:
+        for column in df.columns:
+            if keyword.lower() in column.lower():
+                return column
     return None

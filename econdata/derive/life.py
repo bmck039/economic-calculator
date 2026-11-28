@@ -8,38 +8,46 @@ from datetime import datetime
 import pandas as pd
 
 from econdata.config import COUNTRIES, EURO_DATA, EUROPE, LOCAL_CURRENCY
-from econdata.derive.budget import SHS_COUPLE, SHS_KIDS, _match_hh, _per_household, _shs_by_cat
-from econdata.derive.context import Ctx
+from econdata.derive.budget import (
+    SHS_COUPLE,
+    SHS_WITH_CHILDREN,
+    _match_household,
+    _per_household,
+    _shs_by_line,
+)
+from econdata.derive.context import DeriveContext
 from econdata.sources.spending import (
-    CE_AVG_CHILDREN,
-    HBS_AVG_CHILDREN,
-    HH_1CHILD,
-    HH_ANYCHILD,
-    HH_COUPLE,
-    SHS_AVG_CHILDREN,
+    CE_AVERAGE_CHILDREN,
+    HBS_AVERAGE_CHILDREN,
+    HOUSEHOLD_ANY_CHILDREN,
+    HOUSEHOLD_COUPLE,
+    HOUSEHOLD_ONE_CHILD,
+    SHS_AVERAGE_CHILDREN,
 )
 from econdata.tidy import latest
 
 
 # ---------- Life events ----------------------------------------------------
 def mortgage_payment(principal: float, rate_pct: float, years: int) -> float:
-    r = rate_pct / 100 / 12
+    monthly_rate = rate_pct / 100 / 12
     n = years * 12
-    if r == 0:
+    if monthly_rate == 0:
         return principal / n
-    return principal * r / (1 - (1 + r) ** -n)
+    return principal * monthly_rate / (1 - (1 + monthly_rate) ** -n)
 
 
-def derive_life_events(long: pd.DataFrame, ctx: Ctx, home_m2: float) -> pd.DataFrame:
+def derive_life_events(
+    long: pd.DataFrame, context: DeriveContext, home_size_square_metres: float
+) -> pd.DataFrame:
     """life_events.csv: wedding, children, house purchase, rents, emergencies and the
     survey households' income, one row per item."""
     rows = _Rows()
-    _wedding_costs(rows, ctx)
-    _child_costs(rows, long, ctx)
-    _house_purchase(rows, ctx, home_m2)
-    _rents(rows, ctx)
-    _emergencies(rows, long, ctx)
-    _survey_households(rows, long, ctx)
+    _wedding_costs(rows, context)
+    _child_costs(rows, long, context)
+    _house_purchase(rows, context, home_size_square_metres)
+    _rents(rows, context)
+    _emergencies(rows, long, context)
+    _survey_households(rows, long, context)
     return pd.DataFrame(rows)
 
 
@@ -65,72 +73,76 @@ class _Rows(list):
         )
 
 
-def _wedding_costs(rows: _Rows, ctx: Ctx) -> None:
+def _wedding_costs(rows: _Rows, context: DeriveContext) -> None:
     """Average wedding cost: the reference value, else the US mean scaled by price levels."""
-    ly = ctx.latest_year
-    us_w = ctx.ref("USA", "average_wedding_cost")
+    latest_year = context.latest_year
+    us_cost = context.reference("USA", "average_wedding_cost")
     for iso3 in COUNTRIES:
-        r = ctx.ref(iso3, "average_wedding_cost")
-        if r is not None and r["iso3"] == iso3:
+        reference = context.reference(iso3, "average_wedding_cost")
+        if reference is not None and reference["iso3"] == iso3:
             rows.add(
                 iso3,
                 "wedding",
                 "average_cost",
-                r["value"],
-                r["unit"],
-                r["as_of"],
-                r["source"],
+                reference["value"],
+                reference["unit"],
+                reference["as_of"],
+                reference["source"],
                 "reference (mean)",
-                r["quality"],
+                reference["quality"],
             )
-        elif us_w is not None:
+        elif us_cost is not None:
             # scale the US mean by relative price levels (PPP/FX), in local currency
-            plr_us, _ = ctx.wb("price_level_ratio", "USA", ly)
-            plr, _ = ctx.wb("price_level_ratio", iso3, ly)
-            fx, _ = ctx.wb("exchange_rate", iso3, ly)
-            if plr and plr_us and fx:
+            price_level_us, _ = context.world_bank_value("price_level_ratio", "USA", latest_year)
+            price_level, _ = context.world_bank_value("price_level_ratio", iso3, latest_year)
+            fx, _ = context.world_bank_value("exchange_rate", iso3, latest_year)
+            if price_level and price_level_us and fx:
                 rows.add(
                     iso3,
                     "wedding",
                     "average_cost",
-                    us_w["value"] * (plr / plr_us) * fx,
+                    us_cost["value"] * (price_level / price_level_us) * fx,
                     LOCAL_CURRENCY.get(iso3, "EUR"),
-                    ly,
+                    latest_year,
                     "derived from The Knot (US)",
                     "US mean x relative price level x FX: VERY rough",
                     "C",
                 )
 
 
-def _child_costs(rows: _Rows, long: pd.DataFrame, ctx: Ctx) -> None:
+def _child_costs(rows: _Rows, long: pd.DataFrame, context: DeriveContext) -> None:
     """Net childcare costs and the extra spending of couples with children."""
-    ncc = long[(long["measure"] == "childcare_net_cost")]
-    for iso3, g in ncc.groupby("iso3"):
-        g = latest(g, ["household_type", "statistic", "unit", "category"])
-        for r in g.itertuples():
+    net_childcare = long[(long["measure"] == "childcare_net_cost")]
+    for iso3, country_rows in net_childcare.groupby("iso3"):
+        country_rows = latest(country_rows, ["household_type", "statistic", "unit", "category"])
+        for row in country_rows.itertuples():
             rows.add(
                 iso3,
                 "children",
-                f"childcare_net_cost [{r.statistic}|{r.category}]",
-                r.value,
-                r.unit,
-                r.year,
+                f"childcare_net_cost [{row.statistic}|{row.category}]",
+                row.value,
+                row.unit,
+                row.year,
                 "OECD TaxBEN",
-                r.household_type,
+                row.household_type,
                 "A",
             )
-    ce = long[(long["source"] == "BLS CE (via FRED)") & (long["category"] == "TOTALEXP")]
-    if not ce.empty:
-        y = int(ce["year"].max())
-        c = ce[ce["year"] == y].set_index("household_type")["value"]
-        base = c.get("married couple only")
-        for grp in ("married couple, oldest child under 6", "married couple, oldest child 6-17"):
-            if base is not None and grp in c:
+    consumer_expenditure = long[
+        (long["source"] == "BLS CE (via FRED)") & (long["category"] == "TOTALEXP")
+    ]
+    if not consumer_expenditure.empty:
+        y = int(consumer_expenditure["year"].max())
+        by_type = consumer_expenditure[consumer_expenditure["year"] == y].set_index(
+            "household_type"
+        )["value"]
+        base = by_type.get("married couple only")
+        for group in ("married couple, oldest child under 6", "married couple, oldest child 6-17"):
+            if base is not None and group in by_type:
                 rows.add(
                     "USA",
                     "children",
-                    f"extra_spending_vs_couple ({grp})",
-                    (c[grp] - base) / 12,
+                    f"extra_spending_vs_couple ({group})",
+                    (by_type[group] - base) / 12,
                     "USD/month",
                     y,
                     "BLS CE",
@@ -139,55 +151,63 @@ def _child_costs(rows: _Rows, long: pd.DataFrame, ctx: Ctx) -> None:
                 )
     # HBS publishes only "two adults with dependent children" (no 1/2-child split): the
     # per-child figure divides by the EU-average number of children in such households.
-    hb = ctx.measure("household_spending_raw")
-    hb = hb[hb["statistic"] == "total_by_hhtype"]
-    for iso3, g in hb.groupby("iso3"):
-        y = int(g["year"].max())
-        g, _ = _per_household(g[g["year"] == y])
-        if g["unit"].astype(str).str.contains("AE", case=False).all():
+    household_spending = context.measure("household_spending_raw")
+    household_spending = household_spending[household_spending["statistic"] == "total_by_hhtype"]
+    for iso3, country_rows in household_spending.groupby("iso3"):
+        y = int(country_rows["year"].max())
+        country_rows, _ = _per_household(country_rows[country_rows["year"] == y])
+        if country_rows["unit"].astype(str).str.contains("AE", case=False).all():
             continue  # per-adult-equivalent units cannot give a child's extra cost
 
-        def first(pats):
-            lab = _match_hh(g["household_type"], pats)
-            return None if lab is None else g[g["household_type"] == lab]["value"].iloc[0]
+        def first(patterns):
+            label = _match_household(country_rows["household_type"], patterns)
+            return (
+                None
+                if label is None
+                else country_rows[country_rows["household_type"] == label]["value"].iloc[0]
+            )
 
-        base, one, anyk = first(HH_COUPLE), first(HH_1CHILD), first(HH_ANYCHILD)
-        nac = ctx.nac_per_pps(iso3, y)
-        if not (base and nac):
+        base, one, any_children = (
+            first(HOUSEHOLD_COUPLE),
+            first(HOUSEHOLD_ONE_CHILD),
+            first(HOUSEHOLD_ANY_CHILDREN),
+        )
+        local_per_pps = context.local_per_pps(iso3, y)
+        if not (base and local_per_pps):
             continue
-        f, py, _ = ctx.hicp_factor(iso3, "CP00", y)
-        cur = LOCAL_CURRENCY.get(iso3, "EUR") + "/month"
+        price_factor, price_year, _ = context.hicp_factor(iso3, "CP00", y)
+        unit = LOCAL_CURRENCY.get(iso3, "EUR") + "/month"
         if one:
             rows.add(
                 iso3,
                 "children",
                 "extra_spending_per_child",
-                (one - base) * nac * f / 12,
-                cur,
-                py,
+                (one - base) * local_per_pps * price_factor / 12,
+                unit,
+                price_year,
                 "Eurostat HBS",
                 f"HBS {y}: 2 adults+1 child minus 2 adults, HICP",
                 "B",
             )
-        elif anyk:
+        elif any_children:
             rows.add(
                 iso3,
                 "children",
                 "extra_spending_per_child",
-                (anyk - base) / HBS_AVG_CHILDREN * nac * f / 12,
-                cur,
-                py,
+                (any_children - base) / HBS_AVERAGE_CHILDREN * local_per_pps * price_factor / 12,
+                unit,
+                price_year,
                 "Eurostat HBS",
                 f"ESTIMATE: HBS {y} (2 adults with dependent children - 2 adults) / "
-                f"{HBS_AVG_CHILDREN} avg children, rolled by HICP",
+                f"{HBS_AVERAGE_CHILDREN} avg children, rolled by HICP",
                 "C",
             )
-    fs = long[
+    family_spending = long[
         long["source"].astype(str).str.startswith("ONS Family Spending")
         & (long["category"] == "TOTAL")
     ]
-    if not fs.empty:
-        t = fs.set_index("household_type")["value"]
+    if not family_spending.empty:
+        t = family_spending.set_index("household_type")["value"]
         if "two adults" in t and "two adults, one child" in t:
             rows.add(
                 "GBR",
@@ -195,48 +215,49 @@ def _child_costs(rows: _Rows, long: pd.DataFrame, ctx: Ctx) -> None:
                 "extra_spending_per_child",
                 (t["two adults, one child"] - t["two adults"]) * 52 / 12,
                 "GBP/month",
-                int(fs["year"].iloc[0]),
+                int(family_spending["year"].iloc[0]),
                 "ONS Family Spending",
                 "2 adults+1 child minus 2 non-retired adults (total incl. 'other items')",
                 "B",
             )
-    yk, kids = _shs_by_cat(long, SHS_KIDS)
-    _, cpl = _shs_by_cat(long, SHS_COUPLE)
-    if kids.get("TOTAL") and cpl.get("TOTAL"):
+    year_with_children, with_children = _shs_by_line(long, SHS_WITH_CHILDREN)
+    _, couples = _shs_by_line(long, SHS_COUPLE)
+    if with_children.get("TOTAL") and couples.get("TOTAL"):
         rows.add(
             "CAN",
             "children",
             "extra_spending_per_child",
-            (kids["TOTAL"] - cpl["TOTAL"]) / SHS_AVG_CHILDREN / 12,
+            (with_children["TOTAL"] - couples["TOTAL"]) / SHS_AVERAGE_CHILDREN / 12,
             "CAD/month",
-            yk,
+            year_with_children,
             "StatCan SHS",
-            f"ESTIMATE: (couples with children - without) / {SHS_AVG_CHILDREN} "
+            f"ESTIMATE: (couples with children - without) / {SHS_AVERAGE_CHILDREN} "
             "avg children; current consumption",
             "C",
         )
     if "USA" in COUNTRIES:
-        for r in [x for x in rows if x["iso3"] == "USA" and "oldest child under 6" in x["item"]]:
+        for row in [x for x in rows if x["iso3"] == "USA" and "oldest child under 6" in x["item"]]:
             rows.add(
                 "USA",
                 "children",
                 "extra_spending_per_child",
-                r["value"] / CE_AVG_CHILDREN,
+                row["value"] / CE_AVERAGE_CHILDREN,
                 "USD/month",
-                r["year"],
+                row["year"],
                 "BLS CE",
-                f"ESTIMATE: (married couple, oldest child <6 - couple only) / {CE_AVG_CHILDREN}",
+                "ESTIMATE: (married couple, oldest child <6 - couple only) / "
+                f"{CE_AVERAGE_CHILDREN}",
                 "C",
             )
 
 
-def _house_purchase(rows: _Rows, ctx: Ctx, home_m2: float) -> None:
+def _house_purchase(rows: _Rows, context: DeriveContext, home_size_square_metres: float) -> None:
     """Home price, down payment, transfer tax, mortgage rate and payments."""
-    hpi = ctx.measure("housing")
-    hpi = hpi[hpi["statistic"] == "house_price_index"]
-    rates = ctx.measure("housing")
+    housing = context.measure("housing")
+    housing = housing[housing["statistic"] == "house_price_index"]
+    rates = context.measure("housing")
     rates = rates[rates["statistic"].astype(str).str.startswith("mortgage_rate")]
-    rate_pref = [
+    rate_preference = [
         "mortgage_rate_new_loans",
         "mortgage_rate_10y_fixed_median",
         "mortgage_rate_30y_fixed",
@@ -245,150 +266,191 @@ def _house_purchase(rows: _Rows, ctx: Ctx, home_m2: float) -> None:
     ]
     prices: dict[str, tuple] = {}
     for iso3 in COUNTRIES:
-        price, unit, src, yr, q = None, LOCAL_CURRENCY.get(iso3, "EUR"), "", None, "B"
-        m2 = ctx.ref(iso3, "new_dwelling_price_per_m2")
+        price, unit, source, year, quality = None, LOCAL_CURRENCY.get(iso3, "EUR"), "", None, "B"
+        price_per_square_metre = context.reference(iso3, "new_dwelling_price_per_m2")
         if iso3 == "USA":
-            s_ = ctx.mi("housing", "USA")
-            s_ = s_[s_["statistic"] == "median_existing_single_family_price"]
-            if not s_.empty:
-                s_ = s_.sort_values("period").iloc[-1]
-                price, src, yr = (
-                    s_["value"],
+            us_housing = context.measure_for("housing", "USA")
+            us_housing = us_housing[
+                us_housing["statistic"] == "median_existing_single_family_price"
+            ]
+            if not us_housing.empty:
+                us_housing = us_housing.sort_values("period").iloc[-1]
+                price, source, year = (
+                    us_housing["value"],
                     "NAR via FRED (median existing single-family)",
-                    s_["period"],
+                    us_housing["period"],
                 )
         elif iso3 in ("CAN", "GBR"):
-            r = ctx.ref(iso3, "average_home_price")
-            if r is not None:
-                price, src, yr = r["value"], r["source"] + " (mean)", r["as_of"]
-        elif m2 is not None and m2["iso3"] == iso3:
-            p = m2["value"] * home_m2
-            h = hpi[hpi["iso3"] == iso3].sort_values("year")
-            if not h.empty and (h["year"] == 2025).any():
-                p *= h["value"].iloc[-1] / h[h["year"] == 2025]["value"].iloc[0]
-                yr = int(h["year"].iloc[-1])
+            reference = context.reference(iso3, "average_home_price")
+            if reference is not None:
+                price, source, year = (
+                    reference["value"],
+                    reference["source"] + " (mean)",
+                    reference["as_of"],
+                )
+        elif price_per_square_metre is not None and price_per_square_metre["iso3"] == iso3:
+            price_from_size = price_per_square_metre["value"] * home_size_square_metres
+            price_index = housing[housing["iso3"] == iso3].sort_values("year")
+            if not price_index.empty and (price_index["year"] == 2025).any():
+                price_from_size *= (
+                    price_index["value"].iloc[-1]
+                    / price_index[price_index["year"] == 2025]["value"].iloc[0]
+                )
+                year = int(price_index["year"].iloc[-1])
             else:
-                yr = 2025
-            price = ctx.to_local(p, "EUR", iso3, yr) if iso3 not in EURO_DATA else p
-            src = f"Deloitte new-dwelling EUR/m2 x {home_m2:g} m2 x Eurostat HPI"
+                year = 2025
+            price = (
+                context.to_local(price_from_size, "EUR", iso3, year)
+                if iso3 not in EURO_DATA
+                else price_from_size
+            )
+            source = (
+                f"Deloitte new-dwelling EUR/m2 x {home_size_square_metres:g} m2 x Eurostat HPI"
+            )
         if price is not None:
-            prices[iso3] = (price, unit, src, yr, q)
+            prices[iso3] = (price, unit, source, year, quality)
     # Countries without a price: median price-to-income ratio of the others (Europe)
     # x local median couple disposable income. ESTIMATE, quality C.
-    inc = {}
-    hi = ctx.measure("household_income")
-    hi = hi[
-        (hi["statistic"] == "median")
-        & hi["unit"].astype(str).str.startswith("NAC")
-        & hi["household_type"].astype(str).str.fullmatch("Two adults", case=False)
+    income_by_country = {}
+    household_income = context.measure("household_income")
+    household_income = household_income[
+        (household_income["statistic"] == "median")
+        & household_income["unit"].astype(str).str.startswith("NAC")
+        & household_income["household_type"].astype(str).str.fullmatch("Two adults", case=False)
     ]
-    for iso3, g in hi.groupby("iso3"):
-        inc[iso3] = g.sort_values("year")["value"].iloc[-1] * 1.5  # equivalised -> couple
-    ratios = [prices[c][0] / inc[c] for c in prices if c in inc and c in EUROPE]
+    for iso3, country_rows in household_income.groupby("iso3"):
+        income_by_country[iso3] = (
+            country_rows.sort_values("year")["value"].iloc[-1] * 1.5
+        )  # equivalised -> couple
+    ratios = [
+        prices[iso3][0] / income_by_country[iso3]
+        for iso3 in prices
+        if iso3 in income_by_country and iso3 in EUROPE
+    ]
     if ratios:
-        pti = float(pd.Series(ratios).median())
+        price_to_income = float(pd.Series(ratios).median())
         for iso3 in EUROPE:
-            if iso3 not in prices and iso3 in inc:
+            if iso3 not in prices and iso3 in income_by_country:
                 prices[iso3] = (
-                    pti * inc[iso3],
+                    price_to_income * income_by_country[iso3],
                     LOCAL_CURRENCY.get(iso3, "EUR"),
                     f"ESTIMATE: median European price-to-income ratio "
-                    f"({pti:.1f}x couple disposable income, {len(ratios)} countries)"
+                    f"({price_to_income:.1f}x couple disposable income, {len(ratios)} countries)"
                     " x local EU-SILC median",
-                    ctx.latest_year,
+                    context.latest_year,
                     "C",
                 )
-    for iso3, (price, unit, src, yr, q) in prices.items():
+    for iso3, (price, unit, source, year, quality) in prices.items():
         rows.add(
             iso3,
             "house",
             "home_price",
             price,
             unit,
-            yr,
-            src,
+            year,
+            source,
             "national level; suburban resale homes are often cheaper",
-            q,
+            quality,
         )
-        dp = ctx.ref(iso3, "down_payment_pct_first_time")
+        down_payment = context.reference(iso3, "down_payment_pct_first_time")
         if iso3 == "CAN":
-            dp_amt = (
+            down_payment_amount = (
                 0.05 * min(price, 500000) + 0.10 * max(min(price, 1.5e6) - 500000, 0)
                 if price < 1.5e6
                 else 0.2 * price
             )
-            dp_pct = dp_amt / price * 100
-            dp_src = "Canadian minimum down payment rules"
-        elif dp is not None:
-            dp_pct, dp_src = dp["value"], dp["source"]
+            down_payment_pct = down_payment_amount / price * 100
+            down_payment_source = "Canadian minimum down payment rules"
+        elif down_payment is not None:
+            down_payment_pct, down_payment_source = down_payment["value"], down_payment["source"]
         else:
-            dp_pct, dp_src = 20, "assumption"
-        rows.add(iso3, "house", "down_payment_pct", dp_pct, "%", None, dp_src, "", "B")
+            down_payment_pct, down_payment_source = 20, "assumption"
         rows.add(
-            iso3, "house", "down_payment_amount", price * dp_pct / 100, unit, yr, dp_src, "", "B"
+            iso3,
+            "house",
+            "down_payment_pct",
+            down_payment_pct,
+            "%",
+            None,
+            down_payment_source,
+            "",
+            "B",
         )
-        tt = ctx.ref(iso3, "transfer_tax_pct")
-        if tt is not None and pd.notna(tt["value"]):
+        rows.add(
+            iso3,
+            "house",
+            "down_payment_amount",
+            price * down_payment_pct / 100,
+            unit,
+            year,
+            down_payment_source,
+            "",
+            "B",
+        )
+        transfer_tax = context.reference(iso3, "transfer_tax_pct")
+        if transfer_tax is not None and pd.notna(transfer_tax["value"]):
             rows.add(
                 iso3,
                 "house",
                 "transfer_tax_pct",
-                tt["value"],
+                transfer_tax["value"],
                 "%",
-                tt["as_of"],
-                tt["source"],
-                str(tt["note"]),
+                transfer_tax["as_of"],
+                transfer_tax["source"],
+                str(transfer_tax["note"]),
                 "B",
             )
             rows.add(
                 iso3,
                 "house",
                 "transfer_tax_amount",
-                price * tt["value"] / 100,
+                price * transfer_tax["value"] / 100,
                 unit,
-                yr,
-                tt["source"],
-                f"{tt['value']}% ({tt['note']})",
+                year,
+                transfer_tax["source"],
+                f"{transfer_tax['value']}% ({transfer_tax['note']})",
                 "B",
             )
     for iso3 in COUNTRIES:
-        rr = rates[rates["iso3"] == iso3]
+        rate_rows = rates[rates["iso3"] == iso3]
         rate = None
-        for st in rate_pref:
-            s_ = rr[rr["statistic"] == st].sort_values("period")
-            if not s_.empty:
-                rate, per, rsrc, rst = (
-                    float(s_["value"].iloc[-1]),
-                    s_["period"].iloc[-1],
-                    s_["source"].iloc[-1],
+        for st in rate_preference:
+            us_housing = rate_rows[rate_rows["statistic"] == st].sort_values("period")
+            if not us_housing.empty:
+                rate, per, rate_source, rate_estimated = (
+                    float(us_housing["value"].iloc[-1]),
+                    us_housing["period"].iloc[-1],
+                    us_housing["source"].iloc[-1],
                     st,
                 )
-                q = "A"
+                quality = "A"
                 break
         if rate is None:
-            ref = ctx.ref(iso3, "mortgage_rate")
-            if ref is not None and ref["iso3"] == iso3:
-                rate, per, rsrc, rst, q = (
-                    float(ref["value"]),
-                    ref["as_of"],
-                    ref["source"],
+            mortgage_reference = context.reference(iso3, "mortgage_rate")
+            if mortgage_reference is not None and mortgage_reference["iso3"] == iso3:
+                rate, per, rate_source, rate_estimated, quality = (
+                    float(mortgage_reference["value"]),
+                    mortgage_reference["as_of"],
+                    mortgage_reference["source"],
                     "reference",
-                    ref["quality"],
+                    mortgage_reference["quality"],
                 )
         if rate is None:
             continue
-        rows.add(iso3, "house", "mortgage_rate", rate, "%", per, rsrc, rst, q)
+        rows.add(
+            iso3, "house", "mortgage_rate", rate, "%", per, rate_source, rate_estimated, quality
+        )
         if iso3 in prices:
             price, unit = prices[iso3][0], prices[iso3][1]
-            dp_pct = next(
+            down_payment_pct = next(
                 x["value"] for x in rows if x["iso3"] == iso3 and x["item"] == "down_payment_pct"
             )
-            for yrs in (25, 30):
+            for term_years in (25, 30):
                 rows.add(
                     iso3,
                     "house",
-                    f"mortgage_payment_{yrs}y",
-                    mortgage_payment(price * (1 - dp_pct / 100), rate, yrs),
+                    f"mortgage_payment_{term_years}y",
+                    mortgage_payment(price * (1 - down_payment_pct / 100), rate, term_years),
                     unit + "/month",
                     None,
                     "derived",
@@ -397,30 +459,31 @@ def _house_purchase(rows: _Rows, ctx: Ctx, home_m2: float) -> None:
                 )
 
 
-def _rents(rows: _Rows, ctx: Ctx) -> None:
-    """Rents (and how they rise with children)."""
+def _rents(rows: _Rows, context: DeriveContext) -> None:
+    """Rents. (What children add is in econsim/params/renting.csv: tools/rent_research.py.)"""
     # EU-SILC total housing cost of TENANTS (tenure=RENT; includes reduced-rent
-    # tenants) for TWO-ADULT households, incl. utilities. Ratios for households with
-    # children let the simulation scale rent when kids arrive.
-    silc = ctx.measure("housing")
+    # tenants) for TWO-ADULT households, incl. utilities.
+    silc = context.measure("housing")
     silc = silc[silc["statistic"] == "mean_total_housing_cost"]
     tenant = silc[silc["category"].astype(str).str.contains("tenant|market price", case=False)]
-    for iso3, g in tenant.groupby("iso3"):
-        y = int(g["year"].max())
-        g = g[g["year"] == y]
-        hh = g.set_index(g["household_type"].astype(str).str.lower())["value"]
-        base = hh.get("two adults")
+    for iso3, tenant_rows in tenant.groupby("iso3"):
+        y = int(tenant_rows["year"].max())
+        tenant_rows = tenant_rows[tenant_rows["year"] == y]
+        by_household_type = tenant_rows.set_index(
+            tenant_rows["household_type"].astype(str).str.lower()
+        )["value"]
+        base = by_household_type.get("two adults")
         label = "two adults"
         if base is None:
-            base, label = hh.get("total"), "all households"
-        nac = ctx.nac_per_pps(iso3, y)
-        if base is None or not nac or "PPS" not in str(g["unit"].iloc[0]):
+            base, label = by_household_type.get("total"), "all households"
+        local_per_pps = context.local_per_pps(iso3, y)
+        if base is None or not local_per_pps or "PPS" not in str(tenant_rows["unit"].iloc[0]):
             continue
         rows.add(
             iso3,
             "rent",
             "tenant_total_housing_cost",
-            base * nac,
+            base * local_per_pps,
             LOCAL_CURRENCY.get(iso3, "EUR") + "/month",
             y,
             "Eurostat EU-SILC",
@@ -428,23 +491,7 @@ def _rents(rows: _Rows, ctx: Ctx) -> None:
             "includes reduced-rent tenants",
             "A",
         )
-        for k, lab in (
-            ("two adults with one dependent child", "rent_factor_one_child"),
-            ("two adults with two dependent children", "rent_factor_two_children"),
-        ):
-            if k in hh and label == "two adults":
-                rows.add(
-                    iso3,
-                    "rent",
-                    lab,
-                    hh[k] / base,
-                    "ratio",
-                    y,
-                    "Eurostat EU-SILC",
-                    f"tenant housing cost, {k} / two adults",
-                    "A",
-                )
-    acs = ctx.mi("housing", "USA")
+    acs = context.measure_for("housing", "USA")
     acs = acs[acs["statistic"] == "median_gross_rent"].sort_values("year")
     if not acs.empty:
         rows.add(
@@ -459,35 +506,35 @@ def _rents(rows: _Rows, ctx: Ctx) -> None:
             "A",
         )
     else:
-        r = ctx.ref("USA", "median_gross_rent")
-        if r is not None:
+        reference = context.reference("USA", "median_gross_rent")
+        if reference is not None:
             rows.add(
                 "USA",
                 "rent",
                 "median_gross_rent",
-                r["value"],
+                reference["value"],
                 "USD/month",
-                r["as_of"],
-                r["source"],
+                reference["as_of"],
+                reference["source"],
                 "contract rent + utilities (reference fallback)",
-                r["quality"],
+                reference["quality"],
             )
-    cmhc = ctx.mi("housing", "CAN")
-    cmhc = cmhc[cmhc["statistic"] == "average_rent_2br"]
-    if not cmhc.empty:
-        y = int(cmhc["year"].max())
+    canada_rents = context.measure_for("housing", "CAN")
+    canada_rents = canada_rents[canada_rents["statistic"] == "average_rent_2br"]
+    if not canada_rents.empty:
+        y = int(canada_rents["year"].max())
         rows.add(
             "CAN",
             "rent",
             "median_of_centres_avg_rent_2br",
-            cmhc[cmhc["year"] == y]["value"].median(),
+            canada_rents[canada_rents["year"] == y]["value"].median(),
             "CAD/month",
             y,
             "CMHC",
             "median across all centres 10k+ (unweighted; smaller centres count equally)",
             "B",
         )
-    uk = ctx.ref("GBR", "average_monthly_rent")
+    uk = context.reference("GBR", "average_monthly_rent")
     if uk is not None:
         rows.add(
             "GBR",
@@ -502,53 +549,63 @@ def _rents(rows: _Rows, ctx: Ctx) -> None:
         )
 
 
-def _emergencies(rows: _Rows, long: pd.DataFrame, ctx: Ctx) -> None:
+def _emergencies(rows: _Rows, long: pd.DataFrame, context: DeriveContext) -> None:
     """Unexpected expenses, job-loss replacement rates and health-spending risk."""
-    em = long[long["measure"] == "emergency"]
-    for iso3, g in em.groupby("iso3"):
-        for stat in ("share_cannot_cover_unexpected_expense", "unexpected_expense_size"):
-            s = g[g["statistic"] == stat]
-            if stat.startswith("share"):
-                pick = s[
-                    s["household_type"].astype(str).str.contains("two adults", case=False)
-                    & ~s["household_type"]
+    emergency = long[long["measure"] == "emergency"]
+    for iso3, country_rows in emergency.groupby("iso3"):
+        for statistic in ("share_cannot_cover_unexpected_expense", "unexpected_expense_size"):
+            statistic_rows = country_rows[country_rows["statistic"] == statistic]
+            if statistic.startswith("share"):
+                pick = statistic_rows[
+                    statistic_rows["household_type"]
+                    .astype(str)
+                    .str.contains("two adults", case=False)
+                    & ~statistic_rows["household_type"]
                     .astype(str)
                     .str.contains("child|65 years or over|at least one", case=False)
                 ]
-                s = (
+                statistic_rows = (
                     pick
                     if not pick.empty
-                    else s[s["household_type"].astype(str).str.contains("total", case=False)]
+                    else statistic_rows[
+                        statistic_rows["household_type"]
+                        .astype(str)
+                        .str.contains("total", case=False)
+                    ]
                 )
-            if s.empty:
+            if statistic_rows.empty:
                 continue
-            r = s.sort_values("year").iloc[-1]
+            latest = statistic_rows.sort_values("year").iloc[-1]
             rows.add(
                 iso3,
                 "emergency",
-                stat,
-                r["value"],
-                r["unit"],
-                int(r["year"]),
-                r["source"],
-                str(r["household_type"]),
+                statistic,
+                latest["value"],
+                latest["unit"],
+                int(latest["year"]),
+                latest["source"],
+                str(latest["household_type"]),
                 "A",
             )
-        nrr = g[g["statistic"].astype(str).str.startswith("net_replacement_rate")]
-        for (stat, hh), s in nrr.groupby(["statistic", "household_type"]):
-            r = s.sort_values("year").iloc[-1]
+        nrr = country_rows[
+            country_rows["statistic"].astype(str).str.startswith("net_replacement_rate")
+        ]
+        for (statistic, household_type), statistic_rows in nrr.groupby(
+            ["statistic", "household_type"]
+        ):
+            latest = statistic_rows.sort_values("year").iloc[-1]
             rows.add(
                 iso3,
                 "emergency",
-                f"{stat} ({hh})",
-                r["value"],
-                r["unit"],
-                int(r["year"]),
+                f"{statistic} ({household_type})",
+                latest["value"],
+                latest["unit"],
+                int(latest["year"]),
                 "OECD TaxBEN",
                 "job loss: household net income kept",
                 "A",
             )
-    hl = long[
+    health = long[
         (long["measure"] == "health")
         & long["statistic"].isin(
             [
@@ -558,49 +615,49 @@ def _emergencies(rows: _Rows, long: pd.DataFrame, ctx: Ctx) -> None:
             ]
         )
     ]
-    for (iso3, stat), s in hl.groupby(["iso3", "statistic"]):
-        r = s.sort_values("year").iloc[-1]
+    for (iso3, statistic), statistic_rows in health.groupby(["iso3", "statistic"]):
+        latest = statistic_rows.sort_values("year").iloc[-1]
         rows.add(
             iso3,
             "emergency",
-            stat,
-            r["value"],
-            r["unit"],
-            int(r["year"]),
+            statistic,
+            latest["value"],
+            latest["unit"],
+            int(latest["year"]),
             "WHO/World Bank",
             "catastrophic health spending risk",
             "A",
         )
-    for _, r in ctx.refs[ctx.refs["topic"] == "emergency"].iterrows():
+    for _, latest in context.references[context.references["topic"] == "emergency"].iterrows():
         rows.add(
-            r["iso3"],
+            latest["iso3"],
             "emergency",
-            r["item"],
-            r["value"],
-            r["unit"],
-            r["as_of"],
-            r["source"],
-            r["note"],
-            r["quality"],
+            latest["item"],
+            latest["value"],
+            latest["unit"],
+            latest["as_of"],
+            latest["source"],
+            latest["note"],
+            latest["quality"],
         )
 
 
-def _survey_households(rows: _Rows, long: pd.DataFrame, ctx: Ctx) -> None:
+def _survey_households(rows: _Rows, long: pd.DataFrame, context: DeriveContext) -> None:
     """Income and housing costs of the households behind the survey budget."""
     # ---- income of the households behind the survey budget (all years; the app picks
     # the one matching the HBS survey year and scales the budget with the simulated
     # couple's income relative to it)
-    si = long[
+    survey_income = long[
         (long["measure"] == "household_income")
         & (long["series"].astype(str) == "ilc_di04:A2_2LT65")
         & long["unit"].astype(str).str.startswith("NAC")
     ]
-    for (iso3, year), s in si.groupby(["iso3", "year"]):
+    for (iso3, year), year_rows in survey_income.groupby(["iso3", "year"]):
         rows.add(
             iso3,
             "budget",
             "silc_median_equivalised_A2_lt65",
-            float(s["value"].iloc[0]),
+            float(year_rows["value"].iloc[0]),
             LOCAL_CURRENCY.get(iso3, "EUR") + "/year (equivalised)",
             int(year),
             "Eurostat EU-SILC ilc_di04 (two adults younger than 65)",
@@ -609,19 +666,19 @@ def _survey_households(rows: _Rows, long: pd.DataFrame, ctx: Ctx) -> None:
         )
     # housing costs of the same (two-adult, all tenures) households: the budget scaling
     # works on income AFTER housing, so renters are not given owners' spending power
-    hc = long[
+    housing_costs = long[
         (long["statistic"] == "mean_total_housing_cost")
         & (long["category"].astype(str) == "Total")
         & (long["household_type"].astype(str) == "Two adults")
     ]
-    for (iso3, year), s in hc.groupby(["iso3", "year"]):
-        nac = ctx.nac_per_pps(iso3, int(year))
-        if nac:
+    for (iso3, year), year_rows in housing_costs.groupby(["iso3", "year"]):
+        local_per_pps = context.local_per_pps(iso3, int(year))
+        if local_per_pps:
             rows.add(
                 iso3,
                 "budget",
                 "silc_A2_mean_housing_cost",
-                float(s["value"].iloc[0]) * nac,
+                float(year_rows["value"].iloc[0]) * local_per_pps,
                 LOCAL_CURRENCY.get(iso3, "EUR") + "/month",
                 int(year),
                 "Eurostat EU-SILC ilc_mded03 (two adults, all tenures)",
@@ -631,7 +688,7 @@ def _survey_households(rows: _Rows, long: pd.DataFrame, ctx: Ctx) -> None:
 
 
 # ---------- Families, survey coverage, pensions -------------------------------------
-FAM_EDU = {
+FAMILY_EDUCATION = {
     "all": "all",
     "below_upper_secondary": "below_upper_secondary",
     "upper_secondary": "upper_secondary",
@@ -643,80 +700,104 @@ def _latest_by(df: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
     return df.sort_values("year").groupby(keys, dropna=False).tail(1)
 
 
-def derive_family(long: pd.DataFrame, ctx: Ctx) -> pd.DataFrame:
+def derive_family(long: pd.DataFrame, context: DeriveContext) -> pd.DataFrame:
     """Child penalty in employment and hours for the primary parent, and the age children
     leave home. earnings_factor = (employment rate x mean hours of employed) of women
     25-49 with n children and the youngest in a band / the same for women without
     children (Europe: mean hours = FT hours x (1 - PT share) + PT hours x PT share)."""
     rows = []
-    fw = long[long["measure"] == "family_work"].dropna(subset=["year", "value"])
-    for iso, g in fw.groupby("iso3"):
-        g = _latest_by(g, ["statistic", "category", "household_type"])
-        get = lambda st, ht, cat="all": g.loc[
-            (g.statistic == st)
-            & (g.household_type == ht)  # noqa
-            & (g.category == cat),
-            "value",
-        ]
-        src = str(g["source"].iloc[0])
-        yr = int(g["year"].max())
-        hft, hpt = get("hours_ft", "any"), get("hours_pt", "any")
+    family_work = long[long["measure"] == "family_work"].dropna(subset=["year", "value"])
+    for iso3, country_rows in family_work.groupby("iso3"):
+        country_rows = _latest_by(country_rows, ["statistic", "category", "household_type"])
 
-        def hours(ht):
-            mh = get("mean_hours", ht)
-            if not mh.empty:
-                return float(mh.iloc[0])
-            pt = get("part_time_share", ht)
-            if pt.empty:
+        def values_for(statistic, household_type, category="all"):
+            return country_rows.loc[
+                (country_rows.statistic == statistic)
+                & (country_rows.household_type == household_type)
+                & (country_rows.category == category),
+                "value",
+            ]
+
+        source = str(country_rows["source"].iloc[0])
+        year = int(country_rows["year"].max())
+        hours_full_time, hours_part_time = (
+            values_for("hours_ft", "any"),
+            values_for("hours_pt", "any"),
+        )
+
+        def hours(household_type):
+            mean_hours = values_for("mean_hours", household_type)
+            if not mean_hours.empty:
+                return float(mean_hours.iloc[0])
+            part_time = values_for("part_time_share", household_type)
+            if part_time.empty:
                 return None
-            ft_h = float(hft.iloc[0]) if not hft.empty else 40.0
-            pt_h = float(hpt.iloc[0]) if not hpt.empty else 0.55 * ft_h
-            return ft_h * (1 - pt.iloc[0] / 100) + pt_h * pt.iloc[0] / 100
+            full_time_hours = float(hours_full_time.iloc[0]) if not hours_full_time.empty else 40.0
+            part_time_hours = (
+                float(hours_part_time.iloc[0])
+                if not hours_part_time.empty
+                else 0.55 * full_time_hours
+            )
+            return (
+                full_time_hours * (1 - part_time.iloc[0] / 100)
+                + part_time_hours * part_time.iloc[0] / 100
+            )
 
-        h0 = hours("0|none")
-        for ht in sorted(set(g["household_type"]) - {"0|none", "any"}):
-            n, yb = ht.split("|")
-            hk = hours(ht)
-            for cat in FAM_EDU:
-                e0, ek = get("employment_rate", "0|none", cat), get("employment_rate", ht, cat)
-                if e0.empty or ek.empty or not e0.iloc[0]:
+        hours_without_children = hours("0|none")
+        for household_type in sorted(set(country_rows["household_type"]) - {"0|none", "any"}):
+            n_children, youngest_band = household_type.split("|")
+            hours_with_children = hours(household_type)
+            for cat in FAMILY_EDUCATION:
+                employment_without, employment_with = (
+                    values_for("employment_rate", "0|none", cat),
+                    values_for("employment_rate", household_type, cat),
+                )
+                if (
+                    employment_without.empty
+                    or employment_with.empty
+                    or not employment_without.iloc[0]
+                ):
                     continue
-                er = float(ek.iloc[0] / e0.iloc[0])
-                hr = (hk / h0) if hk and h0 else 1.0
-                for item, v in (
-                    ("employment_ratio", er),
-                    ("hours_ratio", hr),
-                    ("earnings_factor", er * hr),
+                employment_ratio = float(employment_with.iloc[0] / employment_without.iloc[0])
+                hours_ratio = (
+                    (hours_with_children / hours_without_children)
+                    if hours_with_children and hours_without_children
+                    else 1.0
+                )
+                for item, value in (
+                    ("employment_ratio", employment_ratio),
+                    ("hours_ratio", hours_ratio),
+                    ("earnings_factor", employment_ratio * hours_ratio),
                 ):
                     rows.append(
                         {
-                            "iso3": iso,
+                            "iso3": iso3,
                             "item": item,
-                            "n_children": n,
-                            "youngest": yb,
+                            "n_children": n_children,
+                            "youngest": youngest_band,
                             "education": cat,
-                            "value": round(min(v, 1.1), 3),
-                            "year": yr,
-                            "source": src,
+                            "value": round(min(value, 1.1), 3),
+                            "year": year,
+                            "source": source,
                             "estimated": True,
                             "method": "women 25-49 with children vs without",
                         }
                     )
-    lh = long[long["measure"] == "age_leave_home"].dropna(subset=["year", "value"])
-    for iso, g in lh.groupby("iso3"):
-        r = g.sort_values("year").iloc[-1]
+    leave_home = long[long["measure"] == "age_leave_home"].dropna(subset=["year", "value"])
+    for iso3, country_rows in leave_home.groupby("iso3"):
+        latest = country_rows.sort_values("year").iloc[-1]
         rows.append(
             {
-                "iso3": iso,
+                "iso3": iso3,
                 "item": "age_leave_home",
                 "n_children": "",
                 "youngest": "",
                 "education": "all",
-                "value": round(float(r["value"]), 1),
-                "year": int(r["year"]),
-                "source": str(r["source"]),
-                "estimated": int(r["year"]) < datetime.now().year - 3,
-                "method": "" if pd.isna(r["method"]) else str(r["method"]),
+                "value": round(float(latest["value"]), 1),
+                "year": int(latest["year"]),
+                "source": str(latest["source"]),
+                "estimated": int(latest["year"]) < datetime.now().year - 3,
+                "method": "" if pd.isna(latest["method"]) else str(latest["method"]),
             }
         )
     df = pd.DataFrame(rows)
@@ -735,85 +816,87 @@ def derive_family(long: pd.DataFrame, ctx: Ctx) -> pd.DataFrame:
     return df
 
 
-def derive_pensions(long: pd.DataFrame, ctx: Ctx) -> pd.DataFrame:
+def derive_pensions(long: pd.DataFrame, context: DeriveContext) -> pd.DataFrame:
     """One row per (country, item): net replacement rates at 0.5 / 1 / 2 x the average wage
     (mandatory), the retirement age for today's labour-market entrants, and life
     expectancy at 65 now and projected for 2065, by sex."""
     rows = []
-    p = long[long["measure"] == "pension_replacement"].dropna(subset=["year", "value"])
-    if not p.empty:
-        p = _latest_by(p, ["iso3", "statistic", "category"])
+    replacement = long[long["measure"] == "pension_replacement"].dropna(subset=["year", "value"])
+    if not replacement.empty:
+        replacement = _latest_by(replacement, ["iso3", "statistic", "category"])
         item = {
             "net_rate_half_average": "nrr50",
             "net_rate_average_earner": "nrr100",
             "net_rate_double_average": "nrr200",
         }
-        for r in p.itertuples(index=False):
-            if r.statistic in item:
+        for row in replacement.itertuples(index=False):
+            if row.statistic in item:
                 rows.append(
                     {
-                        "iso3": r.iso3,
-                        "item": item[r.statistic]
-                        + ("" if r.category == "mandatory" else "_voluntary"),
-                        "value": float(r.value),
-                        "year": int(r.year),
-                        "source": str(r.source),
+                        "iso3": row.iso3,
+                        "item": item[row.statistic]
+                        + ("" if row.category == "mandatory" else "_voluntary"),
+                        "value": float(row.value),
+                        "year": int(row.year),
+                        "source": str(row.source),
                     }
                 )
-    ret = long[long["measure"] == "retirement"].dropna(subset=["year", "value"])
-    for (iso, stat), g in ret.groupby(["iso3", "statistic"]):
-        if stat == "life_expectancy_at_65":
+    retirement = long[long["measure"] == "retirement"].dropna(subset=["year", "value"])
+    for (iso3, statistic), statistic_rows in retirement.groupby(["iso3", "statistic"]):
+        if statistic == "life_expectancy_at_65":
             now = (
-                int(g.loc[g["year"] <= datetime.now().year, "year"].max())
-                if (g["year"] <= datetime.now().year).any()
+                int(
+                    statistic_rows.loc[statistic_rows["year"] <= datetime.now().year, "year"].max()
+                )
+                if (statistic_rows["year"] <= datetime.now().year).any()
                 else None
             )
-            for (yr, sex), h in g.groupby(["year", "category"]):
-                tag = "now" if now is not None and int(yr) == now else str(int(yr))
-                if tag == "now" or int(yr) > datetime.now().year:
+            for (year, sex), year_rows in statistic_rows.groupby(["year", "category"]):
+                tag = "now" if now is not None and int(year) == now else str(int(year))
+                if tag == "now" or int(year) > datetime.now().year:
                     rows.append(
                         {
-                            "iso3": iso,
+                            "iso3": iso3,
                             "item": f"le65_{sex}_{tag}",
-                            "value": float(h["value"].mean()),
-                            "year": int(yr),
+                            "value": float(year_rows["value"].mean()),
+                            "year": int(year),
                             "source": "OECD Pensions at a Glance (UN WPP)",
                         }
                     )
         else:
-            g = g[g["year"] == g["year"].max()]
+            statistic_rows = statistic_rows[statistic_rows["year"] == statistic_rows["year"].max()]
             rows.append(
                 {
-                    "iso3": iso,
+                    "iso3": iso3,
                     "item": {
                         "normal_age_future_entrant": "retirement_age",
                         "normal_age_current": "retirement_age_now",
-                    }[stat],
-                    "value": round(float(g["value"].mean()), 1),  # men/women average
-                    "year": int(g["year"].iloc[0]),
-                    "source": str(g["source"].iloc[0]),
+                    }[statistic],
+                    "value": round(float(statistic_rows["value"].mean()), 1),  # men/women average
+                    "year": int(statistic_rows["year"].iloc[0]),
+                    "source": str(statistic_rows["source"].iloc[0]),
                 }
             )
     return pd.DataFrame(rows)
 
 
-def derive_university(long: pd.DataFrame, ctx: Ctx) -> pd.DataFrame:
+def derive_university(long: pd.DataFrame, context: DeriveContext) -> pd.DataFrame:
     """Latest household payment to tertiary institutions per FTE student (local money)."""
-    u = long[long["measure"] == "tertiary_private_cost"].dropna(subset=["year", "value"])
+    costs = long[long["measure"] == "tertiary_private_cost"].dropna(subset=["year", "value"])
     rows = []
-    for iso, g in u.groupby("iso3"):
-        for stat in ("households", "all_private"):
-            h = g[g["statistic"] == stat]
-            if not h.empty:
-                h = h.sort_values("year").iloc[-1]
+    for iso3, country_rows in costs.groupby("iso3"):
+        for statistic in ("households", "all_private"):
+            statistic_rows = country_rows[country_rows["statistic"] == statistic]
+            if not statistic_rows.empty:
+                statistic_rows = statistic_rows.sort_values("year").iloc[-1]
                 rows.append(
                     {
-                        "iso3": iso,
-                        "per_student_year": float(h["value"]),
-                        "year": int(h["year"]),
-                        "basis": stat,
-                        "source": str(h["source"]),
-                        "estimated": stat != "households",
+                        "iso3": iso3,
+                        "per_student_year": float(statistic_rows["value"]),
+                        "year": int(statistic_rows["year"]),
+                        "basis": statistic,
+                        "source": str(statistic_rows["source"]),
+                        "estimated": statistic != "households",
                     }
                 )
                 break

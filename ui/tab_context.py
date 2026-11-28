@@ -8,12 +8,17 @@ import streamlit as st
 
 from econsim.model import TERTIARY, age_band
 from ui.charts import PALETTE, base_layout
-from ui.common import EDU_SHORT
+from ui.common import DEGREE_SHORT
 
 
-def render(page) -> None:
-    ctx_iso = list(dict.fromkeys([page.iso] + [page.PLACES[n][0] for n in page.cmp_names]))
-    who = [(int(page.a1), page.d1 or "all"), (int(page.a2), page.d2 or "all")]
+def render(choices) -> None:
+    places_iso3 = list(
+        dict.fromkeys([choices.iso3] + [choices.places[n][0] for n in choices.compare_names])
+    )
+    who = [
+        (int(choices.age1), choices.degree1 or "all"),
+        (int(choices.age2), choices.degree2 or "all"),
+    ]
     st.subheader("Job market for your age and degree")
     st.caption(
         "**Functional unemployment** counts everyone who wants a job and can't get "
@@ -30,43 +35,44 @@ def render(page) -> None:
         "from OECD + StatCan."
     )
 
-    for col, (i, (age, edu)) in zip(st.columns(2), enumerate(who)):
-        _partner_job_market(col, i, age, edu, page.cd)
-    a_, e_ = who[0]
-    c1, c2 = st.columns(2)
-    _lm_chart(
-        page,
-        ctx_iso,
+    for column, (i, (age, degree)) in zip(st.columns(2), enumerate(who)):
+        _partner_job_market(column, i, age, degree, choices.country_data)
+    age1, degree1 = who[0]
+    left, right = st.columns(2)
+    _labour_chart(
+        choices,
+        places_iso3,
         "functional",
-        f"Functional unemployment — ages {age_band(a_)}, "
-        f"{EDU_SHORT[e_].lower()} (dotted: headline)",
-        a_,
-        e_,
+        f"Functional unemployment — ages {age_band(age1)}, "
+        f"{DEGREE_SHORT[degree1].lower()} (dotted: headline)",
+        age1,
+        degree1,
         "unemployment",
-        c1,
+        left,
     )
-    _lm_chart(
-        page,
-        ctx_iso,
+    _labour_chart(
+        choices,
+        places_iso3,
         "underemployment",
-        f"Underemployed — ages {age_band(a_)}, {EDU_SHORT[e_].lower()} (dotted: too few hours)",
-        a_,
-        e_,
+        f"Underemployed — ages {age_band(age1)}, {DEGREE_SHORT[degree1].lower()} (dotted: too few "
+        "hours)",
+        age1,
+        degree1,
         "time_underemployment",
-        c2,
+        right,
         dashed_name="too few hours",
     )
-    if e_ in TERTIARY:
-        c3, _ = st.columns(2)
-        _lm_chart(
-            page,
-            ctx_iso,
+    if degree1 in TERTIARY:
+        lower_left, _ = st.columns(2)
+        _labour_chart(
+            choices,
+            places_iso3,
             "overqualification",
-            f"Graduates in non-graduate jobs — ages {age_band(a_)}",
-            a_,
-            e_,
+            f"Graduates in non-graduate jobs — ages {age_band(age1)}",
+            age1,
+            degree1,
             None,
-            c3,
+            lower_left,
         )
     with st.expander("Why youth unemployment looks so different across countries"):
         st.markdown(
@@ -86,8 +92,8 @@ def render(page) -> None:
             "degree: it compares people like you rather than all teenagers."
         )
 
-    _real_wages(page, ctx_iso)
-    c1, c2 = st.columns(2)
+    _real_wages(choices, places_iso3)
+    left, right = st.columns(2)
     for k, (indicator, title, ytitle) in enumerate(
         [
             ("unemployment_rate", "Unemployment rate", "% of labour force"),
@@ -98,157 +104,175 @@ def render(page) -> None:
             ("political_stability", "Political stability (WGI)", "-2.5 … 2.5"),
         ]
     ):
-        _ctx_chart(page, ctx_iso, indicator, title, ytitle, (c1, c2)[k % 2])
+        _context_chart(choices, places_iso3, indicator, title, ytitle, (left, right)[k % 2])
 
 
-def _pct(s):
-    return "—" if s is None else f"{s.value:.1f}%" + (" ⚠️" if s.estimated else "")
+def _percent(value):
+    return "—" if value is None else f"{value.value:.1f}%" + (" ⚠️" if value.estimated else "")
 
 
-def _lm_help(s, what):
-    if s is None:
+def _labour_help(value, what):
+    if value is None:
         return f"No comparable {what} data for this group."
     return (
-        f"{s.source}, {s.year}"
-        + (" — ESTIMATE" if s.estimated else "")
-        + (f". {s.note}" if s.note else "")
+        f"{value.source}, {value.year}"
+        + (" — ESTIMATE" if value.estimated else "")
+        + (f". {value.note}" if value.note else "")
     )
 
 
-def _partner_job_market(col, i: int, age: int, edu: str, cd) -> None:
+def _partner_job_market(column, i: int, age: int, degree: str, country_data) -> None:
     """One partner's unemployment, underemployment and over-qualification now."""
     band = age_band(age)
-    lab = cd.labour or {}
-    f_ = lab.get(("functional", band, edu))
-    u_ = lab.get(("unemployment", band, edu))
-    t_ = lab.get(("time_underemployment", band, edu))
-    ue_ = lab.get(("underemployment", band, edu))
-    o_ = lab.get(("overqualification", band, edu)) if edu in TERTIARY else None
-    col.markdown(
-        f"**Partner {i + 1}** — ages {band}, {EDU_SHORT[edu].lower()}"
-        + (f" · {u_.year}" if u_ is not None else "")
+    labour = country_data.labour or {}
+    functional = labour.get(("functional", band, degree))
+    unemployment = labour.get(("unemployment", band, degree))
+    time_underemployed = labour.get(("time_underemployment", band, degree))
+    underemployed = labour.get(("underemployment", band, degree))
+    overqualified = labour.get(("overqualification", band, degree)) if degree in TERTIARY else None
+    column.markdown(
+        f"**Partner {i + 1}** — ages {band}, {DEGREE_SHORT[degree].lower()}"
+        + (f" · {unemployment.year}" if unemployment is not None else "")
     )
-    m1, m2 = col.columns(2)
-    m1.metric("Functional unemployment", _pct(f_), help=_lm_help(f_, "slack"))
-    m2.metric("Headline unemployment", _pct(u_), help=_lm_help(u_, "unemployment"))
-    m3, m4, m5 = col.columns(3)
-    m3.metric(
+    first, second = column.columns(2)
+    first.metric(
+        "Functional unemployment", _percent(functional), help=_labour_help(functional, "slack")
+    )
+    second.metric(
+        "Headline unemployment",
+        _percent(unemployment),
+        help=_labour_help(unemployment, "unemployment"),
+    )
+    third, fourth, fifth = column.columns(3)
+    third.metric(
         "Underemployed",
-        _pct(ue_),
-        help=_lm_help(ue_, "underemployment")
+        _percent(underemployed),
+        help=_labour_help(underemployed, "underemployment")
         + " Employed people working fewer hours than they want"
-        + (", or in a job that does not need their degree" if edu in TERTIARY else "")
+        + (", or in a job that does not need their degree" if degree in TERTIARY else "")
         + "; % of the employed.",
     )
-    m4.metric(
+    fourth.metric(
         "Too few hours",
-        _pct(t_),
-        help=_lm_help(t_, "hours")
+        _percent(time_underemployed),
+        help=_labour_help(time_underemployed, "hours")
         + " Part-timers who want and can work more hours; % of the employed.",
     )
-    m5.metric(
+    fifth.metric(
         "Non-graduate job",
-        _pct(o_) if edu in TERTIARY else "n/a",
+        _percent(overqualified) if degree in TERTIARY else "n/a",
         help=(
-            _lm_help(o_, "over-qualification")
+            _labour_help(overqualified, "over-qualification")
             + " Over-qualification: employed graduates in jobs that do not "
             "usually need a degree (clerical, sales, service, trades, "
             "operators). US: outside management/business/financial/"
             "professional occupations (approximation of the EU's ISCO 4-9)."
         )
-        if edu in TERTIARY
+        if degree in TERTIARY
         else "Applies to degree holders.",
     )
 
 
-def _lm_chart(
-    page, ctx_iso, indicator, title, age, edu, dashed=None, col=None, dashed_name="headline"
+def _labour_chart(
+    choices,
+    places_iso3,
+    indicator,
+    title,
+    age,
+    degree,
+    dashed=None,
+    column=None,
+    dashed_name="headline",
 ):
     """One labour-market indicator over time, for each place (dashed: a second indicator,
     dotted)."""
-    ds, names = page.ds, page.names
-    band, fig, srcs = age_band(age), go.Figure(), set()
-    for i, c in enumerate(ctx_iso):
-        for ind, dash in [(indicator, None)] + ([(dashed, "dot")] if dashed else []):
-            d = ds.labour_history(c, ind, band, edu)
-            if d.empty:
+    store, names = choices.store, choices.names
+    band, figure, sources = age_band(age), go.Figure(), set()
+    for i, iso3 in enumerate(places_iso3):
+        for indicator_now, dash in [(indicator, None)] + ([(dashed, "dot")] if dashed else []):
+            history = store.labour_history(iso3, indicator_now, band, degree)
+            if history.empty:
                 continue
-            srcs.add(str(d["source"].iloc[-1]))
-            nm = names[c] + ("" if dash is None else f" ({dashed_name})")
-            fig.add_scatter(
-                x=d["year"],
-                y=d["value"],
-                name=nm,
+            sources.add(str(history["source"].iloc[-1]))
+            name = names[iso3] + ("" if dash is None else f" ({dashed_name})")
+            figure.add_scatter(
+                x=history["year"],
+                y=history["value"],
+                name=name,
                 mode="lines+markers",
                 line=dict(color=PALETTE[i], width=2, dash=dash),
                 marker=dict(size=5),
                 showlegend=dash is None or i == 0,
-                hovertemplate=nm + ": %{y:.1f}%<extra></extra>",
+                hovertemplate=name + ": %{y:.1f}%<extra></extra>",
             )
-    lay = base_layout(fig, title, "%")
-    lay.update_layout(height=340, xaxis_title=None)
-    (col or st).plotly_chart(lay, width="stretch")
-    (col or st).caption(
-        ("Sources: " + "; ".join(sorted(srcs)))
-        if srcs
+    layout = base_layout(figure, title, "%")
+    layout.update_layout(height=340, xaxis_title=None)
+    (column or st).plotly_chart(layout, width="stretch")
+    (column or st).caption(
+        ("Sources: " + "; ".join(sorted(sources)))
+        if sources
         else "No data for this age band and degree."
     )
 
 
-def _ctx_chart(page, ctx_iso, indicator, title, ytitle, col=None):
+def _context_chart(choices, places_iso3, indicator, title, ytitle, column=None):
     """One context series over time, for each place."""
-    ds, names = page.ds, page.names
-    fig = go.Figure()
-    srcs = set()
-    for i, c in enumerate(ctx_iso):
-        d = ds.context(c, indicator)
-        d = d[d["year"] >= 2005]
-        if d.empty:
+    store, names = choices.store, choices.names
+    figure = go.Figure()
+    sources = set()
+    for i, iso3 in enumerate(places_iso3):
+        series = store.context(iso3, indicator)
+        series = series[series["year"] >= 2005]
+        if series.empty:
             continue
-        srcs |= set(d["source"].astype(str))
-        fig.add_scatter(
-            x=d["year"],
-            y=d["value"],
-            name=names[c],
+        sources |= set(series["source"].astype(str))
+        figure.add_scatter(
+            x=series["year"],
+            y=series["value"],
+            name=names[iso3],
             mode="lines+markers",
             line=dict(color=PALETTE[i], width=2),
             marker=dict(size=5),
-            hovertemplate=names[c] + ": %{y:.1f}<extra></extra>",
+            hovertemplate=names[iso3] + ": %{y:.1f}<extra></extra>",
         )
-    lay = base_layout(fig, title, ytitle)
-    lay.update_layout(height=320, xaxis_title=None)
-    (col or st).plotly_chart(lay, width="stretch")
-    (col or st).caption("Source: " + ", ".join(sorted(srcs)) if srcs else "No data.")
+    layout = base_layout(figure, title, ytitle)
+    layout.update_layout(height=320, xaxis_title=None)
+    (column or st).plotly_chart(layout, width="stretch")
+    (column or st).caption("Source: " + ", ".join(sorted(sources)) if sources else "No data.")
 
 
-def _real_wages(page, ctx_iso) -> None:
+def _real_wages(choices, places_iso3) -> None:
     """Real average wages, indexed (wage stagnation)."""
-    ds, names = page.ds, page.names
-    fig = go.Figure()
-    srcs = set()
-    for i, c in enumerate(ctx_iso):
-        r = ds.rwh[
-            (ds.rwh["iso3"] == c)
-            & (ds.rwh["measure"] == "avg_wage")
-            & (ds.rwh["source"] == "OECD average wages")
+    store, names = choices.store, choices.names
+    figure = go.Figure()
+    sources = set()
+    for i, iso3 in enumerate(places_iso3):
+        rows = store.real_wage_history[
+            (store.real_wage_history["iso3"] == iso3)
+            & (store.real_wage_history["measure"] == "avg_wage")
+            & (store.real_wage_history["source"] == "OECD average wages")
         ]
-        if r.empty:
-            r = ds.rwh[(ds.rwh["iso3"] == c) & (ds.rwh["measure"] == "avg_wage")]
-        if r.empty:
+        if rows.empty:
+            rows = store.real_wage_history[
+                (store.real_wage_history["iso3"] == iso3)
+                & (store.real_wage_history["measure"] == "avg_wage")
+            ]
+        if rows.empty:
             continue
-        r = r[r["unit_nominal"] == r["unit_nominal"].iloc[0]].sort_values("year")
-        srcs.add(str(r["source"].iloc[0]))
-        fig.add_scatter(
-            x=r["year"],
-            y=r["index_first_year_100"],
-            name=names[c],
+        rows = rows[rows["unit_nominal"] == rows["unit_nominal"].iloc[0]].sort_values("year")
+        sources.add(str(rows["source"].iloc[0]))
+        figure.add_scatter(
+            x=rows["year"],
+            y=rows["index_first_year_100"],
+            name=names[iso3],
             mode="lines",
             line=dict(color=PALETTE[i], width=2),
-            hovertemplate=names[c] + ": %{y:.0f}<extra></extra>",
+            hovertemplate=names[iso3] + ": %{y:.0f}<extra></extra>",
         )
-    lay = base_layout(fig, "Real average wage (first year = 100) — wage stagnation", "index")
-    lay.update_layout(height=340, xaxis_title="Year")
-    st.plotly_chart(lay, width="stretch")
+    layout = base_layout(figure, "Real average wage (first year = 100) — wage stagnation", "index")
+    layout.update_layout(height=340, xaxis_title="Year")
+    st.plotly_chart(layout, width="stretch")
     st.caption(
-        "MEAN wages per full-time equivalent, deflated by CPI. Source: " + ", ".join(sorted(srcs))
+        "MEAN wages per full-time equivalent, deflated by CPI. Source: "
+        + ", ".join(sorted(sources))
     )

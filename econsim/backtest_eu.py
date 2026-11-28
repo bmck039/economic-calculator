@@ -61,394 +61,456 @@ CENTRES = {
     "75+": 80.0,
 }  # typical age of reference persons in each band
 START_AGES = (30, 40, 50)
-Z = np.array([-1.2816, -0.5244, 0.0, 0.5244, 1.2816])  # deciles 1, 3, 5, 7, 9
+DECILE_NORMAL_SCORES = np.array([-1.2816, -0.5244, 0.0, 0.5244, 1.2816])  # deciles 1, 3, 5, 7, 9
 SIGMA = 0.6  # spread of household income within an age
 OWN_SLOPE = 1.0  # logit of owning per log income
 SPLIT = 0.6
-MIN_H = 2  # years between waves to compare
+MIN_YEARS_BETWEEN_WAVES = 2  # years between waves to compare
 BUY_STEPS = (2, 5, 9, 14, 20, 30)  # years ahead when renters may first try to buy
 
 
-def _wmed(x, w) -> float:
+def _weighted_median(x, weights) -> float:
     """Weighted median, interpolated between households (a few dozen synthetic ones stand
     for a whole age group)."""
-    x, w = np.asarray(x, float), np.asarray(w, float)
-    o = np.argsort(x)
-    x, w = x[o], w[o]
-    c = np.cumsum(w) - w / 2
-    return float(np.interp(w.sum() / 2, c, x)) if len(x) else float("nan")
+    x, weights = np.asarray(x, float), np.asarray(weights, float)
+    order = np.argsort(x)
+    x, weights = x[order], weights[order]
+    midpoints = np.cumsum(weights) - weights / 2
+    return float(np.interp(weights.sum() / 2, midpoints, x)) if len(x) else float("nan")
 
 
 class Tables:
     """One country's survey tables: statistic by age of the reference person, by wave."""
 
-    def __init__(self, t: pd.DataFrame, iso3: str):
-        t = t[t["iso3"] == iso3]
+    def __init__(self, tables: pd.DataFrame, iso3: str):
+        tables = tables[tables["iso3"] == iso3]
         self.iso3 = iso3
-        ref = t[t["table"] == "REF"].pivot_table(index="wave", columns="indicator", values="value")
-        self.field = ref["fieldwork_mid"].to_dict() if "fieldwork_mid" in ref else {}
-        self.inc_year = ref["income_year_mid"].to_dict() if "income_year_mid" in ref else {}
-        a = t[(t["group"] == "Age of RP") & t["row"].isin(CENTRES)]
+        reference = tables[tables["table"] == "REF"].pivot_table(
+            index="wave", columns="indicator", values="value"
+        )
+        self.fieldwork = (
+            reference["fieldwork_mid"].to_dict() if "fieldwork_mid" in reference else {}
+        )
+        self.income_year = (
+            reference["income_year_mid"].to_dict() if "income_year_mid" in reference else {}
+        )
+        by_age = tables[(tables["group"] == "Age of RP") & tables["row"].isin(CENTRES)]
         self.age = {
-            k: g.assign(c=g["row"].map(CENTRES)).sort_values("c")
-            for k, g in a.groupby(["table", "wave"])
+            k: rows.assign(c=rows["row"].map(CENTRES)).sort_values("c")
+            for k, rows in by_age.groupby(["table", "wave"])
         }
-        c4 = t[(t["table"] == "C4") & (t["group"].isin(["Housing status", "Total population"]))]
-        self.c4 = {w: g.set_index("row")["value"].to_dict() for w, g in c4.groupby("wave")}
-        self.waves = sorted(w for w in self.field if ("A3", w) in self.age)
+        financial = tables[
+            (tables["table"] == "C4")
+            & (tables["group"].isin(["Housing status", "Total population"]))
+        ]
+        self.financial_by_tenure = {
+            wave: rows.set_index("row")["value"].to_dict()
+            for wave, rows in financial.groupby("wave")
+        }
+        self.waves = sorted(wave for wave in self.fieldwork if ("A3", wave) in self.age)
 
     def at(self, table: str, wave: int, age: float, log: bool = True) -> float:
-        g = self.age.get((table, wave))
-        if g is None:
+        rows = self.age.get((table, wave))
+        if rows is None:
             return float("nan")
-        g = g.dropna(subset=["value"])
-        g = g[g["value"] > 0] if log else g
-        if len(g) < 2:
+        rows = rows.dropna(subset=["value"])
+        rows = rows[rows["value"] > 0] if log else rows
+        if len(rows) < 2:
             return float("nan")
-        x, y = g["c"].to_numpy(float), g["value"].to_numpy(float)
+        x, y = rows["c"].to_numpy(float), rows["value"].to_numpy(float)
         if log:
             return float(np.exp(np.interp(age, x, np.log(y))))
         return float(np.interp(age, x, y))
 
     def tenure_ratio(self, wave: int) -> tuple[float, float]:
         """Financial assets of owners and of renters vs all households (holders)."""
-        d = self.c4.get(wave, {})
-        al = d.get("All")
-        ow = [
-            d.get(k)
+        by_status = self.financial_by_tenure.get(wave, {})
+        everyone = by_status.get("All")
+        owners = [
+            by_status.get(k)
             for k in ("Owners - outright", "Owners - with mortgage")
-            if d.get(k) == d.get(k) and d.get(k) is not None
+            if by_status.get(k) == by_status.get(k) and by_status.get(k) is not None
         ]
-        rt = d.get("Renters / other")
-        if not al or not ow or rt is None or rt != rt:
+        renters = by_status.get("Renters / other")
+        if not everyone or not owners or renters is None or renters != renters:
             return 1.3, 0.4
-        return float(np.mean(ow) / al), float(rt / al)
+        return float(np.mean(owners) / everyone), float(renters / everyone)
 
 
-def income_path(T: Tables, w0: int, a0: float, y0: int, years: int) -> np.ndarray:
+def income_path(tables: Tables, wave0: int, age0: float, year0: int, years: int) -> np.ndarray:
     """The cohort's median household income (nominal, thousands) in calendar years
     y0 .. y0+years-1: the survey's median income at the age the cohort had reached in each
     wave from w0 on, log-linear between the years incomes refer to."""
-    f0 = T.field[w0]
-    pts = []
-    for w in T.waves:
-        if w < w0:
+    fieldwork0 = tables.fieldwork[wave0]
+    points = []
+    for wave in tables.waves:
+        if wave < wave0:
             continue
-        v = T.at("I1", w, a0 + (T.field[w] - f0))
-        if v == v and v > 0:
-            pts.append((T.inc_year.get(w, T.field[w] - 1), np.log(v)))
-    if not pts:
+        income = tables.at("I1", wave, age0 + (tables.fieldwork[wave] - fieldwork0))
+        if income == income and income > 0:
+            points.append(
+                (tables.income_year.get(wave, tables.fieldwork[wave] - 1), np.log(income))
+            )
+    if not points:
         return np.full(years, np.nan)
-    x = np.array([p[0] for p in pts])
-    y = np.array([p[1] for p in pts])
-    ys = np.arange(y0, y0 + years) + 0.5
-    if len(pts) == 1:
+    x = np.array([point[0] for point in points])
+    y = np.array([point[1] for point in points])
+    years_midpoint = np.arange(year0, year0 + years) + 0.5
+    if len(points) == 1:
         return np.exp(np.full(years, y[0]))
-    out = np.interp(ys, x, y)
-    lo, hi = ys < x[0], ys > x[-1]  # beyond the surveys: the nearest trend
-    out[lo] = y[0] + (ys[lo] - x[0]) * (y[1] - y[0]) / (x[1] - x[0])
-    out[hi] = y[-1] + (ys[hi] - x[-1]) * (y[-1] - y[-2]) / (x[-1] - x[-2])
-    return np.exp(out)
+    log_income = np.interp(years_midpoint, x, y)
+    before, after = (
+        years_midpoint < x[0],
+        years_midpoint > x[-1],
+    )  # beyond the surveys: the nearest trend
+    log_income[before] = y[0] + (years_midpoint[before] - x[0]) * (y[1] - y[0]) / (x[1] - x[0])
+    log_income[after] = y[-1] + (years_midpoint[after] - x[-1]) * (y[-1] - y[-2]) / (x[-1] - x[-2])
+    return np.exp(log_income)
 
 
-def population(T: Tables, w0: int, a0: float) -> Optional[pd.DataFrame]:
+def population(tables: Tables, wave0: int, age0: float) -> Optional[pd.DataFrame]:
     """Synthetic couples where the survey found households of age a0 in wave w0."""
-    k = 1000.0
-    nw = T.at("A3", w0, a0) * k
-    inc = T.at("I1", w0, a0) * k
-    own = T.at("B3", w0, a0, log=False) / 100
-    home = T.at("B5", w0, a0) * k
-    fin = T.at("C4", w0, a0) * k
-    debt_share = T.at("E5", w0, a0, log=False) / 100
-    debt = T.at("E6", w0, a0) * k
-    if not all(v == v for v in (nw, inc, own, fin)):
+    thousand = 1000.0
+    net_worth = tables.at("A3", wave0, age0) * thousand
+    income = tables.at("I1", wave0, age0) * thousand
+    own = tables.at("B3", wave0, age0, log=False) / 100
+    home = tables.at("B5", wave0, age0) * thousand
+    financial = tables.at("C4", wave0, age0) * thousand
+    debt_share = tables.at("E5", wave0, age0, log=False) / 100
+    debt = tables.at("E6", wave0, age0) * thousand
+    if not all(value == value for value in (net_worth, income, own, financial)):
         return None
     if own > 0 and home != home:
         return None
     debt = 0.0 if debt != debt or debt_share != debt_share else debt
-    mort_k = min(1.0, debt_share / own) if own > 0 else 0.0
-    r_own, r_rent = T.tenure_ratio(w0)
+    mortgage_factor = min(1.0, debt_share / own) if own > 0 else 0.0
+    owner_ratio, renter_ratio = tables.tenure_ratio(wave0)
     # renters who will buy, and when: the start wave's ownership by age (a0 -> 60) says
     # how many more own at each later age; the rest rent for good
-    steps = [a0 + x for x in BUY_STEPS if a0 + x <= 60]
-    prof = [own] + [max(T.at("B3", w0, b, log=False) / 100, 0) for b in steps]
-    prof = np.maximum.accumulate(np.nan_to_num(prof, nan=own))
-    gains = np.diff(prof) / (1 - own) if own < 1 else np.zeros(len(steps))
-    buy_plan = [(int(round(b)), g) for b, g in zip(steps, gains) if g > 1e-6]
-    never = max(1 - sum(g for _, g in buy_plan), 0.0)
-    K = np.exp(SIGMA * Z)
+    steps = [age0 + x for x in BUY_STEPS if age0 + x <= 60]
+    ownership_by_age = [own] + [
+        max(tables.at("B3", wave0, buy_age, log=False) / 100, 0) for buy_age in steps
+    ]
+    ownership_by_age = np.maximum.accumulate(np.nan_to_num(ownership_by_age, nan=own))
+    gains = np.diff(ownership_by_age) / (1 - own) if own < 1 else np.zeros(len(steps))
+    buy_plan = [
+        (int(round(buy_age)), share) for buy_age, share in zip(steps, gains) if share > 1e-6
+    ]
+    never = max(1 - sum(share for _, share in buy_plan), 0.0)
+    income_levels = np.exp(SIGMA * DECILE_NORMAL_SCORES)
     # P(own | income): logistic in log income, averaging the survey's share
-    lo, hi = -20.0, 20.0
+    lower, upper = -20.0, 20.0
     for _ in range(60):
-        a = (lo + hi) / 2
-        p = 1 / (1 + np.exp(-(a + OWN_SLOPE * np.log(K))))
-        lo, hi = (a, hi) if p.mean() < own else (lo, a)
+        intercept = (lower + upper) / 2
+        own_chance = 1 / (1 + np.exp(-(intercept + OWN_SLOPE * np.log(income_levels))))
+        lower, upper = (intercept, upper) if own_chance.mean() < own else (lower, intercept)
     rows = []
-    for kk, pk in zip(K, p):
+    for income_level, own_level in zip(income_levels, own_chance):
         kinds = (
-            [(True, int(round(a0)), pk)]
-            + [(False, b, (1 - pk) * g) for b, g in buy_plan]
-            + [(False, None, (1 - pk) * never)]
+            [(True, int(round(age0)), own_level)]
+            + [(False, buy_age, (1 - own_level) * share) for buy_age, share in buy_plan]
+            + [(False, None, (1 - own_level) * never)]
         )
-        for owner, buy_age, wt in kinds:
-            if wt <= 1e-9:
+        for owner, buy_age, weight in kinds:
+            if weight <= 1e-9:
                 continue
-            V = home * kk**0.5 if owner else 0.0
-            M = debt * kk**0.5 * mort_k if owner else 0.0
-            F = fin * kk * (r_own if owner else r_rent)
+            home_value = home * income_level**0.5 if owner else 0.0
+            mortgage = debt * income_level**0.5 * mortgage_factor if owner else 0.0
+            financial_assets = financial * income_level * (owner_ratio if owner else renter_ratio)
             rows.append(
                 {
-                    "k": kk,
+                    "k": income_level,
                     "own": owner,
                     "buy_age": buy_age,
-                    "w": wt / len(K),
-                    "home": V,
-                    "mort": min(M, 0.9 * V),
-                    "mort_cap": 1.25 * V,
-                    "fin0": F,
+                    "w": weight / len(income_levels),
+                    "home": home_value,
+                    "mort": min(mortgage, 0.9 * home_value),
+                    "mort_cap": 1.25 * home_value,
+                    "fin0": financial_assets,
                 }
             )
-    d = pd.DataFrame(rows)
+    couples = pd.DataFrame(rows)
 
-    def med(s, m=1.0):
-        mort = np.minimum(d["mort"] * m, np.maximum(d["mort_cap"], d["mort"]))
-        return _wmed(d["fin0"] * s + d["home"] - mort, d["w"])
+    def median_net_worth(financial_scale, mortgage_scale=1.0):
+        mortgage = np.minimum(
+            couples["mort"] * mortgage_scale, np.maximum(couples["mort_cap"], couples["mort"])
+        )
+        return _weighted_median(
+            couples["fin0"] * financial_scale + couples["home"] - mortgage, couples["w"]
+        )
 
-    lo, hi = 0.02, 50.0  # scale financial assets: the median matches
+    lower, upper = 0.02, 50.0  # scale financial assets: the median matches
     for _ in range(60):
-        s = np.sqrt(lo * hi)
-        lo, hi = (s, hi) if med(s) < nw else (lo, s)
-    m = 1.0
-    if med(s) > nw * 1.05 + 1000:  # still too rich: owners owe more (up to
-        lo, hi = 1.0, 4.0  # 125% of the home's value)
+        financial_scale = np.sqrt(lower * upper)
+        lower, upper = (
+            (financial_scale, upper)
+            if median_net_worth(financial_scale) < net_worth
+            else (lower, financial_scale)
+        )
+    mortgage_scale = 1.0
+    if (
+        median_net_worth(financial_scale) > net_worth * 1.05 + 1000
+    ):  # still too rich: owners owe more (up to
+        lower, upper = 1.0, 4.0  # 125% of the home's value)
         for _ in range(40):
-            m = (lo + hi) / 2
-            lo, hi = (m, hi) if med(s, m) > nw else (lo, m)
-    d["mort"] = np.minimum(d["mort"] * m, np.maximum(d["mort_cap"], d["mort"]))
-    d["fin"] = d["fin0"] * s
-    d.attrs.update(nw=nw, inc=inc, own=own, never=never, start_nw_fit=med(s, m))
-    return d
+            mortgage_scale = (lower + upper) / 2
+            lower, upper = (
+                (mortgage_scale, upper)
+                if median_net_worth(financial_scale, mortgage_scale) > net_worth
+                else (lower, mortgage_scale)
+            )
+    couples["mort"] = np.minimum(
+        couples["mort"] * mortgage_scale, np.maximum(couples["mort_cap"], couples["mort"])
+    )
+    couples["fin"] = couples["fin0"] * financial_scale
+    couples.attrs.update(
+        nw=net_worth,
+        inc=income,
+        own=own,
+        never=never,
+        start_nw_fit=median_net_worth(financial_scale, mortgage_scale),
+    )
+    return couples
 
 
-def cells_for(T: Tables, data_year: int, plan_kw: Optional[dict] = None) -> list[dict]:
+def cells_for(tables: Tables, data_year: int, plan_options: Optional[dict] = None) -> list[dict]:
     jobs = []
-    for w0 in T.waves:
-        later = [w for w in T.waves if w > w0 and T.field[w] - T.field[w0] >= MIN_H]
+    for wave0 in tables.waves:
+        later = [
+            wave
+            for wave in tables.waves
+            if wave > wave0
+            and tables.fieldwork[wave] - tables.fieldwork[wave0] >= MIN_YEARS_BETWEEN_WAVES
+        ]
         if not later:
             continue
-        y0 = int(np.floor(T.field[w0] + 0.5))
-        years = int(np.floor(T.field[later[-1]] - T.field[w0] + 0.5)) + 1
-        for a0 in START_AGES:
-            pop = population(T, w0, a0)
-            if pop is None:
+        year0 = int(np.floor(tables.fieldwork[wave0] + 0.5))
+        years = int(np.floor(tables.fieldwork[later[-1]] - tables.fieldwork[wave0] + 0.5)) + 1
+        for age0 in START_AGES:
+            couples = population(tables, wave0, age0)
+            if couples is None:
                 continue
-            path = income_path(T, w0, a0, y0, years) * 1000
+            path = income_path(tables, wave0, age0, year0, years) * 1000
             if not np.isfinite(path).all():
                 continue
-            for i, r in enumerate(pop.itertuples(index=False)):
-                pp = path * np.exp(np.log(r.k) * RANK_PERSISTENCE ** np.arange(years))
+            for i, couple in enumerate(couples.itertuples(index=False)):
+                pay_path = path * np.exp(np.log(couple.k) * RANK_PERSISTENCE ** np.arange(years))
                 jobs.append(
                     {
-                        "iso3": T.iso3,
-                        "w0": w0,
-                        "a0": a0,
-                        "y0": y0,
+                        "iso3": tables.iso3,
+                        "w0": wave0,
+                        "a0": age0,
+                        "y0": year0,
                         "years": years,
                         "hh": i,
-                        "w": r.w,
-                        "own": r.own,
-                        "buy_age": r.buy_age,
-                        "home": r.home,
-                        "mort": r.mort,
-                        "fin": r.fin,
-                        "pay": tuple(pp),
+                        "w": couple.w,
+                        "own": couple.own,
+                        "buy_age": couple.buy_age,
+                        "home": couple.home,
+                        "mort": couple.mort,
+                        "fin": couple.fin,
+                        "pay": tuple(pay_path),
                         "data_year": data_year,
-                        "kw": plan_kw or {},
+                        "kw": plan_options or {},
                     }
                 )
     return jobs
 
 
 # ------------------------------------------------------------ simulation (workers)
-_DS = None
+_STORE = None
 
 
-def _init(data_dir):
-    global _DS
+def _start_worker(data_folder):
+    global _STORE
     warnings.simplefilter("ignore")
-    _DS = DataStore(data_dir)
-    _DS._cd, _DS._H = {}, {}
-    _DS._eu_h = (
-        pd.read_csv(Path(data_dir) / "eu_history.csv")
-        if (Path(data_dir) / "eu_history.csv").exists()
+    _STORE = DataStore(data_folder)
+    _STORE._countries, _STORE._histories = {}, {}
+    _STORE._eu_history = (
+        pd.read_csv(Path(data_folder) / "eu_history.csv")
+        if (Path(data_folder) / "eu_history.csv").exists()
         else pd.DataFrame()
     )
-    _DS._us_h = pd.read_csv(Path(data_dir) / "us_history.csv")
+    _STORE._us_history = pd.read_csv(Path(data_folder) / "us_history.csv")
 
 
-def _one(j):
-    iso = j["iso3"]
-    if iso not in _DS._cd:
-        _DS._cd[iso] = _DS.country(iso)
-    cd = _DS._cd[iso]
-    key = (iso, j["y0"])
-    if key not in _DS._H:
-        _DS._H[key] = (
-            from_table(_DS._us_h, j["y0"], cd.data_year)
-            if iso == "USA"
-            else from_table(_DS._eu_h, j["y0"], cd.data_year, iso3=iso)
+def _one(job):
+    iso3 = job["iso3"]
+    if iso3 not in _STORE._countries:
+        _STORE._countries[iso3] = _STORE.country(iso3)
+    country_data = _STORE._countries[iso3]
+    key = (iso3, job["y0"])
+    if key not in _STORE._histories:
+        _STORE._histories[key] = (
+            from_table(_STORE._us_history, job["y0"], country_data.data_year)
+            if iso3 == "USA"
+            else from_table(_STORE._eu_history, job["y0"], country_data.data_year, iso3=iso3)
         )
-    a = int(round(j["a0"]))
-    e = [Earner(a, pay_path=tuple(x * s for x in j["pay"])) for s in (SPLIT, 1 - SPLIT)]
-    p = Plan(
-        iso,
-        (e[0], e[1]),
-        start_year=j["y0"],
-        horizon_age=a + j["years"] - 1,
-        marriage_age=a,
-        buy_house_age=a
-        if j["own"]
-        else (None if j["buy_age"] != j["buy_age"] or j["buy_age"] is None else int(j["buy_age"])),
-        own_home=j["own"],
-        home_value_now=j["home"] if j["own"] else None,
-        mortgage_now=j["mort"] if j["own"] else None,
-        starting_savings=j["fin"],
+    age = int(round(job["a0"]))
+    earners = [
+        Earner(age, pay_path=tuple(pay * split for pay in job["pay"]))
+        for split in (SPLIT, 1 - SPLIT)
+    ]
+    plan = Plan(
+        iso3,
+        (earners[0], earners[1]),
+        start_year=job["y0"],
+        horizon_age=age + job["years"] - 1,
+        marriage_age=age,
+        buy_house_age=age
+        if job["own"]
+        else (
+            None
+            if job["buy_age"] != job["buy_age"] or job["buy_age"] is None
+            else int(job["buy_age"])
+        ),
+        own_home=job["own"],
+        home_value_now=job["home"] if job["own"] else None,
+        mortgage_now=job["mort"] if job["own"] else None,
+        starting_savings=job["fin"],
         starting_retirement=0.0,
         career_model=False,
         cohort_effects="off",
         typical_student_debt=False,
-        **({} if iso == "USA" else {"us_citizens": False}),
-        **j.get("kw", {}),
+        **({} if iso3 == "USA" else {"us_citizens": False}),
+        **job.get("kw", {}),
     )
     try:
-        y = simulate(p, cd, _DS.us_params() if iso == "USA" else None, history=_DS._H[key]).years
+        years = simulate(
+            plan,
+            country_data,
+            _STORE.us_params() if iso3 == "USA" else None,
+            history=_STORE._histories[key],
+        ).years
     except Exception:  # noqa: BLE001 - a failed household is left out
         return []
     # HFCS net wealth leaves out occupational pensions; the SCF's includes retirement
     # accounts: the model's retirement account counts only in the US
-    ret = y["retirement_account"] if iso == "USA" else 0.0
-    nw = (
-        y["liquid"]
-        + ret
-        + y["home_value"]
-        - y["mortgage_balance"]
-        - y.get("student_loan_balance", 0.0)
+    retirement = years["retirement_account"] if iso3 == "USA" else 0.0
+    net_worth = (
+        years["liquid"]
+        + retirement
+        + years["home_value"]
+        - years["mortgage_balance"]
+        - years.get("student_loan_balance", 0.0)
     )
     return [
         {
-            "iso3": iso,
-            "w0": j["w0"],
-            "a0": j["a0"],
-            "hh": j["hh"],
-            "w": j["w"],
+            "iso3": iso3,
+            "w0": job["w0"],
+            "a0": job["a0"],
+            "hh": job["hh"],
+            "w": job["w"],
             "t": int(t),
-            "nw": float(nw.iloc[t]),
-            "owned": bool(y["owned"].iloc[t]),
+            "nw": float(net_worth.iloc[t]),
+            "owned": bool(years["owned"].iloc[t]),
         }
-        for t in range(len(y))
+        for t in range(len(years))
     ]
 
 
 def run(
-    ds, tables: pd.DataFrame, countries, workers: int = 16, **plan_kw
+    store, tables: pd.DataFrame, countries, workers: int = 16, **plan_options
 ) -> tuple[pd.DataFrame, dict]:
-    Ts = {iso: Tables(tables, iso) for iso in countries}
+    tables_by_country = {iso3: Tables(tables, iso3) for iso3 in countries}
     jobs = []
-    for iso, T in Ts.items():
+    for iso3, country_tables in tables_by_country.items():
         try:
-            dy = ds.country(iso).data_year
+            data_year = store.country(iso3).data_year
         except Exception:  # noqa: BLE001 - not a simulated country
             continue
-        jobs += cells_for(T, dy, plan_kw)
+        jobs += cells_for(country_tables, data_year, plan_options)
     if workers and workers > 1:
-        with ProcessPoolExecutor(workers, initializer=_init, initargs=(str(ds.dir),)) as ex:
-            res = list(ex.map(_one, jobs, chunksize=4))
+        with ProcessPoolExecutor(
+            workers, initializer=_start_worker, initargs=(str(store.folder),)
+        ) as pool:
+            results = list(pool.map(_one, jobs, chunksize=4))
     else:
-        _init(str(ds.dir))
-        res = [_one(j) for j in jobs]
-    return pd.DataFrame([x for r in res for x in r]), Ts
+        _start_worker(str(store.folder))
+        results = [_one(j) for j in jobs]
+    return pd.DataFrame([row for result in results for row in result]), tables_by_country
 
 
-def compare(sims: pd.DataFrame, Ts: dict) -> pd.DataFrame:
-    out = []
-    for (iso, w0, a0), g in sims.groupby(["iso3", "w0", "a0"]):
-        T = Ts[iso]
-        f0 = T.field[w0]
-        g0 = g[g["t"] == 0]
-        for w1 in T.waves:
-            if w1 <= w0 or T.field[w1] - f0 < MIN_H:
+def compare(simulated: pd.DataFrame, tables_by_country: dict) -> pd.DataFrame:
+    rows_out = []
+    for (iso3, wave0, age0), rows in simulated.groupby(["iso3", "w0", "a0"]):
+        tables = tables_by_country[iso3]
+        fieldwork0 = tables.fieldwork[wave0]
+        start_rows = rows[rows["t"] == 0]
+        for wave1 in tables.waves:
+            if wave1 <= wave0 or tables.fieldwork[wave1] - fieldwork0 < MIN_YEARS_BETWEEN_WAVES:
                 continue
-            dt = T.field[w1] - f0
-            t = int(np.floor(dt + 0.5))
-            gm = g[g["t"] == t]
-            if len(gm) < 4:
+            years_on = tables.fieldwork[wave1] - fieldwork0
+            t = int(np.floor(years_on + 0.5))
+            model_rows = rows[rows["t"] == t]
+            if len(model_rows) < 4:
                 continue
-            age = a0 + dt
-            nw_s = T.at("A3", w1, age) * 1000
-            inc_s = T.at("I1", w1, age) * 1000
-            own_s = T.at("B3", w1, age, log=False) / 100
-            if not (nw_s == nw_s and inc_s == inc_s):
+            age = age0 + years_on
+            net_worth_survey = tables.at("A3", wave1, age) * 1000
+            income_survey = tables.at("I1", wave1, age) * 1000
+            owners_survey = tables.at("B3", wave1, age, log=False) / 100
+            if not (net_worth_survey == net_worth_survey and income_survey == income_survey):
                 continue
-            out.append(
+            rows_out.append(
                 {
-                    "iso3": iso,
-                    "w0": w0,
-                    "w1": w1,
-                    "h": round(dt, 1),
-                    "a0": a0,
+                    "iso3": iso3,
+                    "w0": wave0,
+                    "w1": wave1,
+                    "h": round(years_on, 1),
+                    "a0": age0,
                     "age": round(age, 1),
-                    "start_model": _wmed(g0["nw"], g0["w"]),
-                    "start_survey": T.at("A3", w0, a0) * 1000,
-                    "wealth_model": _wmed(gm["nw"], gm["w"]),
-                    "wealth_survey": nw_s,
-                    "income": inc_s,
-                    "own_model": float(np.average(gm["owned"], weights=gm["w"])),
-                    "own_survey": own_s,
+                    "start_model": _weighted_median(start_rows["nw"], start_rows["w"]),
+                    "start_survey": tables.at("A3", wave0, age0) * 1000,
+                    "wealth_model": _weighted_median(model_rows["nw"], model_rows["w"]),
+                    "wealth_survey": net_worth_survey,
+                    "income": income_survey,
+                    "own_model": float(np.average(model_rows["owned"], weights=model_rows["w"])),
+                    "own_survey": owners_survey,
                 }
             )
-    c = pd.DataFrame(out)
-    if not c.empty:
-        c["wealth_err"] = (c["wealth_model"] - c["wealth_survey"]) / c["income"]
-        c["own_err"] = c["own_model"] - c["own_survey"]
-    return c
+    cells = pd.DataFrame(rows_out)
+    if not cells.empty:
+        cells["wealth_err"] = (cells["wealth_model"] - cells["wealth_survey"]) / cells["income"]
+        cells["own_err"] = cells["own_model"] - cells["own_survey"]
+    return cells
 
 
-def score(c: pd.DataFrame) -> dict:
+def score(cells: pd.DataFrame) -> dict:
     return {
-        "cells": len(c),
-        "countries": int(c["iso3"].nunique()),
-        "wealth_bias": float(c["wealth_err"].mean()),
-        "wealth_mae": float(c["wealth_err"].abs().mean()),
-        "own_bias_pp": float(100 * c["own_err"].mean()),
-        "own_mae_pp": float(100 * c["own_err"].abs().mean()),
+        "cells": len(cells),
+        "countries": int(cells["iso3"].nunique()),
+        "wealth_bias": float(cells["wealth_err"].mean()),
+        "wealth_mae": float(cells["wealth_err"].abs().mean()),
+        "own_bias_pp": float(100 * cells["own_err"].mean()),
+        "own_mae_pp": float(100 * cells["own_err"].abs().mean()),
     }
 
 
-def load_tables(ds, us: bool = False) -> pd.DataFrame:
-    p = ds.dir / ("scf_tables.csv" if us else "hfcs_tables.csv")
-    if not p.exists() and not us:
-        p = Path(__file__).resolve().parents[1] / "reference" / "hfcs_tables.csv"
-    return pd.read_csv(p)
+def load_tables(store, us: bool = False) -> pd.DataFrame:
+    path = store.folder / ("scf_tables.csv" if us else "hfcs_tables.csv")
+    if not path.exists() and not us:
+        path = Path(__file__).resolve().parents[1] / "reference" / "hfcs_tables.csv"
+    return pd.read_csv(path)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--countries", nargs="*")
-    ap.add_argument("--us", action="store_true", help="the same method on the SCF tables")
-    ap.add_argument("--out")
-    ap.add_argument("--workers", type=int, default=16)
-    a = ap.parse_args()
-    ds = DataStore()
-    t = load_tables(ds, a.us)
-    isos = ["USA"] if a.us else (a.countries or sorted(set(t["iso3"]) - {"EA"}))
-    sims, Ts = run(ds, t, isos, a.workers)
-    c = compare(sims, Ts)
-    print(score(c))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--countries", nargs="*")
+    parser.add_argument("--us", action="store_true", help="the same method on the SCF tables")
+    parser.add_argument("--out")
+    parser.add_argument("--workers", type=int, default=16)
+    args = parser.parse_args()
+    store = DataStore()
+    tables = load_tables(store, args.us)
+    countries = ["USA"] if args.us else (args.countries or sorted(set(tables["iso3"]) - {"EA"}))
+    simulated, tables_by_country = run(store, tables, countries, args.workers)
+    cells = compare(simulated, tables_by_country)
+    print(score(cells))
     pd.set_option("display.width", 200)
-    print(c.groupby("a0")[["wealth_err", "own_err"]].mean().round(3))
-    print(c.groupby("iso3")[["wealth_err", "own_err"]].mean().round(3).to_string())
-    if a.out:
-        c.to_csv(a.out, index=False)
+    print(cells.groupby("a0")[["wealth_err", "own_err"]].mean().round(3))
+    print(cells.groupby("iso3")[["wealth_err", "own_err"]].mean().round(3).to_string())
+    if args.out:
+        cells.to_csv(args.out, index=False)
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ def place_key(name: str, iso3: str, state: str | None) -> str:
 
 
 # ---------------------------------------------------------------- version 1 (v0.8.x)
-V1_GLOBAL = {
+VERSION_1_GLOBAL = {
     "cname": "country",
     "state": "us_state",
     "cmp_names": "compare_with",
@@ -79,14 +79,14 @@ V1_GLOBAL = {
     "us_emp": "us_employer",
 }
 # keyed by partner 1's age in version 1
-V1_BY_AGE = {
+VERSION_1_BY_AGE = {
     "m_age": "marriage_age",
     "k1": "child1_age",
     "k2": "child2_age",
     "buy_age": "buy_age",
     "jl_age": "job_loss_age",
 }
-V1_PLACE = {
+VERSION_1_PLACE = {
     "j1": "p1_job_now",
     "j2": "p2_job_now",
     "pn1": "p1_pay_now",
@@ -123,7 +123,7 @@ V1_PLACE = {
 }
 # keyed by what their default depended on in version 1: (old prefix, new name), longest
 # prefixes first so "own" (owner costs) is not mistaken for "own..." (already own a home)
-V1_PLACE_DEP = [
+VERSION_1_PLACE_DEPENDENT = [
     ("starting_savings", "starting_savings"),
     ("starting_retirement", "starting_retirement"),
     ("home_value_now", "home_value_now"),
@@ -138,13 +138,15 @@ V1_PLACE_DEP = [
     ("ret", "investment_return"),
     ("rwg", "real_wage_growth"),
 ]
-_V1_PLACE_RX = re.compile(r"^k:(?P<name>.+)_(?P<iso>[A-Z]{3})_(?P<state>[A-Z]{2}|None)$")
+_VERSION_1_PLACE_PATTERN = re.compile(
+    r"^k:(?P<name>.+)_(?P<iso>[A-Z]{3})_(?P<state>[A-Z]{2}|None)$"
+)
 
 
-def _v1_place_name(name: str) -> str | None:
-    if name in V1_PLACE:
-        return V1_PLACE[name]
-    for old, new in V1_PLACE_DEP:
+def _version_1_place_name(name: str) -> str | None:
+    if name in VERSION_1_PLACE:
+        return VERSION_1_PLACE[name]
+    for old, new in VERSION_1_PLACE_DEPENDENT:
         if name.startswith(old) and name != old:
             return new
     return None
@@ -157,21 +159,21 @@ def migrate(version: int, settings: dict) -> dict:
     if version >= VERSION:
         return dict(settings)
     out: dict = {}
-    a1 = settings.get("w:a1", 23)
-    for k, v in settings.items():
+    age1 = settings.get("w:a1", 23)
+    for k, value in settings.items():
         if not isinstance(k, str):
             continue
         if k.startswith("w:"):
             name = k[2:]
-            if name in V1_GLOBAL:
-                out[global_key(V1_GLOBAL[name])] = v
+            if name in VERSION_1_GLOBAL:
+                out[global_key(VERSION_1_GLOBAL[name])] = value
                 continue
-            for old, new in V1_BY_AGE.items():
-                if name == f"{old}{a1}":
-                    out[global_key(new)] = v
-        elif m := _V1_PLACE_RX.match(k):
-            new = _v1_place_name(m["name"])
+            for old, new in VERSION_1_BY_AGE.items():
+                if name == f"{old}{age1}":
+                    out[global_key(new)] = value
+        elif match := _VERSION_1_PLACE_PATTERN.match(k):
+            new = _version_1_place_name(match["name"])
             if new is not None:
-                state = None if m["state"] == "None" else m["state"]
-                out.setdefault(place_key(new, m["iso"], state), v)
+                state = None if match["state"] == "None" else match["state"]
+                out.setdefault(place_key(new, match["iso"], state), value)
     return out

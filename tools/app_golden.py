@@ -59,7 +59,7 @@ def _elements(at) -> dict:
         out[kind] = [str(e.value) for e in getattr(at, kind)]
     for side in ("sidebar",):
         out["sidebar_text"] = [str(e.value) for e in getattr(at, side).markdown]
-    out["metric"] = [(m.label, m.value, m.delta) for m in at.metric]
+    out["metric"] = [(metric.label, metric.value, metric.delta) for metric in at.metric]
     out["dataframe"] = [e.value.astype(str).to_dict("split") for e in at.dataframe]
     out["plotly"] = [json.loads(e.proto.spec) for e in at.get("plotly_chart")]
     out["widgets"] = (
@@ -76,8 +76,8 @@ def _elements(at) -> dict:
 
 def render(preset: dict) -> dict:
     at = AppTest.from_file(APP, default_timeout=300)
-    for k, v in preset.items():
-        at.session_state[k] = v
+    for k, value in preset.items():
+        at.session_state[k] = value
     at.run()
     if at.exception:
         return {"exception": [str(e.value) for e in at.exception]}
@@ -87,33 +87,35 @@ def render(preset: dict) -> dict:
 def main() -> int:
     from econsim.data import DataStore
 
-    ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["save", "check"])
-    a = ap.parse_args()
-    out = Path(DataStore().dir) / "golden_app"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["save", "check"])
+    args = parser.parse_args()
+    out = Path(DataStore().folder) / "golden_app"
     out.mkdir(exist_ok=True)
     bad = 0
     for name, preset in PRESETS.items():
         got = json.loads(json.dumps(render(preset), default=str))
-        f = out / f"{name}.json"
-        if a.action == "save":
-            f.write_text(json.dumps(got))
+        path = out / f"{name}.json"
+        if args.action == "save":
+            path.write_text(json.dumps(got))
             continue
-        old = json.loads(f.read_text())
+        old = json.loads(path.read_text())
         if old != got:
             bad += 1
             keys = sorted(k for k in set(old) | set(got) if old.get(k) != got.get(k))
             print(f"{name}: differs in {keys}")
             for k in keys:
-                o, g = old.get(k), got.get(k)
-                if isinstance(o, list) and isinstance(g, list):
-                    for i, (x, y) in enumerate(zip(o, g)):
+                saved, now = old.get(k), got.get(k)
+                if isinstance(saved, list) and isinstance(now, list):
+                    for i, (x, y) in enumerate(zip(saved, now)):
                         if x != y:
                             print(f"  {k}[{i}]: {str(x)[:200]}\n   -> {str(y)[:200]}")
                             break
-                    if len(o) != len(g):
-                        print(f"  {k}: {len(o)} vs {len(g)} items")
-    print("saved" if a.action == "save" else f"{len(PRESETS) - bad} of {len(PRESETS)} identical")
+                    if len(saved) != len(now):
+                        print(f"  {k}: {len(saved)} vs {len(now)} items")
+    print(
+        "saved" if args.action == "save" else f"{len(PRESETS) - bad} of {len(PRESETS)} identical"
+    )
     return 1 if bad else 0
 
 

@@ -34,30 +34,36 @@ st.set_page_config(page_title="Life Abroad Planner", layout="wide", page_icon="�
 
 
 @st.cache_resource
-def store() -> DataStore:
+def load_store() -> DataStore:
     return DataStore()
 
 
-ds = store()
-countries = ds.countries()
+store = load_store()
+countries = store.countries()
 if not countries:
     st.error("No data found in econ_data/. Run `python build_econ_dataset.py` first.")
     st.stop()
 
-v = sidebar.render(ds, countries)
+choices = sidebar.render(store, countries)
 # what the header and the tabs draw from (ui/tab_*.py): the choices and the result
-v.us = ds.us_params()
-v.build_plan = partial(build_plan, v)
-v.country_with_overrides = partial(country_with_overrides, v)
-v.plan = v.build_plan(v.iso, True)
-cd_run = v.country_with_overrides(v.cd)
-v.res = simulate(v.plan, cd_run, v.us)
-v.disp = to_display(v.res, cd_run, v.real, v.cur, v.defl)
-v.CUR = {"local": v.cd.currency, "USD": "USD", "intl$": "intl $"}[v.cur]
-v.money_note = ("today's money" if v.real else "nominal") + f", {v.CUR}"
+choices.us_params = store.us_params()
+choices.build_plan = partial(build_plan, choices)
+choices.country_with_overrides = partial(country_with_overrides, choices)
+choices.plan = choices.build_plan(choices.iso3, True)
+country_for_run = choices.country_with_overrides(choices.country_data)
+choices.result = simulate(choices.plan, country_for_run, choices.us_params)
+choices.display = to_display(
+    choices.result, country_for_run, choices.real_terms, choices.currency, choices.deflator
+)
+choices.currency_label = {"local": choices.country_data.currency, "USD": "USD", "intl$": "intl $"}[
+    choices.currency
+]
+choices.money_note = (
+    "today's money" if choices.real_terms else "nominal"
+) + f", {choices.currency_label}"
 
-header.render(v)
-TABS = {
+header.render(choices)
+TAB_MODULES = {
     "💶 Monthly budget": tab_budget,
     "📈 Savings": tab_savings,
     "💼 Income": tab_income,
@@ -66,8 +72,8 @@ TABS = {
     "🧭 Context": tab_context,
     "📚 Sources": tab_sources,
 }
-for tab, module in zip(st.tabs(list(TABS)), TABS.values()):
-    with tab:
-        module.render(v)
+for tab_panel, module in zip(st.tabs(list(TAB_MODULES)), TAB_MODULES.values()):
+    with tab_panel:
+        module.render(choices)
 
-settings.finish(v.share_box)
+settings.finish(choices.share_box)

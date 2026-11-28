@@ -7,26 +7,25 @@ from types import SimpleNamespace
 
 import streamlit as st
 
-from econsim import params as PRM
+from econsim import params
 from econsim.inputs import horizon_default, resolve
 from econsim.model import EDUCATION, Earner, Plan
 from ui import settings
-from ui.common import EDU_SHORT, flag, src
-from ui.names import global_key as G
-from ui.names import place_key
+from ui.common import DEGREE_SHORT, flag, source_label
+from ui.names import global_key, place_key
 from ui.settings import follow
 
 
-def render(ds, countries: list[tuple[str, str]]) -> SimpleNamespace:
+def render(store, countries: list[tuple[str, str]]) -> SimpleNamespace:
     """Draw the sidebar; returns every choice (and the defaults they were compared with)."""
-    v = SimpleNamespace(
-        ds=ds,
+    choices = SimpleNamespace(
+        store=store,
         countries=countries,
         names=dict(countries),
-        iso_by_name={name: iso for iso, name in countries},
+        iso_by_name={name: iso3 for iso3, name in countries},
     )
     st.sidebar.title("Life plan")
-    v.share_box = settings.restore(st.sidebar)
+    choices.share_box = settings.restore(st.sidebar)
     for section in (
         _place,
         _partners,
@@ -40,164 +39,184 @@ def render(ds, countries: list[tuple[str, str]]) -> SimpleNamespace:
         _returns,
         _us_abroad,
     ):
-        section(v)
-    return v
+        section(choices)
+    return choices
 
 
-def _place(v: SimpleNamespace) -> None:
+def _place(choices: SimpleNamespace) -> None:
     """Country (and US state), and the places to compare with."""
-    default_c = "Netherlands" if "Netherlands" in v.iso_by_name else v.countries[0][1]
-    cname = st.sidebar.selectbox(
-        "Country",
-        [n for _, n in v.countries],
-        index=[n for _, n in v.countries].index(default_c),
-        key=G("country"),
+    default_country = (
+        "Netherlands" if "Netherlands" in choices.iso_by_name else choices.countries[0][1]
     )
-    v.iso = v.iso_by_name[cname]
-    v.state = None
-    if v.iso == "USA":
-        st_names = PRM.us_state_names()
-        st_codes = [None] + sorted(st_names, key=st_names.get)
-        v.state = st.sidebar.selectbox(
+    country_name = st.sidebar.selectbox(
+        "Country",
+        [n for _, n in choices.countries],
+        index=[n for _, n in choices.countries].index(default_country),
+        key=global_key("country"),
+    )
+    choices.iso3 = choices.iso_by_name[country_name]
+    choices.state = None
+    if choices.iso3 == "USA":
+        state_names = params.us_state_names()
+        state_codes = [None] + sorted(state_names, key=state_names.get)
+        choices.state = st.sidebar.selectbox(
             "US state",
-            st_codes,
-            format_func=lambda c: "National average" if c is None else st_names[c],
+            state_codes,
+            format_func=lambda code: "National average" if code is None else state_names[code],
             help="State earnings, rents, home prices, property tax, state income "
             "tax, price level, health premiums, car insurance and paid "
             "family leave.",
-            key=G("us_state"),
+            key=global_key("us_state"),
         )
-    v.cd = v.ds.country(v.iso, v.state)
+    choices.country_data = choices.store.country(choices.iso3, choices.state)
     # places to compare: every country, and (US) every state - except the one chosen above
-    ST_NAMES = PRM.us_state_names()
-    v.PLACES = {n: (i, None) for i, n in v.countries}
-    if "USA" in v.names:
-        for c_ in sorted(ST_NAMES, key=ST_NAMES.get):
-            v.PLACES[f"{v.names['USA']} – {ST_NAMES[c_]}"] = ("USA", c_)
-    v.here = (v.iso, v.state)
-    v.cmp_names = st.sidebar.multiselect(
+    all_state_names = params.us_state_names()
+    choices.places = {n: (i, None) for i, n in choices.countries}
+    if "USA" in choices.names:
+        for code in sorted(all_state_names, key=all_state_names.get):
+            choices.places[f"{choices.names['USA']} – {all_state_names[code]}"] = ("USA", code)
+    choices.here = (choices.iso3, choices.state)
+    choices.compare_names = st.sidebar.multiselect(
         "Compare with (up to 3 total)",
-        [n for n, pl in v.PLACES.items() if pl != v.here],
+        [n for n, place in choices.places.items() if place != choices.here],
         default=[
-            n for n in ("United States", "Germany") if n in v.PLACES and v.PLACES[n] != v.here
+            n
+            for n in ("United States", "Germany")
+            if n in choices.places and choices.places[n] != choices.here
         ][:2],
         max_selections=2,
-        key=G("compare_with"),
+        key=global_key("compare_with"),
         help="Countries, or US states (type a state's name).",
     )
-    v.cmp_names = [n for n in v.cmp_names if n in v.PLACES and v.PLACES[n] != v.here]
+    choices.compare_names = [
+        n
+        for n in choices.compare_names
+        if n in choices.places and choices.places[n] != choices.here
+    ]
 
-    def K(name: str) -> str:
+    def place_key_for(name: str) -> str:
         """Session key of a per-place setting (its default differs by country and state)."""
-        return place_key(name, v.iso, v.state)
+        return place_key(name, choices.iso3, choices.state)
 
-    v.K = K
+    choices.place_key = place_key_for
 
 
-def _partners(v: SimpleNamespace) -> None:
+def _partners(choices: SimpleNamespace) -> None:
     """Ages, pay, degrees, jobs, careers, retirement and the horizon."""
     with st.sidebar.expander("👫 Partners & career", expanded=True):
-        c1, c2 = st.columns(2)
-        v.a1 = c1.number_input("Partner 1 age", 18, 70, 23, key=G("p1_age"))
-        v.a2 = c2.number_input("Partner 2 age", 18, 70, 24, key=G("p2_age"))
-        pct_opts = [p for p in ("p10", "p25", "median", "p75", "p90") if p in v.cd.earnings] or [
-            "median"
-        ]
-        v.pct_lbl = {
+        left, right = st.columns(2)
+        choices.age1 = left.number_input("Partner 1 age", 18, 70, 23, key=global_key("p1_age"))
+        choices.age2 = right.number_input("Partner 2 age", 18, 70, 24, key=global_key("p2_age"))
+        percentile_options = [
+            percentile
+            for percentile in ("p10", "p25", "median", "p75", "p90")
+            if percentile in choices.country_data.earnings
+        ] or ["median"]
+        choices.percentile_labels = {
             "p10": "10th pct",
             "p25": "25th pct",
             "median": "Median",
             "p75": "75th pct",
             "p90": "90th pct",
         }
-        v.p1 = c1.selectbox(
+        choices.percentile1 = left.selectbox(
             "P1 income",
-            pct_opts,
-            index=pct_opts.index("median") if "median" in pct_opts else 0,
-            format_func=v.pct_lbl.get,
-            key=G("p1_pay_level"),
+            percentile_options,
+            index=percentile_options.index("median") if "median" in percentile_options else 0,
+            format_func=choices.percentile_labels.get,
+            key=global_key("p1_pay_level"),
         )
-        v.p2 = c2.selectbox(
+        choices.percentile2 = right.selectbox(
             "P2 income",
-            pct_opts,
-            index=pct_opts.index("median") if "median" in pct_opts else 0,
-            format_func=v.pct_lbl.get,
-            key=G("p2_pay_level"),
+            percentile_options,
+            index=percentile_options.index("median") if "median" in percentile_options else 0,
+            format_func=choices.percentile_labels.get,
+            key=global_key("p2_pay_level"),
         )
-        edu_opts = [None] + list(EDUCATION)
-        edu_help = (
+        degree_options = [None] + list(EDUCATION)
+        degree_help = (
             "Highest completed education. Sets the unemployment risk (and the Context "
             "tab's job-market figures) for people of that age and degree, and - if 'Pay "
             "follows the degree' is on - scales pay by the country's full-time earnings "
             "gap for that degree (OECD Education at a Glance). "
-            + "; ".join(f"{EDU_SHORT[k]} = {lbl}" for k, lbl in EDUCATION.items())
+            + "; ".join(f"{DEGREE_SHORT[k]} = {label}" for k, label in EDUCATION.items())
         )
-        v.d1 = c1.selectbox(
+        choices.degree1 = left.selectbox(
             "P1 highest degree",
-            edu_opts,
-            format_func=lambda k: EDU_SHORT[k or "all"],
-            help=edu_help,
-            key=G("p1_degree"),
+            degree_options,
+            format_func=lambda k: DEGREE_SHORT[k or "all"],
+            help=degree_help,
+            key=global_key("p1_degree"),
         )
-        v.d2 = c2.selectbox(
+        choices.degree2 = right.selectbox(
             "P2 highest degree",
-            edu_opts,
-            format_func=lambda k: EDU_SHORT[k or "all"],
-            help=edu_help,
-            key=G("p2_degree"),
+            degree_options,
+            format_func=lambda k: DEGREE_SHORT[k or "all"],
+            help=degree_help,
+            key=global_key("p2_degree"),
         )
-        v.CAR = v.cd.career
-        job_lbl = {
+        choices.career_data = choices.country_data.career
+        job_labels = {
             None: "Typical for our age & degree",
             "FT_grad": "Full time, job needs my degree",
             "FT_nongrad": "Full time, job doesn't need a degree",
             "PT": "Part time",
             "U": "Looking for work",
         }
-        job_opts = list(job_lbl) if v.CAR is not None else [None]
+        job_options = list(job_labels) if choices.career_data is not None else [None]
         mix_help = ""
-        if v.CAR is not None:
+        if choices.career_data is not None:
 
-            def _mix(a, e):
-                m = v.CAR.mix(a, e)
-                return ", ".join(f"{job_lbl[k].lower()} {share:.0%}" for k, share in m.items())
+            def typical_mix(age, degree):
+                mix = choices.career_data.mix(age, degree)
+                return ", ".join(
+                    f"{job_labels[k].lower()} {share:.0%}" for k, share in mix.items()
+                )
 
-            mix_help = (
-                f" Today ({'CPS ' + v.CAR.window if v.CAR.measured_moves else 'national LFS'})"
-                ", people your age with your degree who work "
-                f"or look for work: P1 {_mix(int(v.a1), v.d1)}; P2 {_mix(int(v.a2), v.d2)}."
+            survey = (
+                "CPS " + choices.career_data.window
+                if choices.career_data.measured_moves
+                else "national LFS"
             )
-        v.j1 = c1.selectbox(
+            mix_help = (
+                f" Today ({survey})"
+                ", people your age with your degree who work "
+                f"or look for work: P1 {typical_mix(int(choices.age1), choices.degree1)}; P2 "
+                f"{typical_mix(int(choices.age2), choices.degree2)}."
+            )
+        choices.job1 = left.selectbox(
             "P1 now",
-            job_opts,
-            format_func=job_lbl.get,
-            key=v.K("p1_job_now"),
+            job_options,
+            format_func=job_labels.get,
+            key=choices.place_key("p1_job_now"),
             help="Your situation today. 'Typical' = today's mix for people of your "
             "age and degree (students excluded)." + mix_help,
         )
-        v.j2 = c2.selectbox("P2 now", job_opts, format_func=job_lbl.get, key=v.K("p2_job_now"))
-        v.pn1 = c1.number_input(
-            f"P1 gross pay now ({v.cd.currency}/month)",
+        choices.job2 = right.selectbox(
+            "P2 now", job_options, format_func=job_labels.get, key=choices.place_key("p2_job_now")
+        )
+        choices.pay_now1 = left.number_input(
+            f"P1 gross pay now ({choices.country_data.currency}/month)",
             0.0,
             1e6,
             0.0,
             100.0,
-            key=v.K("p1_pay_now"),
-            disabled=v.j1 == "U",
+            key=choices.place_key("p1_pay_now"),
+            disabled=choices.job1 == "U",
             help="Optional (0 = typical). Before tax, all jobs. Sets where you "
             "are in the pay distribution for your situation, age and "
             "degree; you keep that place as you move on.",
         )
-        v.pn2 = c2.number_input(
-            f"P2 gross pay now ({v.cd.currency}/month)",
+        choices.pay_now2 = right.number_input(
+            f"P2 gross pay now ({choices.country_data.currency}/month)",
             0.0,
             1e6,
             0.0,
             100.0,
-            key=v.K("p2_pay_now"),
-            disabled=v.j2 == "U",
+            key=choices.place_key("p2_pay_now"),
+            disabled=choices.job2 == "U",
         )
-        v.career_on = v.CAR is not None and st.checkbox(
+        choices.careers_follow_market = choices.career_data is not None and st.checkbox(
             "Careers follow today's job market",
             True,
             help="Each year a partner can be full time in a job that needs a degree, full time "
@@ -212,166 +231,192 @@ def _partners(v: SimpleNamespace) -> None:
             "in lower-level jobs from the national LFS. Pay grows as your generation's "
             "full-time pay (today's age brackets + the gap that lasts). Off: full-time "
             "earnings by age.",
-            key=G("careers_follow_market"),
+            key=global_key("careers_follow_market"),
         )
-        v.jm = st.radio(
+        choices.job_market = st.radio(
             "Job market ahead",
             ["Stays as it is now", "Keeps changing as in the last year (5 more years)"],
-            disabled=not v.career_on,
+            disabled=not choices.careers_follow_market,
             help="Keeps changing: the change in year-on-year moves between the prior "
             "12 months and the last 12 continues for 5 more years, then holds.",
-            key=G("job_market_ahead"),
+            key=global_key("job_market_ahead"),
         )
-        v.edu_pay = st.checkbox(
+        choices.pay_follows_degree = st.checkbox(
             "Pay follows the degree",
             True,
-            disabled=not (v.d1 or v.d2),
+            disabled=not (choices.degree1 or choices.degree2),
             help="On: earnings = the country's age profile for all workers x "
             "the full-time pay of that degree relative to all degrees, by "
             "age (e.g. a bachelor's in the US ~1.3x at 25-34). Off: the "
             "all-degree profile (use the income percentile instead).",
-            key=G("pay_follows_degree"),
+            key=global_key("pay_follows_degree"),
         )
-        v.g1 = c1.slider(
+        choices.career_growth1 = left.slider(
             "P1 career growth",
             0.0,
             2.0,
             1.0,
             0.1,
-            disabled=bool(v.career_on),
+            disabled=bool(choices.careers_follow_market),
             help="1.0 = follow the country's age-earnings profile (cross-section of "
             "today's workers by age). 0 = flat career; 2 = twice as steep. (Not "
             "used when careers follow today's job market.)",
-            key=G("p1_career_growth"),
+            key=global_key("p1_career_growth"),
         )
-        v.g2 = c2.slider(
+        choices.career_growth2 = right.slider(
             "P2 career growth",
             0.0,
             2.0,
             1.0,
             0.1,
-            disabled=bool(v.career_on),
-            key=G("p2_career_growth"),
+            disabled=bool(choices.careers_follow_market),
+            key=global_key("p2_career_growth"),
         )
-        ra = v.cd.retirement_age
-        v.retire_d = int(round(ra.value)) if ra is not None else 67
-        v.retire = st.slider(
+        retirement_age = choices.country_data.retirement_age
+        choices.retirement_age_default = (
+            int(round(retirement_age.value)) if retirement_age is not None else 67
+        )
+        choices.retirement_age = st.slider(
             "Retirement age (pay stops, pension starts)",
             50,
             80,
-            v.retire_d,
-            key=v.K("retirement_age"),
-            help=(src(ra, "{:g}") if ra is not None else "No OECD data: 67.")
+            choices.retirement_age_default,
+            key=choices.place_key("retirement_age"),
+            help=(
+                source_label(retirement_age, "{:g}")
+                if retirement_age is not None
+                else "No OECD data: 67."
+            )
             + " Today's young workers "
             "retire later than today's retirees where the retirement age is "
             "linked to life expectancy (e.g. Denmark, Estonia, Italy, Sweden).",
         )
-        hz = horizon_default(
-            Plan(country=v.iso, earners=(Earner(int(v.a1)), Earner(int(v.a2)))), v.cd
+        horizon = horizon_default(
+            Plan(
+                country=choices.iso3,
+                earners=(Earner(int(choices.age1)), Earner(int(choices.age2))),
+            ),
+            choices.country_data,
         )
-        v.horizon_d = max(int(hz.value), int(v.a1) + 5)
-        v.horizon = st.slider(
+        choices.horizon_default = max(int(horizon.value), int(choices.age1) + 5)
+        choices.horizon = st.slider(
             "Simulate until P1 age",
-            int(v.a1) + 5,
+            int(choices.age1) + 5,
             105,
-            v.horizon_d,
-            key=v.K("horizon_age"),
-            help=src(hz, "{:g}") + " The pension is paid from the retirement age, "
+            choices.horizon_default,
+            key=choices.place_key("horizon_age"),
+            help=source_label(horizon, "{:g}") + " The pension is paid from the retirement age, "
             "indexed to prices; savings are drawn down slowly.",
         )
-        coh_opts = {
+        cohort_options = {
             "history": "As much as gaps have lasted in past surveys",
             "full": "The whole gap lasts",
             "off": "None (today's age brackets)",
         }
-        v.coh_mode = st.radio(
+        choices.cohort_mode = st.radio(
             "How far our generation's gap to the one before us lasts",
-            list(coh_opts),
-            format_func=coh_opts.get,
-            key=v.K("generation_gap"),
+            list(cohort_options),
+            format_func=cohort_options.get,
+            key=choices.place_key("generation_gap"),
             help="People of your age now vs people 10 years older when they were your age "
             "(pay relative to all workers; wealth; unemployment). History (US: CPS ASEC "
             "every year since 2003, SCF since 1989) says how much of such a gap is still "
             "there years later; the rest closes as you reach today's older brackets.",
         )
-        if v.career_on:
+        if choices.careers_follow_market:
             st.caption(
-                f"Careers: {v.CAR.source} ({v.CAR.window}) - situations and pay for your "
+                f"Careers: {choices.career_data.source} ({choices.career_data.window}) - "
+                "situations and pay for your "
                 "age and degree."
             )
         else:
+            earnings_source = choices.country_data.earnings_source
             st.caption(
-                f"Earnings: {v.cd.earnings_src.label}{flag(v.cd.earnings_src)}. "
-                f"{v.cd.earnings_src.note[:160]}"
+                f"Earnings: {earnings_source.label}{flag(earnings_source)}. "
+                f"{earnings_source.note[:160]}"
             )
 
 
-def _family(v: SimpleNamespace) -> None:
+def _family(choices: SimpleNamespace) -> None:
     """Marriage, children, parental leave, childcare."""
     with st.sidebar.expander("💍 Marriage & kids"):
-        v.married = st.checkbox("Get married", True, key=G("get_married"))
-        v.m_age = st.number_input(
+        choices.married = st.checkbox("Get married", True, key=global_key("get_married"))
+        choices.marriage_age = st.number_input(
             "Marriage at P1 age",
             18,
             80,
-            max(int(v.a1), 28),
-            disabled=not v.married,
-            key=follow(G("marriage_age"), max(int(v.a1), 28)),
+            max(int(choices.age1), 28),
+            disabled=not choices.married,
+            key=follow(global_key("marriage_age"), max(int(choices.age1), 28)),
         )
-        v.wedding = st.number_input(
-            f"Wedding cost ({v.cd.currency})",
+        choices.wedding_cost = st.number_input(
+            f"Wedding cost ({choices.country_data.currency})",
             0.0,
             1e7,
-            float(round(v.cd.wedding_cost.value, -2)),
+            float(round(choices.country_data.wedding_cost.value, -2)),
             500.0,
-            key=v.K("wedding_cost"),
-            help=src(v.cd.wedding_cost),
-            disabled=not v.married,
+            key=choices.place_key("wedding_cost"),
+            help=source_label(choices.country_data.wedding_cost),
+            disabled=not choices.married,
         )
-        kid_opts = ["none"] + list(range(int(v.a1), 56))
-        v.k1 = st.selectbox(
+        child_age_options = ["none"] + list(range(int(choices.age1), 56))
+        choices.child1_age = st.selectbox(
             "Child 1 born at P1 age",
-            kid_opts,
-            index=kid_opts.index(max(int(v.a1), 30)) if max(int(v.a1), 30) in kid_opts else 0,
+            child_age_options,
+            index=child_age_options.index(max(int(choices.age1), 30))
+            if max(int(choices.age1), 30) in child_age_options
+            else 0,
             key=follow(
-                G("child1_age"), max(int(v.a1), 30) if max(int(v.a1), 30) in kid_opts else "none"
+                global_key("child1_age"),
+                max(int(choices.age1), 30)
+                if max(int(choices.age1), 30) in child_age_options
+                else "none",
             ),
         )
-        v.k2 = st.selectbox(
+        choices.child2_age = st.selectbox(
             "Child 2 born at P1 age",
-            kid_opts,
-            index=kid_opts.index(max(int(v.a1), 33)) if max(int(v.a1), 33) in kid_opts else 0,
+            child_age_options,
+            index=child_age_options.index(max(int(choices.age1), 33))
+            if max(int(choices.age1), 33) in child_age_options
+            else 0,
             key=follow(
-                G("child2_age"), max(int(v.a1), 33) if max(int(v.a1), 33) in kid_opts else "none"
+                global_key("child2_age"),
+                max(int(choices.age1), 33)
+                if max(int(choices.age1), 33) in child_age_options
+                else "none",
             ),
         )
-        v.hh = v.cd.hh or {}
-        v.cc_from = st.slider(
+        choices.household_rules = choices.country_data.household_rules or {}
+        choices.childcare_from = st.slider(
             "Paid childcare from child age",
             0,
             3,
             1,
             help="Usually when paid parental leave ends.",
-            key=G("childcare_from_age"),
+            key=global_key("childcare_from_age"),
         )
         st.caption(
             f"Full-time paid care until free pre-school at age "
-            f"{v.hh.get('free_childcare_from', 5):g}, then after-school care (20%) to 10; "
-            f"school from {v.hh.get('school_age', 6):g}. Child living costs: OECD-modified "
-            "equivalence scale (+20% of the couple budget per child, +33% from 14)."
+            f"{choices.household_rules.get('free_childcare_from', 5):g}, then after-school care "
+            f"(20%) to 10; school from {choices.household_rules.get('school_age', 6):g}. Child "
+            "living "
+            "costs: OECD-modified equivalence scale (+20% of the couple budget per child, +33% "
+            "from 14)."
         )
-        v.cc_to = None
-        v.leave_who = st.radio(
+        choices.childcare_to = None
+        choices.leave_taker = st.radio(
             "Main parental leave taken by",
             ["Partner 1", "Partner 2"],
             index=1,
             horizontal=True,
-            key=G("main_leave_taker"),
+            key=global_key("main_leave_taker"),
         )
-        lv1 = v.hh.get("leave1_months", 0) + v.hh.get("leave2_months", 0)
-        fe = v.cd.family_earn or {}
-        pen_lt6 = fe.get(("2", "lt6", "all"))
-        v.work_mode = st.radio(
+        leave_months = choices.household_rules.get(
+            "leave1_months", 0
+        ) + choices.household_rules.get("leave2_months", 0)
+        family_earnings = choices.country_data.family_earnings or {}
+        work_with_young_children = family_earnings.get(("2", "lt6", "all"))
+        choices.work_mode = st.radio(
             "Main parent's work while children are young",
             ["Country typical", "Full time"],
             horizontal=True,
@@ -381,180 +426,199 @@ def _family(v: SimpleNamespace) -> None:
             "US: CPS microdata; Canada: StatCan), until the youngest is 18. "
             "Childcare falls with it. Full time: both keep working full "
             "time (only parental leave).",
-            key=G("main_parent_work"),
+            key=global_key("main_parent_work"),
         )
-        if pen_lt6 is not None:
+        if work_with_young_children is not None:
+            family_source = choices.country_data.family_source
             st.caption(
-                f"{v.cd.name}: with 2 children and the youngest under 6, mothers' paid "
-                f"work is {min(pen_lt6, 1.0):.0%} of women without children "
-                f"({v.cd.family_src.source if v.cd.family_src else ''} "
-                f"{v.cd.family_src.year if v.cd.family_src else ''})."
+                f"{choices.country_data.name}: with 2 children and the youngest under 6, mothers' "
+                f"paid work is {min(work_with_young_children, 1.0):.0%} of women without children "
+                f"({family_source.source if family_source else ''} "
+                f"{family_source.year if family_source else ''})."
             )
-        lh = v.cd.leave_home_age
-        v.home_d = int(round(lh.value)) if lh is not None and lh.value == lh.value else 18
-        v.home_to = st.number_input(
+        leave_home = choices.country_data.leave_home_age
+        choices.leave_home_default = (
+            int(round(leave_home.value))
+            if leave_home is not None and leave_home.value == leave_home.value
+            else 18
+        )
+        choices.leave_home_age = st.number_input(
             "Children live at home (and cost money) until age",
             16,
             35,
-            max(v.home_d, 18),
-            key=v.K("children_home_until"),
+            max(choices.leave_home_default, 18),
+            key=choices.place_key("children_home_until"),
             help=(
                 f"Default: average age of leaving the parental home in "
-                f"{v.cd.name}, {lh.value:.1f} ({lh.source}, {lh.year})."
-                if lh is not None
+                f"{choices.country_data.name}, {leave_home.value:.1f} ({leave_home.source}, "
+                f"{leave_home.year})."
+                if leave_home is not None
                 else "No data: 18."
             )
             + " Child benefits and tax allowances still end at 18.",
         )
-        v.leave_scale = st.slider(
+        choices.leave_scale = st.slider(
             "Parental leave vs country typical",
             0.0,
             2.0,
             1.0,
             0.1,
-            help=f"Typical: {lv1:.1f} months for the main parent, "
-            f"{v.hh.get('partner_leave_months', 0):.1f} for the other "
+            help=f"Typical: {leave_months:.1f} months for the main parent, "
+            f"{choices.household_rules.get('partner_leave_months', 0):.1f} for the other "
             "(OECD Family Database; national rules).",
-            key=G("parental_leave_scale"),
+            key=global_key("parental_leave_scale"),
         )
-        v.ccare = st.number_input(
-            f"Childcare per child in care ({v.cd.currency}/year)",
+        choices.childcare_cost = st.number_input(
+            f"Childcare per child in care ({choices.country_data.currency}/year)",
             0.0,
             1e7,
-            float(round(v.cd.childcare_per_child.value)),
+            float(round(choices.country_data.childcare_per_child.value)),
             100.0,
-            key=v.K("childcare_cost"),
-            help=src(v.cd.childcare_per_child),
+            key=choices.place_key("childcare_cost"),
+            help=source_label(choices.country_data.childcare_per_child),
         )
 
 
-def _housing(v: SimpleNamespace) -> None:
+def _housing(choices: SimpleNamespace) -> None:
     """Renting or buying, the home, the mortgage, lending rules, cars, lifestyle."""
     with st.sidebar.expander("🏡 Housing"):
-        v.mode = st.radio(
-            "Tenure", ["Buy a home", "Rent forever"], horizontal=True, key=G("tenure")
+        choices.tenure = st.radio(
+            "Tenure", ["Buy a home", "Rent forever"], horizontal=True, key=global_key("tenure")
         )
-        v.rent = st.number_input(
-            f"Rent before buying ({v.cd.currency}/month, excl. utilities)",
+        choices.rent = st.number_input(
+            f"Rent before buying ({choices.country_data.currency}/month, excl. utilities)",
             0.0,
             1e6,
-            float(round(v.cd.rent.value)),
+            float(round(choices.country_data.rent.value)),
             25.0,
-            key=v.K("rent"),
-            help=src(v.cd.rent)
+            key=choices.place_key("rent"),
+            help=source_label(choices.country_data.rent)
             + ". That is a new lease for a couple like you. Later years: you stay and "
             "your rent rises a little less than market rents, or (as often as renting "
             "couples your age move) you take a new lease that follows your income and "
             "children. The rent shown is the expected one.",
         )
-        v.buy_age = st.number_input(
+        choices.buy_age = st.number_input(
             "Buy at P1 age",
             18,
             90,
-            max(int(v.a1), 30),
-            disabled=v.mode != "Buy a home",
-            key=follow(G("buy_age"), max(int(v.a1), 30)),
+            max(int(choices.age1), 30),
+            disabled=choices.tenure != "Buy a home",
+            key=follow(global_key("buy_age"), max(int(choices.age1), 30)),
         )
-        HP_ = resolve(
+        price_inputs = resolve(
             Plan(
-                country=v.iso,
-                earners=(Earner(int(v.a1), education=v.d1), Earner(int(v.a2), education=v.d2)),
-                buy_house_age=int(v.buy_age),
+                country=choices.iso3,
+                earners=(
+                    Earner(int(choices.age1), education=choices.degree1),
+                    Earner(int(choices.age2), education=choices.degree2),
+                ),
+                buy_house_age=int(choices.buy_age),
             ),
-            v.cd,
+            choices.country_data,
         )["home_price"]
-        v.hp_d = float(round(HP_["value"], -3))
-        v.price = st.number_input(
-            f"Home price today ({v.cd.currency})",
+        choices.home_price_default = float(round(price_inputs["value"], -3))
+        choices.home_price = st.number_input(
+            f"Home price today ({choices.country_data.currency})",
             0.0,
             1e9,
-            v.hp_d,
+            choices.home_price_default,
             5000.0,
-            key=follow(v.K("home_price"), v.hp_d),
-            help=HP_["source"] + " Prices follow the house-price outlook below until you buy.",
+            key=follow(choices.place_key("home_price"), choices.home_price_default),
+            help=price_inputs["source"]
+            + " Prices follow the house-price outlook below until you buy.",
         )
-        c1, c2 = st.columns(2)
-        v.dp = c1.number_input(
+        left, right = st.columns(2)
+        choices.down_payment_pct = left.number_input(
             "Down payment %",
             0.0,
             100.0,
-            float(round(v.cd.down_payment_pct.value, 1)),
+            float(round(choices.country_data.down_payment_pct.value, 1)),
             0.5,
-            key=v.K("down_payment_pct"),
-            help=src(v.cd.down_payment_pct, "{:.1f}"),
+            key=choices.place_key("down_payment_pct"),
+            help=source_label(choices.country_data.down_payment_pct, "{:.1f}"),
         )
-        v.tt = c2.number_input(
+        choices.transfer_tax_pct = right.number_input(
             "Transfer tax %",
             0.0,
             20.0,
-            float(v.cd.transfer_tax_pct.value),
+            float(choices.country_data.transfer_tax_pct.value),
             0.25,
-            key=v.K("transfer_tax_pct"),
-            help=src(v.cd.transfer_tax_pct, "{:.2f}"),
+            key=choices.place_key("transfer_tax_pct"),
+            help=source_label(choices.country_data.transfer_tax_pct, "{:.2f}"),
         )
-        v.mr = c1.number_input(
+        choices.mortgage_rate = left.number_input(
             "Mortgage rate %",
             0.0,
             25.0,
-            float(round(v.cd.mortgage_rate.value, 2)),
+            float(round(choices.country_data.mortgage_rate.value, 2)),
             0.05,
-            key=v.K("mortgage_rate"),
-            help=src(v.cd.mortgage_rate, "{:.2f}"),
+            key=choices.place_key("mortgage_rate"),
+            help=source_label(choices.country_data.mortgage_rate, "{:.2f}"),
         )
-        L = v.cd.lend or {}
-        v.term_d = int(L.get("term") or 0) or 25
-        v.term = c2.number_input(
+        lending_rules = choices.country_data.lending_rules or {}
+        choices.term_default = int(lending_rules.get("term") or 0) or 25
+        choices.mortgage_years = right.number_input(
             "Term (years)",
             5,
             50,
-            v.term_d,
-            key=v.K("mortgage_term"),
+            choices.term_default,
+            key=choices.place_key("mortgage_term"),
             help="Country typical maximum. Switzerland: the first mortgage is "
             "interest-only; the part above 2/3 of the price is repaid in 15y.",
         )
-        v.owner_d = (
-            round(0.7 + (L.get("property_tax_pct") or 0) + (L.get("home_ins_pct") or 0), 2)
-            if L
+        choices.owner_cost_default = (
+            round(
+                0.7
+                + (lending_rules.get("property_tax_pct") or 0)
+                + (lending_rules.get("home_ins_pct") or 0),
+                2,
+            )
+            if lending_rules
             else 1.0
         )
-        v.owner = c1.number_input(
+        choices.owner_cost_pct = left.number_input(
             "Upkeep + property tax + insurance %/yr",
             0.0,
             5.0,
-            v.owner_d,
+            choices.owner_cost_default,
             0.05,
-            key=v.K("owner_costs_pct"),
+            key=choices.place_key("owner_costs_pct"),
             help=f"Default: 0.7% upkeep + "
-            f"{L.get('property_tax_pct', 0):g}% property tax + "
-            f"{L.get('home_ins_pct', 0):g}% home insurance.",
+            f"{lending_rules.get('property_tax_pct', 0):g}% property tax + "
+            f"{lending_rules.get('home_ins_pct', 0):g}% home insurance.",
         )
-        h_opts = ["With incomes", "Recent trend (10 yrs)", "Custom"]
-        ht, rt = v.cd.home_trend, v.cd.rent_trend
-        v.h_out = st.radio(
+        home_outlook_options = ["With incomes", "Recent trend (10 yrs)", "Custom"]
+        home_trend, rent_trend = choices.country_data.home_trend, choices.country_data.rent_trend
+        choices.home_outlook = st.radio(
             "House prices & rents",
-            h_opts,
-            index=1 if (ht or rt) else 0,
+            home_outlook_options,
+            index=1 if (home_trend or rent_trend) else 0,
             horizontal=True,
-            key=v.K("home_outlook"),
+            key=choices.place_key("home_outlook"),
             help="With incomes: prices and rents grow with real wages (constant "
             "price-to-income, the long-run norm). Recent trend: the last ~20 "
             "years' real growth continues for 10 years, then with incomes"
-            + (f" (homes {ht.value:+.1f}%/yr, {ht.year}" if ht else " (no index")
-            + (f"; rents {rt.value:+.1f}%/yr)." if rt else ").")
+            + (
+                f" (homes {home_trend.value:+.1f}%/yr, {home_trend.year}"
+                if home_trend
+                else " (no index"
+            )
+            + (f"; rents {rent_trend.value:+.1f}%/yr)." if rent_trend else ").")
             + " Custom: your own rate for both.",
         )
-        appr_d = float(round(v.cd.real_wage_growth_hist.value, 2))
-        v.appr = c2.number_input(
+        real_growth_default = float(round(choices.country_data.past_real_wage_growth.value, 2))
+        choices.home_real_growth = right.number_input(
             "Real house-price & rent growth %/yr",
             -5.0,
             5.0,
-            appr_d,
+            real_growth_default,
             0.1,
-            key=v.K("home_growth"),
-            disabled=v.h_out != "Custom",
+            key=choices.place_key("home_growth"),
+            disabled=choices.home_outlook != "Custom",
             help="Custom only. Default = real wage growth.",
         )
-        v.r_out = st.radio(
+        choices.rate_outlook = st.radio(
             "After the fixed period, the mortgage rate is",
             ["Market outlook", "20-year average"],
             horizontal=True,
@@ -562,277 +626,333 @@ def _housing(v: SimpleNamespace) -> None:
             "the change in short rates the market expects (10-year yield - 0.5 term "
             "premium vs today's 3-month rate)"
             + (
-                f": {R_m['mortgage_rate_future']:.2f}%"
-                if (R_m := v.cd.rates or {}).get("mortgage_rate_future") is not None
+                f": {rates['mortgage_rate_future']:.2f}%"
+                if (rates := choices.country_data.rates or {}).get("mortgage_rate_future")
+                is not None
                 else " (no data here)"
             )
             + ". 20-year average: the mean rate on new mortgages since ~2005"
             + (
-                f": {L['rate_longrun']:g}%." if (L := v.cd.lend or {}).get("rate_longrun") else "."
+                f": {lending_rules['rate_longrun']:g}%."
+                if (lending_rules := choices.country_data.lending_rules or {}).get("rate_longrun")
+                else "."
             ),
-            key=G("mortgage_rate_after_fixed"),
+            key=global_key("mortgage_rate_after_fixed"),
         )
-        v.rules = st.checkbox(
+        choices.use_lending_rules = st.checkbox(
             "Use the country's lending rules",
             True,
-            help=str(L.get("source", "")) or "No curated rules: 40% of net income.",
-            key=G("country_lending_rules"),
+            help=str(lending_rules.get("source", "")) or "No curated rules: 40% of net income.",
+            key=global_key("country_lending_rules"),
         )
-        v.dsti = st.slider(
+        choices.max_payment_pct = st.slider(
             "Max mortgage payment, % of net income",
             20,
             60,
             40,
-            disabled=v.rules,
-            key=G("max_payment_pct"),
+            disabled=choices.use_lending_rules,
+            key=global_key("max_payment_pct"),
         )
-        if L:
+        if lending_rules:
             st.caption(
-                f"Lending: min. down {L['down_pct']:g}%"
+                f"Lending: min. down {lending_rules['down_pct']:g}%"
                 + (
-                    f" ({L['down_pct_young']:g}% to age {L['young_max_age']:g})"
-                    if L.get("young_max_age") and L["down_pct_young"] != L["down_pct"]
+                    f" ({lending_rules['down_pct_young']:g}% to age "
+                    f"{lending_rules['young_max_age']:g})"
+                    if lending_rules.get("young_max_age")
+                    and lending_rules["down_pct_young"] != lending_rules["down_pct"]
                     else ""
                 )
                 + (
-                    f", payment ≤ {L['dsti_max']:g}% of {L['dsti_basis']} income"
-                    if L.get("dsti_max")
+                    f", payment ≤ {lending_rules['dsti_max']:g}% of {lending_rules['dsti_basis']} "
+                    "income"
+                    if lending_rules.get("dsti_max")
                     else ""
                 )
-                + (f", loan ≤ {L['lti_max']:g}× gross" if L.get("lti_max") else "")
-                + f"; rate fixed {L['fixation_years']:g}y."
+                + (
+                    f", loan ≤ {lending_rules['lti_max']:g}× gross"
+                    if lending_rules.get("lti_max")
+                    else ""
+                )
+                + f"; rate fixed {lending_rules['fixation_years']:g}y."
             )
-        cars_d = int(v.hh.get("cars", 1) or 1) if v.hh else 1
-        v.cars = st.number_input(
+        cars_default = (
+            int(choices.household_rules.get("cars", 1) or 1) if choices.household_rules else 1
+        )
+        choices.cars = st.number_input(
             "Cars owned",
             0,
             3,
-            cars_d,
-            key=v.K("cars"),
+            cars_default,
+            key=choices.place_key("cars"),
             help="Depreciation, insurance (young-driver surcharge), road tax, "
             "fuel, maintenance, tolls; adults without a car get a "
             "public-transport pass.",
         )
-        v.budget_scale = st.slider(
+        choices.budget_scale = st.slider(
             "Lifestyle vs survey average couple",
             0.5,
             2.0,
             1.0,
             0.05,
             help="Scales the survey budget (food, transport, leisure, ...).",
-            key=G("lifestyle_scale"),
+            key=global_key("lifestyle_scale"),
         )
 
 
-def _emergencies(v: SimpleNamespace) -> None:
+def _emergencies(choices: SimpleNamespace) -> None:
     """Unexpected costs, unemployment, the emergency fund, a job loss."""
     with st.sidebar.expander("🚨 Emergencies & job loss"):
-        v.emerg = st.number_input(
-            f"Extra unexpected costs ({v.cd.currency}/year)",
+        choices.emergency_cost = st.number_input(
+            f"Extra unexpected costs ({choices.country_data.currency}/year)",
             0.0,
             1e7,
-            float(round(v.cd.emergency_expense_size.value)),
+            float(round(choices.country_data.emergency_expense_size.value)),
             50.0,
-            key=v.K("unexpected_costs"),
-            help=src(v.cd.emergency_expense_size) + " Stress test: e.g. one such shock per year.",
+            key=choices.place_key("unexpected_costs"),
+            help=source_label(choices.country_data.emergency_expense_size)
+            + " Stress test: e.g. one such shock per year.",
         )
-        v.urisk = st.checkbox(
+        choices.unemployment_risk = st.checkbox(
             "Deduct the average cost of unemployment",
             True,
             help="Each year: unemployment rate for the partner's age band and "
             "degree (headline ILO rate: people who lose all pay) x net pay x "
             "(1 - benefit replacement). See the Context tab.",
-            key=G("unemployment_risk"),
+            key=global_key("unemployment_risk"),
         )
-        v.efund = st.slider(
+        choices.emergency_fund_months = st.slider(
             "Emergency fund target (months of spending)",
             0.0,
             24.0,
             6.0,
             0.5,
-            key=G("emergency_fund_months"),
+            key=global_key("emergency_fund_months"),
         )
-        v.protect = st.checkbox(
+        choices.protect_savings = st.checkbox(
             "Cut optional spending before using savings",
             False,
-            key=G("cut_before_savings"),
+            key=global_key("cut_before_savings"),
             help="In any working year when income doesn't cover the regular bills (a job loss, "
             "a new baby, rent rising faster than pay), cut eating out, recreation, "
             "clothing, furnishings and similar - by up to half - before touching savings. "
             "Off: like most households, keep spending and use savings, and cut only once "
             "they run out (then borrow a little, then cut everything else).",
         )
-        v.jl_on = st.checkbox("Simulate a job loss", key=G("job_loss"))
-        c1, c2, c3 = st.columns(3)
-        v.jl_who = c1.selectbox("Who", [1, 2], disabled=not v.jl_on, key=G("job_loss_partner"))
-        v.jl_age = c2.number_input(
+        choices.job_loss_on = st.checkbox("Simulate a job loss", key=global_key("job_loss"))
+        first, second, third = st.columns(3)
+        choices.job_loss_partner = first.selectbox(
+            "Who", [1, 2], disabled=not choices.job_loss_on, key=global_key("job_loss_partner")
+        )
+        choices.job_loss_age = second.number_input(
             "At P1 age",
             18,
             90,
-            int(v.a1) + 10,
-            disabled=not v.jl_on,
-            key=follow(G("job_loss_age"), int(v.a1) + 10),
+            int(choices.age1) + 10,
+            disabled=not choices.job_loss_on,
+            key=follow(global_key("job_loss_age"), int(choices.age1) + 10),
         )
-        v.jl_m = c3.number_input(
-            "Months", 1, 36, 6, disabled=not v.jl_on, key=G("job_loss_months")
+        choices.job_loss_months = third.number_input(
+            "Months", 1, 36, 6, disabled=not choices.job_loss_on, key=global_key("job_loss_months")
         )
-        if v.cd.nrr:
+        if choices.country_data.nrr:
             st.caption(
                 "Net replacement rates (OECD TaxBEN, couple, latest): "
-                + ", ".join(f"{m} mo {s.value:.0f}%" for m, s in sorted(v.cd.nrr.items()))
+                + ", ".join(
+                    f"{months} mo {rate.value:.0f}%"
+                    for months, rate in sorted(choices.country_data.nrr.items())
+                )
             )
 
 
-def _wealth_now(v: SimpleNamespace) -> None:
+def _wealth_now(choices: SimpleNamespace) -> None:
     """Savings, retirement accounts and a home already owned."""
     # defaults the engine would use for the primary country (rates, portfolio, loans)
-    _buy = int(v.buy_age) if v.mode == "Buy a home" else None
-    _E = (
-        Earner(int(v.a1), v.p1, v.g1, education=v.d1),
-        Earner(int(v.a2), v.p2, v.g2, education=v.d2),
+    buy_age = int(choices.buy_age) if choices.tenure == "Buy a home" else None
+    earners = (
+        Earner(
+            int(choices.age1),
+            choices.percentile1,
+            choices.career_growth1,
+            education=choices.degree1,
+        ),
+        Earner(
+            int(choices.age2),
+            choices.percentile2,
+            choices.career_growth2,
+            education=choices.degree2,
+        ),
     )
-    v.D_ = resolve(Plan(country=v.iso, earners=_E, buy_house_age=_buy), v.cd)
+    choices.defaults = resolve(
+        Plan(country=choices.iso3, earners=earners, buy_house_age=buy_age), choices.country_data
+    )
 
     with st.sidebar.expander("💰 What we have now"):
-        own_d = bool(v.D_["own_home"]["value"])
-        v.own = st.checkbox(
+        own_default = bool(choices.defaults["own_home"]["value"])
+        choices.own_home = st.checkbox(
             "We already own our home",
-            own_d,
-            key=follow(v.K("own_home"), own_d),
-            help=v.D_["own_home"]["source"],
+            own_default,
+            key=follow(choices.place_key("own_home"), own_default),
+            help=choices.defaults["own_home"]["source"],
         )
-        v.DW = resolve(Plan(country=v.iso, earners=_E, buy_house_age=_buy, own_home=v.own), v.cd)
+        choices.wealth_defaults = resolve(
+            Plan(
+                country=choices.iso3,
+                earners=earners,
+                buy_house_age=buy_age,
+                own_home=choices.own_home,
+            ),
+            choices.country_data,
+        )
 
-        def _wnum(label, k, step=1000.0):
-            d = float(v.DW[k]["value"])
-            val = st.number_input(
+        def wealth_input(label, key, step=1000.0):
+            default = float(choices.wealth_defaults[key]["value"])
+            value = st.number_input(
                 label,
                 0.0,
                 1e9,
-                d,
+                default,
                 step,
-                key=follow(v.K(k), d),
-                help=v.DW[k]["source"] + (f" ({v.DW[k]['note']})" if v.DW[k].get("note") else ""),
+                key=follow(choices.place_key(key), default),
+                help=choices.wealth_defaults[key]["source"]
+                + (
+                    f" ({choices.wealth_defaults[key]['note']})"
+                    if choices.wealth_defaults[key].get("note")
+                    else ""
+                ),
             )
-            return val, d
+            return value, default
 
-        v.savings0, v.sav_d = _wnum(
-            f"Savings: bank + investments ({v.cd.currency})", "starting_savings"
+        choices.savings_now, choices.savings_default = wealth_input(
+            f"Savings: bank + investments ({choices.country_data.currency})", "starting_savings"
         )
-        v.ret0, v.ret_d0 = _wnum(f"Retirement accounts ({v.cd.currency})", "starting_retirement")
-        if v.own:
-            v.hv0, v.hv_d = _wnum(f"Home value ({v.cd.currency})", "home_value_now", 5000.0)
-            v.mb0, v.mb_d = _wnum(f"Mortgage left ({v.cd.currency})", "mortgage_now", 5000.0)
-            mr0_d = float(round(v.DW["mortgage_rate_now"]["value"], 2))
-            my0_d = int(v.DW["mortgage_years_left"]["value"])
-            v.mr0 = st.number_input(
+        choices.retirement_now, choices.retirement_default = wealth_input(
+            f"Retirement accounts ({choices.country_data.currency})", "starting_retirement"
+        )
+        if choices.own_home:
+            choices.home_value_now, choices.home_value_default = wealth_input(
+                f"Home value ({choices.country_data.currency})", "home_value_now", 5000.0
+            )
+            choices.mortgage_now, choices.mortgage_default = wealth_input(
+                f"Mortgage left ({choices.country_data.currency})", "mortgage_now", 5000.0
+            )
+            rate_default = float(round(choices.wealth_defaults["mortgage_rate_now"]["value"], 2))
+            years_left_default = int(choices.wealth_defaults["mortgage_years_left"]["value"])
+            choices.mortgage_rate_now = st.number_input(
                 "Rate on our mortgage %",
                 0.0,
                 20.0,
-                mr0_d,
+                rate_default,
                 0.05,
-                key=follow(v.K("own_mortgage_rate"), mr0_d),
-                help=v.DW["mortgage_rate_now"]["source"],
+                key=follow(choices.place_key("own_mortgage_rate"), rate_default),
+                help=choices.wealth_defaults["mortgage_rate_now"]["source"],
             )
-            v.my0 = st.number_input(
+            choices.mortgage_years_left = st.number_input(
                 "Years left on it",
                 0,
                 40,
-                my0_d,
+                years_left_default,
                 1,
-                key=follow(v.K("own_mortgage_years"), my0_d),
-                help=v.DW["mortgage_years_left"]["source"],
+                key=follow(choices.place_key("own_mortgage_years"), years_left_default),
+                help=choices.wealth_defaults["mortgage_years_left"]["source"],
             )
-        _sw_src = v.DW["starting_savings"].get("source", "")
+        wealth_source = choices.wealth_defaults["starting_savings"].get("source", "")
         st.caption(
             "Defaults: what families of your age "
             + (
                 "and degree hold now (Federal Reserve Survey of Consumer Finances, "
-                f"{v.DW['starting_savings'].get('year', '')})."
-                if v.iso == "USA" and v.DW["starting_savings"].get("year")
+                f"{choices.wealth_defaults['starting_savings'].get('year', '')})."
+                if choices.iso3 == "USA"
+                and choices.wealth_defaults["starting_savings"].get("year")
                 else f"hold (ECB Household Finance and Consumption Survey, "
-                f"{v.DW['starting_savings'].get('year', '')}; all households, by age only)."
-                if "HFCS" in _sw_src
+                f"{choices.wealth_defaults['starting_savings'].get('year', '')}; all households, "
+                "by age only)."
+                if "HFCS" in wealth_source
                 else "- no survey of wealth by age is loaded for this country, so enter yours."
             )
         )
 
 
-def _student_debt(v: SimpleNamespace) -> None:
+def _student_debt(choices: SimpleNamespace) -> None:
     """Student debt, its rate and term."""
     with st.sidebar.expander("🎓 Student debt"):
-        sd = v.cd.student_debt or {}
+        typical_debt = choices.country_data.student_debt or {}
         # typical borrower's debt per partner's degree (the engine moves it to today's money;
         # only partners up to 30 are assumed to still owe it)
-        v.sl_typ = round(
-            sum(sd[e].value for e, a in ((v.d1, v.a1), (v.d2, v.a2)) if e in sd and a <= 30), -2
+        choices.student_debt_typical = round(
+            sum(
+                typical_debt[e].value
+                for e, age in ((choices.degree1, choices.age1), (choices.degree2, choices.age2))
+                if e in typical_debt and age <= 30
+            ),
+            -2,
         )
-        v.sloan = st.number_input(
-            f"Student debt at the start ({v.cd.currency}, both of us)",
+        choices.student_loan = st.number_input(
+            f"Student debt at the start ({choices.country_data.currency}, both of us)",
             0.0,
             1e7,
-            float(v.sl_typ),
+            float(choices.student_debt_typical),
             1000.0,
-            key=follow(v.K("student_debt"), float(v.sl_typ)),
+            key=follow(choices.place_key("student_debt"), float(choices.student_debt_typical)),
             help=(
                 "Default: the typical borrower's debt for each partner's "
                 "degree - "
                 + "; ".join(
-                    f"{EDU_SHORT.get(k, k)}: {d.value:,.0f} ({d.source}, {d.year})"
-                    for k, d in sd.items()
+                    f"{DEGREE_SHORT.get(k, k)}: {debt.value:,.0f} ({debt.source}, {debt.year})"
+                    for k, debt in typical_debt.items()
                 )
                 + ". Not everyone "
                 "borrows: set 0 if you have none."
             )
-            if sd
+            if typical_debt
             else "No national figure: tuition is low and loans small or absent.",
         )
-        c1, c2 = st.columns(2)
-        v.slr_d = float(v.D_["student_loan_rate"]["value"])
-        v.sl_rate = c1.number_input(
+        left, right = st.columns(2)
+        choices.student_loan_rate_default = float(choices.defaults["student_loan_rate"]["value"])
+        choices.student_loan_rate = left.number_input(
             "Interest %/yr",
             0.0,
             20.0,
-            v.slr_d,
+            choices.student_loan_rate_default,
             0.05,
-            key=v.K("student_loan_rate"),
-            disabled=v.sloan == 0,
-            help=v.D_["student_loan_rate"]["source"]
+            key=choices.place_key("student_loan_rate"),
+            disabled=choices.student_loan == 0,
+            help=choices.defaults["student_loan_rate"]["source"]
             + (
-                f" ({v.D_['student_loan_rate']['note']})"
-                if v.D_["student_loan_rate"].get("note")
+                f" ({choices.defaults['student_loan_rate']['note']})"
+                if choices.defaults["student_loan_rate"].get("note")
                 else ""
             ),
         )
-        v.sl_years = c2.number_input(
+        choices.student_loan_years = right.number_input(
             "Repaid over (years)",
             1,
             30,
             10,
-            key=v.K("student_loan_years"),
-            disabled=v.sloan == 0 or v.iso == "GBR",
+            key=choices.place_key("student_loan_years"),
+            disabled=choices.student_loan == 0 or choices.iso3 == "GBR",
             help="Fixed monthly payments (US standard plan: 10 years; "
             "income-driven plans run 20-25). UK: 9% of pay above "
             "GBP 25,000 instead, written off after 40 years.",
         )
 
 
-def _other_costs(v: SimpleNamespace) -> None:
+def _other_costs(choices: SimpleNamespace) -> None:
     """Church tax, private health insurance, how spending follows income."""
     with st.sidebar.expander("🧾 Other costs & options"):
-        v.church = st.checkbox(
+        choices.church_tax = st.checkbox(
             "Church members (Germany: +8-9% of income tax)",
             False,
-            disabled=v.iso != "DEU",
-            key=G("church_tax"),
+            disabled=choices.iso3 != "DEU",
+            key=global_key("church_tax"),
         )
-        v.priv_h = st.checkbox(
+        choices.private_health = st.checkbox(
             "Private health insurance (Ireland)",
             False,
-            disabled=v.iso != "IRL",
-            key=G("private_health"),
+            disabled=choices.iso3 != "IRL",
+            key=global_key("private_health"),
         )
-        v.elast = st.slider(
+        choices.spending_elasticity = st.slider(
             "How much spending follows income (below a typical couple's)",
             0.0,
             1.5,
@@ -845,9 +965,9 @@ def _other_costs(v: SimpleNamespace) -> None:
             "actually accumulated in both backtests (US: SCF households, "
             "including the spread within each generation; euro area: HFCS "
             "tables).",
-            key=G("spending_elasticity"),
+            key=global_key("spending_elasticity"),
         )
-        v.elast_hi = st.slider(
+        choices.spending_elasticity_high = st.slider(
             "... and above a typical couple's income",
             0.0,
             1.5,
@@ -857,16 +977,16 @@ def _other_costs(v: SimpleNamespace) -> None:
             "(Dynan, Skinner & Zeldes 2004): with one elasticity for all "
             "incomes, the top third of earners in the backtest ended up "
             "with too little.",
-            key=G("spending_elasticity_high"),
+            key=global_key("spending_elasticity_high"),
         )
-        v.surv_d = 1.0
-        v.surv = st.slider(
+        choices.survey_correction_default = 1.0
+        choices.survey_correction = st.slider(
             "Add back spending that surveys miss",
             0.0,
             1.0,
-            v.surv_d,
+            choices.survey_correction_default,
             0.05,
-            key=v.K("survey_correction"),
+            key=choices.place_key("survey_correction"),
             help="Household budget surveys record less than national accounts "
             "(e.g. food ~65-80%, clothes, alcohol and eating out about half; "
             "Eurostat budget surveys vs national accounts, US Consumer "
@@ -879,62 +999,75 @@ def _other_costs(v: SimpleNamespace) -> None:
         )
 
 
-def _later_life(v: SimpleNamespace) -> None:
+def _later_life(choices: SimpleNamespace) -> None:
     """Family gifts, inheritance, university, pay penalty, care, retirement."""
     with st.sidebar.expander("👪 Family help & later life"):
-        c1, c2 = st.columns(2)
-        v.gift = c1.number_input(
-            f"Gift from family ({v.cd.currency}, today's money)",
+        left, right = st.columns(2)
+        choices.family_gift = left.number_input(
+            f"Gift from family ({choices.country_data.currency}, today's money)",
             0.0,
             1e9,
             0.0,
             5000.0,
-            key=v.K("family_gift"),
+            key=choices.place_key("family_gift"),
             help="E.g. help with a deposit. Arrives at the age on the right "
             "(default: the planned buying age). Common in Southern and "
             "Eastern Europe, where many young people buy with family help.",
         )
-        v.gift_age = c2.number_input(
-            "Gift at P1 age (0 = buying age)", 0, 100, 0, key=v.K("gift_age")
+        choices.family_gift_age = right.number_input(
+            "Gift at P1 age (0 = buying age)", 0, 100, 0, key=choices.place_key("gift_age")
         )
-        v.inh = c1.number_input(
-            f"Inheritance ({v.cd.currency}, after tax)",
+        choices.inheritance = left.number_input(
+            f"Inheritance ({choices.country_data.currency}, after tax)",
             0.0,
             1e9,
             0.0,
             10000.0,
-            key=v.K("inheritance"),
+            key=choices.place_key("inheritance"),
         )
-        le_now = (
-            v.cd.le65.get(("female", max((y for s_, y in v.cd.le65 if s_ == "female"), default=0)))
-            if v.cd.le65
+        life_expectancy = (
+            choices.country_data.le65.get(
+                (
+                    "female",
+                    max(
+                        (y for sex_, y in choices.country_data.le65 if sex_ == "female"), default=0
+                    ),
+                )
+            )
+            if choices.country_data.le65
             else None
         )
-        v.inh_d = int(round(le_now)) - 30 if le_now else 55
-        v.inh_age = c2.number_input(
+        choices.inheritance_default = int(round(life_expectancy)) - 30 if life_expectancy else 55
+        choices.inheritance_age = right.number_input(
             "Inheritance at P1 age",
             18,
             100,
-            max(v.inh_d, int(v.a1)),
-            key=v.K("inheritance_age"),
+            max(choices.inheritance_default, int(choices.age1)),
+            key=choices.place_key("inheritance_age"),
             help="Default: when parents ~30 years older "
             "reach today's life expectancy at 65 (women).",
         )
-        uc = v.cd.university_cost
-        v.uni = st.slider(
+        university_cost = choices.country_data.university_cost
+        choices.university_share = st.slider(
             "Parents pay this share of children's university",
             0,
             100,
             0,
             10,
-            help=(f"{src(uc)}. " if uc is not None else "No OECD data. ")
+            help=(
+                f"{source_label(university_cost)}. "
+                if university_cost is not None
+                else "No OECD data. "
+            )
             + "Paid per child for the years below from age 18; living costs while "
             "at home are already counted (children live at home until the leaving "
             "age).",
-            key=G("university_share"),
+            key=global_key("university_share"),
         )
-        v.uni_y = st.number_input("University years per child", 1, 8, 4, key=G("university_years"))
-        v.wpen = st.slider(
+        choices.university_years = st.number_input(
+            "University years per child", 1, 8, 4, key=global_key("university_years")
+        )
+        choices.child_wage_penalty = st.slider(
             "Main parent's lasting pay penalty after children (%)",
             0,
             20,
@@ -944,32 +1077,34 @@ def _later_life(v: SimpleNamespace) -> None:
             "Denmark the long-run earnings gap after children is ~20%, about a "
             "third each from participation, hours and wage rates (Kleven, "
             "Landais & Søgaard 2019) - i.e. ~7%.",
-            key=G("child_pay_penalty"),
+            key=global_key("child_pay_penalty"),
         )
-        c1, c2 = st.columns(2)
-        v.ltc_y = c1.number_input(
+        left, right = st.columns(2)
+        choices.care_years = left.number_input(
             "Years of paid long-term care",
             0,
             15,
             0,
             help="For one partner, at the end of the plan.",
-            key=G("care_years"),
+            key=global_key("care_years"),
         )
-        v.ltc_d = 74_400 * v.cd.lcu_per_usd.value if v.iso == "USA" else 0.0
-        v.ltc_c = c2.number_input(
-            f"Care cost per year ({v.cd.currency})",
+        choices.care_cost_default = (
+            74_400 * choices.country_data.lcu_per_usd.value if choices.iso3 == "USA" else 0.0
+        )
+        choices.care_cost = right.number_input(
+            f"Care cost per year ({choices.country_data.currency})",
             0.0,
             1e7,
-            float(v.ltc_d),
+            float(choices.care_cost_default),
             1000.0,
-            key=v.K("care_cost"),
-            disabled=v.ltc_y == 0,
+            key=choices.place_key("care_cost"),
+            disabled=choices.care_years == 0,
             help="US default: CareScout 2025 median assisted living ($74,400; "
             "private nursing-home room $129,575). Elsewhere public "
             "long-term care covers most of the cost: enter the local "
             "out-of-pocket amount.",
         )
-        v.spend_down = (
+        choices.spend_down = (
             st.radio(
                 "In retirement we spend",
                 ["Pension + savings", "Only the pension"],
@@ -979,51 +1114,55 @@ def _later_life(v: SimpleNamespace) -> None:
                 "withdrawals track). Only the pension: savings are left "
                 "untouched (to heirs, or for care) unless the pension can't "
                 "cover basic costs.",
-                key=G("retirement_spending"),
+                key=global_key("retirement_spending"),
             )
             == "Pension + savings"
         )
 
 
-def _returns(v: SimpleNamespace) -> None:
+def _returns(choices: SimpleNamespace) -> None:
     """Savings mix, returns, inflation, outlooks and how results are shown."""
     with st.sidebar.expander("📈 Returns, growth & display"):
-        c1, c2 = st.columns(2)
-        R_ = v.cd.rates or {}
-        dep_hh, eq_hh = v.D_["deposit_share"]["value"], v.D_["equity_share"]["value"]
-        v.hold = st.radio(
+        left, right = st.columns(2)
+        rates = choices.country_data.rates or {}
+        deposit_share_households, equity_share_households = (
+            choices.defaults["deposit_share"]["value"],
+            choices.defaults["equity_share"]["value"],
+        )
+        choices.savings_mix = st.radio(
             "How we hold our savings",
             ["Like typical households", "Invest everything", "Custom"],
             help="Above the emergency fund. Typical: the split households in "
-            f"{v.cd.name} actually hold - {dep_hh:.0f}% in bank deposits; of the "
-            f"rest {eq_hh:.0f}% in shares and funds (OECD financial balance "
+            f"{choices.country_data.name} actually hold - {deposit_share_households:.0f}% in bank "
+            "deposits; of the "
+            f"rest {equity_share_households:.0f}% in shares and funds (OECD financial balance "
             "sheets; national totals lean toward wealthier households, so a "
             "typical family holds even more in the bank). Invest everything: no "
             "deposits beyond the emergency fund.",
-            key=G("savings_mix"),
+            key=global_key("savings_mix"),
         )
-        c3, c4 = st.columns(2)
-        typical = v.hold.startswith("Like")
-        dep_d = int(round(dep_hh)) if typical else 0
-        eq_d = int(round(eq_hh)) if typical else 60
-        v.dep = c3.slider(
+        lower_left, lower_right = st.columns(2)
+        typical = choices.savings_mix.startswith("Like")
+        deposit_default = int(round(deposit_share_households)) if typical else 0
+        equity_default = int(round(equity_share_households)) if typical else 60
+        choices.deposit_share = lower_left.slider(
             "% kept in bank deposits",
             0,
             100,
-            dep_d,
+            deposit_default,
             5,
-            disabled=v.hold != "Custom",
-            key=follow(v.K("deposit_pct"), dep_d),
+            disabled=choices.savings_mix != "Custom",
+            key=follow(choices.place_key("deposit_pct"), deposit_default),
         )
-        v.eq = (
-            c4.slider(
+        choices.equity_share = (
+            lower_right.slider(
                 "% of investments in shares",
                 0,
                 100,
-                eq_d,
+                equity_default,
                 5,
-                disabled=v.hold == "Like typical households",
-                key=follow(v.K("equity_pct"), eq_d),
+                disabled=choices.savings_mix == "Like typical households",
+                key=follow(choices.place_key("equity_pct"), equity_default),
                 help="The rest in bonds. Default return = today's 10-year government yield (the "
                 "market's price for the next decade) + this share x a 3.5% equity premium - "
                 "0.2% fees. 3.5% lies between the world equity premium over bonds since 1900 "
@@ -1031,68 +1170,77 @@ def _returns(v: SimpleNamespace) -> None:
             )
             / 100
         )
-        y10 = R_.get("y10")
-        v.ret_d = round(y10 + v.eq * 3.5 - 0.2, 2) if y10 is not None else 5.0
-        v.ret = c1.number_input(
+        yield_10_year = rates.get("y10")
+        choices.return_default = (
+            round(yield_10_year + choices.equity_share * 3.5 - 0.2, 2)
+            if yield_10_year is not None
+            else 5.0
+        )
+        choices.return_nominal = left.number_input(
             "Investments %/yr (nominal, after fees, before tax)",
             -5.0,
             15.0,
-            v.ret_d,
+            choices.return_default,
             0.25,
-            key=follow(v.K("investment_return"), v.ret_d),
+            key=follow(choices.place_key("investment_return"), choices.return_default),
             help=(
-                f"10-year yield {y10:.2f}% ({R_.get('y10_source')}, {R_.get('y10_period')}). "
-                if y10 is not None
+                f"10-year yield {yield_10_year:.2f}% ({rates.get('y10_source')}, "
+                f"{rates.get('y10_period')}). "
+                if yield_10_year is not None
                 else "No yield data: 5%. "
             )
-            + f"Tax drag for {v.cd.name}: "
-            f"{(v.cd.hh or {}).get('invest_tax_drag', 0):g} pp/yr (main tax-"
+            + f"Tax drag for {choices.country_data.name}: "
+            f"{(choices.country_data.household_rules or {}).get('invest_tax_drag', 0):g} pp/yr "
+            "(main tax-"
             "advantaged route).",
         )
-        v.cash_d = round(float(v.D_["cash_return"]["value"]), 2)
-        v.cash_r = c2.number_input(
+        choices.cash_return_default = round(float(choices.defaults["cash_return"]["value"]), 2)
+        choices.cash_return = right.number_input(
             "Emergency fund %/yr",
             0.0,
             10.0,
-            v.cash_d,
+            choices.cash_return_default,
             0.05,
-            key=v.K("cash_return"),
-            help=v.D_["cash_return"]["source"],
+            key=choices.place_key("cash_return"),
+            help=choices.defaults["cash_return"]["source"],
         )
-        v.depr_d = round(float(v.D_["deposit_return"]["value"]), 2)
-        v.dep_r = c2.number_input(
+        choices.deposit_return_default = round(
+            float(choices.defaults["deposit_return"]["value"]), 2
+        )
+        choices.deposit_return = right.number_input(
             "Bank deposits %/yr",
             0.0,
             10.0,
-            v.depr_d,
+            choices.deposit_return_default,
             0.05,
-            key=v.K("deposit_return"),
-            disabled=v.hold == "Invest everything",
-            help=v.D_["deposit_return"]["source"],
+            key=choices.place_key("deposit_return"),
+            disabled=choices.savings_mix == "Invest everything",
+            help=choices.defaults["deposit_return"]["source"],
         )
-        v.infl_d = round(float(v.D_["inflation"]["value"]), 2)
-        near_i = v.D_.get("inflation_next_5y")
-        v.infl = c1.number_input(
-            "Inflation %/yr" + (" (after 5 years)" if near_i else ""),
+        choices.inflation_default = round(float(choices.defaults["inflation"]["value"]), 2)
+        inflation_next_5_years = choices.defaults.get("inflation_next_5y")
+        choices.inflation = left.number_input(
+            "Inflation %/yr" + (" (after 5 years)" if inflation_next_5_years else ""),
             -2.0,
             15.0,
-            v.infl_d,
+            choices.inflation_default,
             0.1,
-            key=v.K("inflation"),
-            help=v.D_["inflation"]["source"]
+            key=choices.place_key("inflation"),
+            help=choices.defaults["inflation"]["source"]
             + (
-                f". Next 5 years: {near_i['value']:.2f}% ({near_i['source']})."
+                f". Next 5 years: {inflation_next_5_years['value']:.2f}% "
+                f"({inflation_next_5_years['source']})."
                 " Changing this sets one rate for all years."
-                if near_i
+                if inflation_next_5_years
                 else ""
             ),
         )
-        pt_ = v.cd.price_trends or {}
-        v.costs_out = st.radio(
+        price_trends = choices.country_data.price_trends or {}
+        choices.costs_outlook = st.radio(
             "Costs ahead",
             ["Each cost's recent trend", "All rise with prices"],
             horizontal=True,
-            disabled=not pt_,
+            disabled=not price_trends,
             help="Recent trend: each budget line's price trend relative to all "
             "prices over the last 10 years continues for the next 10 "
             "(HICP by category in Europe, CPI components in the US), "
@@ -1102,86 +1250,98 @@ def _returns(v: SimpleNamespace) -> None:
             + (
                 " Here: "
                 + ", ".join(
-                    f"{k.replace('_', ' ')} {tr[0]:+.1f}%/yr"
-                    for k, tr in sorted(pt_.items(), key=lambda x: -x[1][0])[:6]
+                    f"{k.replace('_', ' ')} {trend[0]:+.1f}%/yr"
+                    for k, trend in sorted(price_trends.items(), key=lambda item: -item[1][0])[:6]
                 )
                 + "."
-                if pt_
+                if price_trends
                 else ""
             ),
-            key=G("costs_outlook"),
+            key=global_key("costs_outlook"),
         )
-        wt = v.cd.wage_trend
-        v.w_out = st.radio(
+        wage_trend = choices.country_data.wage_trend
+        choices.wage_outlook = st.radio(
             "Wage growth outlook",
             ["Official projection", "Recent 20-year trend"],
-            index=1 if wt is not None else 0,
+            index=1 if wage_trend is not None else 0,
             horizontal=True,
-            disabled=wt is None,
+            disabled=wage_trend is None,
             help="Official projection: long-run productivity growth assumed by the EC "
             "Ageing Report / OBR / CBO / PBO (expert forecasts that include "
             "convergence of poorer countries). Trend: the last ~20 years of "
             "real average-wage growth continue"
-            + (f" ({wt.value:.2f}%/yr, {wt.year})." if wt is not None else "."),
-            key=v.K("wage_outlook"),
+            + (
+                f" ({wage_trend.value:.2f}%/yr, {wage_trend.year})."
+                if wage_trend is not None
+                else "."
+            ),
+            key=choices.place_key("wage_outlook"),
         )
-        rwg_src = (
-            wt
-            if (v.w_out != "Official projection" and wt is not None)
-            else v.cd.real_wage_growth_hist
+        wage_growth_source = (
+            wage_trend
+            if (choices.wage_outlook != "Official projection" and wage_trend is not None)
+            else choices.country_data.past_real_wage_growth
         )
-        v.rwg_d = float(rwg_src.value) if rwg_src.value == rwg_src.value else 0.5
-        v.rwg = c2.number_input(
+        choices.real_wage_growth_default = (
+            float(wage_growth_source.value)
+            if wage_growth_source.value == wage_growth_source.value
+            else 0.5
+        )
+        choices.real_wage_growth = right.number_input(
             "Real wage growth %/yr (economy-wide)",
             -3.0,
             5.0,
-            round(v.rwg_d, 2),
+            round(choices.real_wage_growth_default, 2),
             0.05,
-            key=follow(v.K("real_wage_growth"), round(v.rwg_d, 2)),
-            help=src(rwg_src, "{:.2f}"),
+            key=follow(
+                choices.place_key("real_wage_growth"), round(choices.real_wage_growth_default, 2)
+            ),
+            help=source_label(wage_growth_source, "{:.2f}"),
         )
-        v.real = st.toggle("Show in today's money (real)", True, key=G("real_terms"))
-        v.defl = st.radio(
+        choices.real_terms = st.toggle(
+            "Show in today's money (real)", True, key=global_key("real_terms")
+        )
+        choices.deflator = st.radio(
             "Today's money means",
             ["cpi", "own"],
             horizontal=True,
-            key=v.K("deflator"),
+            key=choices.place_key("deflator"),
             format_func={"cpi": "Consumer prices (CPI)", "own": "What our own spending costs"}.get,
-            disabled=not v.real,
+            disabled=not choices.real_terms,
             help="CPI: the national basket. Own: your household's own basket "
             "year by year - your rent at market trends, your mortgage (fixed "
             "payments do not rise), and each budget line at its own price "
             "trend - like the UK's Household Costs Indices.",
         )
-        v.cur = st.radio(
+        choices.currency = st.radio(
             "Currency",
             ["local", "USD", "intl$"],
             horizontal=True,
             format_func={
-                "local": f"Local ({v.cd.currency})",
+                "local": f"Local ({choices.country_data.currency})",
                 "USD": "USD",
                 "intl$": "Intl $ (PPP)",
             }.get,
-            key=G("currency"),
+            key=global_key("currency"),
         )
 
 
-def _us_abroad(v: SimpleNamespace) -> None:
+def _us_abroad(choices: SimpleNamespace) -> None:
     """US citizens abroad."""
     with st.sidebar.expander("🇺🇸 US citizens abroad"):
-        v.us_cit = st.checkbox(
-            "We are US citizens (citizenship-based taxation)", True, key=G("us_citizens")
+        choices.us_citizens = st.checkbox(
+            "We are US citizens (citizenship-based taxation)", True, key=global_key("us_citizens")
         )
-        v.us_emp = st.checkbox(
+        choices.us_employer = st.checkbox(
             "Employed by a US employer / self-employed",
             False,
             help="Adds US FICA where there is no totalization agreement.",
-            key=G("us_employer"),
+            key=global_key("us_employer"),
         )
         st.caption(
             (
                 "✅ US totalization agreement in force — pay social security in one country only."
-                if v.cd.totalization
+                if choices.country_data.totalization
                 else "⚠️ No US totalization agreement."
             )
             + " FEIE vs FTC is chosen each year (whichever is cheaper); electing and "

@@ -9,13 +9,18 @@ import streamlit as st
 from ui.charts import GROUP_ORDER, PALETTE, add_event_markers, base_layout, group_of
 
 
-def render(page) -> None:
-    cd, disp, res, money_note = page.cd, page.disp, page.res, page.money_note
-    exp_cols = [
-        c
-        for c in disp.columns
-        if c.startswith(("budget:", "oneoff:"))
-        or c
+def render(choices) -> None:
+    country_data, display, result, money_note = (
+        choices.country_data,
+        choices.display,
+        choices.result,
+        choices.money_note,
+    )
+    spending_columns = [
+        column
+        for column in display.columns
+        if column.startswith(("budget:", "oneoff:"))
+        or column
         in (
             "rent",
             "mortgage_payment",
@@ -34,65 +39,65 @@ def render(page) -> None:
             "student_loan",
         )
     ]
-    grp = pd.DataFrame({"age": disp["age1"]})
-    for c in exp_cols:
-        g = group_of(c)
-        grp[g] = grp.get(g, 0) + disp[c] / 12
-    fig = go.Figure()
-    for i, g in enumerate(GROUP_ORDER):
-        if g in grp and grp[g].abs().sum() > 0:
-            fig.add_bar(
-                x=grp["age"],
-                y=grp[g],
-                name=g,
+    grouped = pd.DataFrame({"age": display["age1"]})
+    for column in spending_columns:
+        group = group_of(column)
+        grouped[group] = grouped.get(group, 0) + display[column] / 12
+    figure = go.Figure()
+    for i, group in enumerate(GROUP_ORDER):
+        if group in grouped and grouped[group].abs().sum() > 0:
+            figure.add_bar(
+                x=grouped["age"],
+                y=grouped[group],
+                name=group,
                 marker_color=PALETTE[i],
                 marker_line=dict(width=0.5, color="white"),
-                hovertemplate=f"{g}: %{{y:,.0f}}<extra></extra>",
+                hovertemplate=f"{group}: %{{y:,.0f}}<extra></extra>",
             )
-    fig.add_scatter(
-        x=disp["age1"],
-        y=disp["net_income"] / 12,
+    figure.add_scatter(
+        x=display["age1"],
+        y=display["net_income"] / 12,
         name="Net income",
         mode="lines",
         line=dict(color="#0b0b0b", width=2.5),
         hovertemplate="Net income: %{y:,.0f}<extra></extra>",
     )
-    fig.add_scatter(
-        x=disp["age1"],
-        y=disp["saving"] / 12,
+    figure.add_scatter(
+        x=display["age1"],
+        y=display["saving"] / 12,
         name="Saving (income − spending)",
         mode="lines",
         line=dict(color=PALETTE[2], width=2, dash="dash"),
         hovertemplate="Saving: %{y:,.0f}<extra></extra>",
     )
-    fig.update_layout(barmode="relative")
-    add_event_markers(fig, res.events)
+    figure.update_layout(barmode="relative")
+    add_event_markers(figure, result.events)
     st.plotly_chart(
-        base_layout(fig, "Where the money goes each month", f"per month ({money_note})"),
+        base_layout(figure, "Where the money goes each month", f"per month ({money_note})"),
         width="stretch",
     )
     st.caption(
         "Bars = spending by category (one-off costs like the wedding and house deposit "
         "show as a spike in their year, spread over 12 months). Sources: "
-        + "; ".join(sorted({v.source for v in cd.budget.values()}))[:400]
-        + f". Rent: {cd.rent.label}."
+        + "; ".join(sorted({line.source for line in country_data.budget.values()}))[:400]
+        + f". Rent: {country_data.rent.label}."
     )
     with st.expander("Baseline couple budget today (per month, local, before scaling)"):
-        bt = pd.DataFrame(
+        budget_table = pd.DataFrame(
             [
                 {
                     "category": k,
-                    "monthly": v.value,
-                    "source": v.source,
-                    "price year": v.year,
-                    "estimated": v.estimated,
-                    "method": v.note,
+                    "monthly": line.value,
+                    "source": line.source,
+                    "price year": line.year,
+                    "estimated": line.estimated,
+                    "method": line.note,
                 }
-                for k, v in sorted(cd.budget.items(), key=lambda kv: -kv[1].value)
+                for k, line in sorted(country_data.budget.items(), key=lambda item: -item[1].value)
             ]
         )
         st.dataframe(
-            bt,
+            budget_table,
             width="stretch",
             hide_index=True,
             column_config={"monthly": st.column_config.NumberColumn(format="%.0f")},

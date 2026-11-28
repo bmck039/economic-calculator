@@ -28,37 +28,41 @@ from .params import parse_rate_brackets
 
 
 def local_rates(
-    gross: float, aw: float, points: list[TaxPoint], marginal_top: float | None
+    gross: float, average_wage: float, points: list[TaxPoint], marginal_top: float | None
 ) -> tuple[float, float]:
     """(income tax, employee SSC) in currency for one earner's annual gross."""
     if gross <= 0 or not points:
         return 0.0, 0.0
-    pts = sorted(points, key=lambda p: p.aw_multiple)
-    x = gross / aw
-    if x <= pts[0].aw_multiple:
-        p = pts[0]
+    sorted_points = sorted(points, key=lambda point: point.average_wage_multiple)
+    x = gross / average_wage
+    if x <= sorted_points[0].average_wage_multiple:
+        point = sorted_points[0]
         # below the lowest modelled wage, scale the average rate down linearly to 0
         # at zero income (allowances make low incomes pay proportionally less)
-        k = x / p.aw_multiple
-        return gross * p.income_tax_rate * k, gross * p.ssc_rate * (0.5 + 0.5 * k)
-    if x >= pts[-1].aw_multiple:
-        p = pts[-1]
-        g_top = p.aw_multiple * aw
-        it, ssc = g_top * p.income_tax_rate, g_top * p.ssc_rate
+        k = x / point.average_wage_multiple
+        return gross * point.income_tax_rate * k, gross * point.ssc_rate * (0.5 + 0.5 * k)
+    if x >= sorted_points[-1].average_wage_multiple:
+        point = sorted_points[-1]
+        top_gross = point.average_wage_multiple * average_wage
+        it, ssc = top_gross * point.income_tax_rate, top_gross * point.ssc_rate
         if marginal_top is not None:
             # NPMTR includes employee SSC; SSC is often capped, so put all of the
             # extra into income tax and keep SSC at its top-point level
-            it += max(marginal_top - p.ssc_rate * 0.5, 0) * (gross - g_top)
-            ssc += p.ssc_rate * 0.5 * (gross - g_top)
+            it += max(marginal_top - point.ssc_rate * 0.5, 0) * (gross - top_gross)
+            ssc += point.ssc_rate * 0.5 * (gross - top_gross)
         else:
-            it, ssc = gross * p.income_tax_rate, gross * p.ssc_rate
+            it, ssc = gross * point.income_tax_rate, gross * point.ssc_rate
         return it, ssc
-    for lo, hi in zip(pts, pts[1:]):
-        if lo.aw_multiple <= x <= hi.aw_multiple:
-            w = (x - lo.aw_multiple) / (hi.aw_multiple - lo.aw_multiple)
-            itr = lo.income_tax_rate + w * (hi.income_tax_rate - lo.income_tax_rate)
-            ssr = lo.ssc_rate + w * (hi.ssc_rate - lo.ssc_rate)
-            return gross * itr, gross * ssr
+    for lower, upper in zip(sorted_points, sorted_points[1:]):
+        if lower.average_wage_multiple <= x <= upper.average_wage_multiple:
+            weight = (x - lower.average_wage_multiple) / (
+                upper.average_wage_multiple - lower.average_wage_multiple
+            )
+            income_tax_rate = lower.income_tax_rate + weight * (
+                upper.income_tax_rate - lower.income_tax_rate
+            )
+            ssc_rate = lower.ssc_rate + weight * (upper.ssc_rate - lower.ssc_rate)
+            return gross * income_tax_rate, gross * ssc_rate
     raise AssertionError("unreachable")
 
 
@@ -67,32 +71,32 @@ def local_rates(
 class USParams:
     brackets_mfj: list[tuple[float, float]]  # (rate, lower threshold)
     brackets_single: list[tuple[float, float]]
-    std_mfj: float
-    std_single: float
+    standard_deduction_mfj: float
+    standard_deduction_single: float
     ctc: float
     ctc_refundable: float
     feie: float
     housing_base: float
     housing_limit: float
     fica_rate: float
-    ss_wage_base: float
+    social_security_wage_base: float
     eitc_scale: float = 1.0  # EITC dollar amounts vs 2026 (indexed like the rest)
 
-    def indexed(self, f: float) -> "USParams":
+    def indexed(self, price_factor: float) -> "USParams":
         """All dollar amounts scaled by an inflation factor f (IRS indexes yearly)."""
         return USParams(
-            [(r, t * f) for r, t in self.brackets_mfj],
-            [(r, t * f) for r, t in self.brackets_single],
-            self.std_mfj * f,
-            self.std_single * f,
+            [(rate, threshold * price_factor) for rate, threshold in self.brackets_mfj],
+            [(rate, threshold * price_factor) for rate, threshold in self.brackets_single],
+            self.standard_deduction_mfj * price_factor,
+            self.standard_deduction_single * price_factor,
             self.ctc,
             self.ctc_refundable,
-            self.feie * f,
-            self.housing_base * f,
-            self.housing_limit * f,
+            self.feie * price_factor,
+            self.housing_base * price_factor,
+            self.housing_limit * price_factor,
             self.fica_rate,
-            self.ss_wage_base * f,
-            self.eitc_scale * f,
+            self.social_security_wage_base * price_factor,
+            self.eitc_scale * price_factor,
         )
 
 
@@ -110,30 +114,30 @@ EITC_START_MFJ = (18_140.0, 31_160.0)
 EITC_MFJ_EXTRA = 7_280.0
 
 
-def eitc(earned: float, kids: int, married: bool, scale: float = 1.0) -> float:
-    rin, mx, rout = EITC[min(max(kids, 0), 3)]
-    start = (EITC_START_MFJ[1 if kids else 0] - (0 if married else EITC_MFJ_EXTRA)) * scale
-    c = min(rin * earned, mx * scale)
-    return max(c - rout * max(earned - start, 0.0), 0.0)
+def eitc(earned: float, n_children: int, married: bool, scale: float = 1.0) -> float:
+    phase_in_rate, max_credit, phase_out_rate = EITC[min(max(n_children, 0), 3)]
+    start = (EITC_START_MFJ[1 if n_children else 0] - (0 if married else EITC_MFJ_EXTRA)) * scale
+    credit = min(phase_in_rate * earned, max_credit * scale)
+    return max(credit - phase_out_rate * max(earned - start, 0.0), 0.0)
 
 
 def parse_brackets(note: str) -> list[tuple[float, float]]:
     """'10:0;12:24800;...' -> [(0.10, 0), (0.12, 24800), ...]"""
-    out = []
+    brackets = []
     for part in str(note).split(";"):
-        r, t = part.split(":")
-        out.append((float(r) / 100, float(t)))
-    return sorted(out, key=lambda x: x[1])
+        rate, threshold = part.split(":")
+        brackets.append((float(rate) / 100, float(threshold)))
+    return sorted(brackets, key=lambda x: x[1])
 
 
 def bracket_tax(taxable: float, brackets: list[tuple[float, float]]) -> float:
     if taxable <= 0:
         return 0.0
     tax = 0.0
-    for i, (rate, lo) in enumerate(brackets):
-        hi = brackets[i + 1][1] if i + 1 < len(brackets) else float("inf")
-        if taxable > lo:
-            tax += (min(taxable, hi) - lo) * rate
+    for i, (rate, lower) in enumerate(brackets):
+        upper = brackets[i + 1][1] if i + 1 < len(brackets) else float("inf")
+        if taxable > lower:
+            tax += (min(taxable, upper) - lower) * rate
     return tax
 
 
@@ -152,7 +156,7 @@ def us_expat_tax(
     married: bool,
     n_children: int,
     housing_cost: float,
-    p: USParams,
+    params: USParams,
 ) -> USResult:
     """All amounts in USD for one year. `earned`/`foreign_income_tax` per spouse."""
     earned = [max(e, 0.0) for e in earned]
@@ -164,54 +168,63 @@ def us_expat_tax(
         if married
         else [([e], [t]) for e, t in zip(earned, foreign_income_tax)]
     )
-    feie_tot = ftc_tot = before_tot = 0.0
-    for k, (inc, ft) in enumerate(units):
-        brackets = p.brackets_mfj if married else p.brackets_single
-        std = p.std_mfj if married else p.std_single
-        kids = n_children if (married or k == 0) else 0
-        agi = sum(inc)
+    total_feie = total_ftc = total_before = 0.0
+    for k, (incomes, foreign_tax) in enumerate(units):
+        brackets = params.brackets_mfj if married else params.brackets_single
+        standard_deduction = (
+            params.standard_deduction_mfj if married else params.standard_deduction_single
+        )
+        n_children_here = n_children if (married or k == 0) else 0
+        agi = sum(incomes)
         if agi <= 0:
             continue
-        ctc = p.ctc * kids
+        ctc = params.ctc * n_children_here
         # ---- B) FTC only. Order matters: the FTC is applied first (Schedule 8812's
         # credit-limit worksheet subtracts it), the child credit only uses what is left,
         # and the unused part is refundable (ACTC) up to the per-child cap. So in a
         # high-tax country the whole child credit becomes a refund.
-        t_all = bracket_tax(agi - std, brackets)
-        before_tot += t_all
-        ftc_b = min(sum(ft), t_all)
-        t_b = t_all - ftc_b
-        credit_nonref = min(ctc, t_b)
-        refundable = min(p.ctc_refundable * kids, ctc - credit_nonref, max(0.15 * (agi - 2500), 0))
-        res_b = t_b - credit_nonref - refundable
+        tax_on_all = bracket_tax(agi - standard_deduction, brackets)
+        total_before += tax_on_all
+        ftc_only_credit = min(sum(foreign_tax), tax_on_all)
+        ftc_only_tax = tax_on_all - ftc_only_credit
+        credit_nonrefundable = min(ctc, ftc_only_tax)
+        refundable = min(
+            params.ctc_refundable * n_children_here,
+            ctc - credit_nonrefundable,
+            max(0.15 * (agi - 2500), 0),
+        )
+        ftc_only_residual = ftc_only_tax - credit_nonrefundable - refundable
         # ---- A) FEIE (+ housing exclusion on the first earner) + FTC on the rest
-        excl = [min(e, p.feie) for e in inc]
+        excluded_pay = [min(e, params.feie) for e in incomes]
         housing = 0.0
-        if housing_cost > p.housing_base and k == 0:
-            housing = min(housing_cost - p.housing_base, p.housing_limit - p.housing_base)
-            housing = min(housing, max(inc[0] - excl[0], 0))
-        excluded = sum(excl) + housing
-        taxable_rest = max(agi - excluded - std, 0)
+        if housing_cost > params.housing_base and k == 0:
+            housing = min(
+                housing_cost - params.housing_base, params.housing_limit - params.housing_base
+            )
+            housing = min(housing, max(incomes[0] - excluded_pay[0], 0))
+        excluded_total = sum(excluded_pay) + housing
+        taxable_rest = max(agi - excluded_total - standard_deduction, 0)
         # stacking rule: rates as if the excluded income were still there
-        t_a = (
-            bracket_tax(taxable_rest + excluded, brackets) - bracket_tax(excluded, brackets)
+        feie_tax = (
+            bracket_tax(taxable_rest + excluded_total, brackets)
+            - bracket_tax(excluded_total, brackets)
             if taxable_rest > 0
             else 0.0
         )
-        share_taxed = (agi - excluded) / agi if agi else 0
-        ftc_a = min(sum(ft) * share_taxed, t_a)
-        t_a -= ftc_a
-        res_a = t_a - min(ctc, t_a)  # no refundable ACTC when claiming the FEIE
-        feie_tot += res_a
-        ftc_tot += res_b
-    if feie_tot <= ftc_tot:
-        return USResult(feie_tot, "FEIE+FTC", feie_tot, ftc_tot, before_tot)
-    return USResult(ftc_tot, "FTC", feie_tot, ftc_tot, before_tot)
+        share_taxed = (agi - excluded_total) / agi if agi else 0
+        feie_ftc = min(sum(foreign_tax) * share_taxed, feie_tax)
+        feie_tax -= feie_ftc
+        feie_residual = feie_tax - min(ctc, feie_tax)  # no refundable ACTC when claiming the FEIE
+        total_feie += feie_residual
+        total_ftc += ftc_only_residual
+    if total_feie <= total_ftc:
+        return USResult(total_feie, "FEIE+FTC", total_feie, total_ftc, total_before)
+    return USResult(total_ftc, "FTC", total_feie, total_ftc, total_before)
 
 
-def us_fica(earned_usd: float, p: USParams) -> float:
+def us_fica(earned_usd: float, params: USParams) -> float:
     """Employee FICA (6.2% up to the wage base + 1.45% Medicare)."""
-    return min(earned_usd, p.ss_wage_base) * 0.062 + earned_usd * 0.0145
+    return min(earned_usd, params.social_security_wage_base) * 0.062 + earned_usd * 0.0145
 
 
 # ---------------------------------------------------------------- local refinements
@@ -219,13 +232,13 @@ def us_fica(earned_usd: float, p: USParams) -> float:
 # income (Germany Ehegattensplitting, Luxembourg class 2, Portugal/Poland joint
 # filing). Applied to the income-tax part of the OECD single-person curve.
 SPLITTING = {"DEU", "LUX", "PRT", "POL"}
-FRA_HALF_PART_CAP = 1807.0  # quotient familial: max advantage per child half-part (2026)
+FRANCE_HALF_PART_CAP = 1807.0  # quotient familial: max advantage per child half-part (2026)
 
 
 def income_tax_only(
-    gross: float, aw: float, points: list[TaxPoint], marginal_top: float | None
+    gross: float, average_wage: float, points: list[TaxPoint], marginal_top: float | None
 ) -> float:
-    return local_rates(gross, aw, points, marginal_top)[0]
+    return local_rates(gross, average_wage, points, marginal_top)[0]
 
 
 def household_income_tax(
@@ -233,26 +246,26 @@ def household_income_tax(
     gross: list[float],
     married: bool,
     n_children: int,
-    aw: float,
+    average_wage: float,
     points: list[TaxPoint],
     marginal_top: float | None,
 ) -> list[float]:
     """Income tax per earner, after joint-taxation rules (split back pro rata)."""
-    indiv = [income_tax_only(g, aw, points, marginal_top) for g in gross]
-    tot = sum(gross)
-    if not married or tot <= 0:
-        return indiv
+    individual = [income_tax_only(pay, average_wage, points, marginal_top) for pay in gross]
+    total = sum(gross)
+    if not married or total <= 0:
+        return individual
     if iso3 in SPLITTING:
-        joint = 2 * income_tax_only(tot / 2, aw, points, marginal_top)
+        joint = 2 * income_tax_only(total / 2, average_wage, points, marginal_top)
     elif iso3 == "FRA":
         parts = 2 + 0.5 * min(n_children, 2) + 1.0 * max(n_children - 2, 0)
-        couple = 2 * income_tax_only(tot / 2, aw, points, marginal_top)
-        joint = parts * income_tax_only(tot / parts, aw, points, marginal_top)
-        joint = max(joint, couple - FRA_HALF_PART_CAP * (parts - 2) * 2)
+        couple = 2 * income_tax_only(total / 2, average_wage, points, marginal_top)
+        joint = parts * income_tax_only(total / parts, average_wage, points, marginal_top)
+        joint = max(joint, couple - FRANCE_HALF_PART_CAP * (parts - 2) * 2)
     else:
-        return indiv
-    joint = min(joint, sum(indiv))
-    return [joint * g / tot for g in gross]
+        return individual
+    joint = min(joint, sum(individual))
+    return [joint * pay / total for pay in gross]
 
 
 def uk_sdlt_first_time(price: float) -> float:
@@ -266,11 +279,11 @@ def uk_sdlt_first_time(price: float) -> float:
         (1_500_000, 0.10),
         (float("inf"), 0.12),
     ]
-    tax, lo = 0.0, 0.0
-    for hi, r in bands:
-        if price > lo:
-            tax += (min(price, hi) - lo) * r
-        lo = hi
+    tax, lower = 0.0, 0.0
+    for upper, rate in bands:
+        if price > lower:
+            tax += (min(price, upper) - lower) * rate
+        lower = upper
     return tax
 
 
@@ -295,21 +308,27 @@ class USResidentTax:
         return self.fica + self.state_payroll
 
 
-def _num(x) -> float:
+def _number(x) -> float:
     try:
         return float(x)
     except (TypeError, ValueError):
         return 0.0
 
 
-def state_income_tax(wages: float, married: bool, n_dep: int, st: dict | None) -> float:
-    if not st or not str(st.get("brackets_single", "")).strip():
+def state_income_tax(
+    wages: float, married: bool, n_dependants: int, state_rules: dict | None
+) -> float:
+    if not state_rules or not str(state_rules.get("brackets_single", "")).strip():
         return 0.0
-    br = parse_rate_brackets(st["brackets_mfj" if married else "brackets_single"])
-    std = _num(st["std_mfj" if married else "std_single"])
-    ex = _num(st["exempt_mfj" if married else "exempt_single"]) + n_dep * _num(st["exempt_dep"])
-    tax = bracket_tax(max(wages - std - ex, 0), br)
-    tax -= _num(st["credit_mfj" if married else "credit_single"]) + n_dep * _num(st["credit_dep"])
+    brackets = parse_rate_brackets(state_rules["brackets_mfj" if married else "brackets_single"])
+    standard_deduction = _number(state_rules["std_mfj" if married else "std_single"])
+    exemptions = _number(
+        state_rules["exempt_mfj" if married else "exempt_single"]
+    ) + n_dependants * _number(state_rules["exempt_dep"])
+    tax = bracket_tax(max(wages - standard_deduction - exemptions, 0), brackets)
+    tax -= _number(
+        state_rules["credit_mfj" if married else "credit_single"]
+    ) + n_dependants * _number(state_rules["credit_dep"])
     return max(tax, 0.0)
 
 
@@ -317,48 +336,63 @@ def us_resident_tax(
     wages: list[float],
     married: bool,
     n_ctc: int,
-    n_dep: int,
-    p: USParams,
-    st: dict | None,
+    n_dependants: int,
+    params: USParams,
+    state_rules: dict | None,
     mortgage_interest: float = 0.0,
     property_tax: float = 0.0,
 ) -> USResidentTax:
     """Federal + state + local income tax and employee payroll taxes for a US-resident
     couple (USD/year). Itemises when mortgage interest + SALT beat the standard
     deduction; child tax credit with the refundable part; earned income tax credit."""
-    wages = [max(w, 0.0) for w in wages]
-    fica = sum(us_fica(w, p) for w in wages)
-    payroll = sum(wages) * _num(st.get("payroll_pct")) / 100 if st else 0.0
-    local_rate = _num(st.get("local_rate")) / 100 if st else 0.0
+    wages = [max(wage, 0.0) for wage in wages]
+    fica = sum(us_fica(wage, params) for wage in wages)
+    payroll = sum(wages) * _number(state_rules.get("payroll_pct")) / 100 if state_rules else 0.0
+    local_rate = _number(state_rules.get("local_rate")) / 100 if state_rules else 0.0
     units = (
-        [(wages, n_ctc, n_dep)] if married else [([wages[0]], n_ctc, n_dep), ([wages[1]], 0, 0)]
+        [(wages, n_ctc, n_dependants)]
+        if married
+        else [([wages[0]], n_ctc, n_dependants), ([wages[1]], 0, 0)]
     )
-    fed = s_tax = loc = 0.0
-    for inc, kids, deps in units:
-        agi = sum(inc)
+    federal = state = local = 0.0
+    for incomes, n_children, dependants in units:
+        agi = sum(incomes)
         if agi <= 0:
             continue
         share = agi / max(sum(wages), 1e-9)
-        st_t = state_income_tax(agi, married, deps, st)
-        lo_t = agi * local_rate
-        salt = min(st_t + lo_t + property_tax * share, SALT_CAP if married else SALT_CAP)
+        state_tax = state_income_tax(agi, married, dependants, state_rules)
+        local_tax = agi * local_rate
+        salt = min(state_tax + local_tax + property_tax * share, SALT_CAP)
         itemized = salt + mortgage_interest * share
-        std = p.std_mfj if married else p.std_single
-        brackets = p.brackets_mfj if married else p.brackets_single
-        t = bracket_tax(max(agi - max(std, itemized), 0), brackets)
-        ctc = p.ctc * kids
+        standard_deduction = (
+            params.standard_deduction_mfj if married else params.standard_deduction_single
+        )
+        brackets = params.brackets_mfj if married else params.brackets_single
+        tax = bracket_tax(max(agi - max(standard_deduction, itemized), 0), brackets)
+        ctc = params.ctc * n_children
         phase = 400_000 if married else 200_000
         ctc = max(ctc - 0.05 * max(agi - phase, 0), 0)
-        nonref = min(ctc, t)
-        refund = min(p.ctc_refundable * kids, ctc - nonref, max(0.15 * (agi - 2500), 0))
-        fed += t - nonref - refund - eitc(agi, deps, married, p.eitc_scale)
-        s_tax += st_t
-        loc += lo_t
-    return USResidentTax(fed, s_tax, loc, fica, payroll)
+        credit_nonrefundable = min(ctc, tax)
+        refund = min(
+            params.ctc_refundable * n_children,
+            ctc - credit_nonrefundable,
+            max(0.15 * (agi - 2500), 0),
+        )
+        federal += (
+            tax - credit_nonrefundable - refund - eitc(agi, dependants, married, params.eitc_scale)
+        )
+        state += state_tax
+        local += local_tax
+    return USResidentTax(federal, state, local, fica, payroll)
 
 
 def youth_tax_factor(
-    iso3: str, age: int, gross: float, aw: float, years_working: int, mother_of_two: bool = False
+    iso3: str,
+    age: int,
+    gross: float,
+    average_wage: float,
+    years_working: int,
+    mother_of_two: bool = False,
 ) -> float:
     """Share of the income tax still due after age-based exemptions (2026 rules):
     PL PIT-0 under 26 (to PLN 85,528); HU under 25 (to the average wage) and mothers of
@@ -373,7 +407,7 @@ def youth_tax_factor(
         if mother_of_two and age < 40:
             return 0.0
         if age < 25:
-            return 1 - min(1.0, aw / gross)
+            return 1 - min(1.0, average_wage / gross)
     if iso3 == "HRV":
         return 0.0 if age < 25 else 0.5 if age <= 30 else 1.0
     if iso3 == "PRT" and age <= 35 and years_working < 10:

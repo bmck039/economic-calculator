@@ -10,20 +10,28 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
-from econdata.clients import EU_GEOS, col_like, eurostat, fred, oecd, oecd_rows, statcan
+from econdata.clients import (
+    EU_EUROSTAT_CODES,
+    column_like,
+    eurostat,
+    fred,
+    oecd,
+    oecd_rows,
+    statcan,
+)
 from econdata.config import COUNTRIES, NOTES
 from econdata.fetch import CachedFetcher, FetchError, is_json
 from econdata.tidy import frame
 
 
-def unemployment_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def unemployment_europe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = eurostat(
-        f,
+        fetcher,
         "une_rt_a",
         required={"unit": ["PC_ACT"], "sex": ["T"]},
         optional={"age": ["Y15-24", "Y25-54", "Y25-74", "Y55-74", "Y15-74"]},
         since=since,
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
     df = df[df["iso3"] != "GBR"]  # UK from OECD (Eurostat stops 2019)
     out = pd.DataFrame(
@@ -46,7 +54,7 @@ def unemployment_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-UNE_DIMS = [
+UNEMPLOYMENT_DIMENSIONS = [
     "REF_AREA",
     "MEASURE",
     "UNIT_MEASURE",
@@ -59,35 +67,37 @@ UNE_DIMS = [
 ]
 
 
-def annual_from_monthly(m: pd.DataFrame, have: set, keys: list[str]) -> pd.DataFrame:
+def annual_from_monthly(monthly: pd.DataFrame, have: set, keys: list[str]) -> pd.DataFrame:
     """Calendar-year means of monthly rows (period 'YYYY-MM') for (keys, year) groups
     that have no published annual value: the current year so far, and years whose annual
     average was never published (the US skipped October 2025: federal shutdown)."""
-    if m.empty:
-        return m
-    m = m.assign(year=m["period"].str[:4])
-    g = m.groupby(keys + ["year"], as_index=False).agg(
+    if monthly.empty:
+        return monthly
+    monthly = monthly.assign(year=monthly["period"].str[:4])
+    annual = monthly.groupby(keys + ["year"], as_index=False).agg(
         value=("value", "mean"),
         n=("value", "size"),
         first=("period", "min"),
         last=("period", "max"),
     )
-    g = g[[tuple(r) not in have for r in g[keys + ["year"]].itertuples(index=False)]]
-    return g.assign(
-        period=g["year"],
-        estimated=g["n"] < 12,
+    annual = annual[
+        [tuple(row) not in have for row in annual[keys + ["year"]].itertuples(index=False)]
+    ]
+    return annual.assign(
+        period=annual["year"],
+        estimated=annual["n"] < 12,
         method=[
-            f"mean of {n} monthly values ({a} to {b}), seasonally adjusted"
-            for n, a, b in zip(g["n"], g["first"], g["last"])
+            f"mean of {n} monthly values ({first} to {last}), seasonally adjusted"
+            for n, first, last in zip(annual["n"], annual["first"], annual["last"])
         ],
     ).drop(columns=["year", "n", "first", "last"])
 
 
-def unemployment_oecd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def unemployment_oecd(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = oecd(
-        f,
+        fetcher,
         "OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M",
-        UNE_DIMS,
+        UNEMPLOYMENT_DIMENSIONS,
         {
             "REF_AREA": ["USA", "CAN", "GBR"],
             "MEASURE": ["UNE_LF_M"],
@@ -104,28 +114,30 @@ def unemployment_oecd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     df["_rank"] = df["ADJUSTMENT"].map({"Y": 0, "N": 1}).fillna(2)
     df = df.sort_values("_rank").drop_duplicates(["REF_AREA", "AGE", "FREQ", "TIME_PERIOD"])
     df["OBS_VALUE"] = pd.to_numeric(df["OBS_VALUE"], errors="coerce")
-    a = df[df["FREQ"] == "A"]
+    annual = df[df["FREQ"] == "A"]
     out = pd.DataFrame(
         {
-            "iso3": a["REF_AREA"],
-            "period": a["TIME_PERIOD"],
-            "value": a["OBS_VALUE"],
-            "age_band": a["AGE"],
+            "iso3": annual["REF_AREA"],
+            "period": annual["TIME_PERIOD"],
+            "value": annual["OBS_VALUE"],
+            "age_band": annual["AGE"],
         }
     )
     # monthly -> annual where the annual is missing (US 2025: no October survey) or the
     # year is not over yet; SA months only, so a part year has no seasonal bias
-    m = df[(df["FREQ"] == "M") & (df["ADJUSTMENT"] == "Y")]
-    m = pd.DataFrame(
+    monthly = df[(df["FREQ"] == "M") & (df["ADJUSTMENT"] == "Y")]
+    monthly = pd.DataFrame(
         {
-            "iso3": m["REF_AREA"],
-            "period": m["TIME_PERIOD"].astype(str),
-            "value": m["OBS_VALUE"],
-            "age_band": m["AGE"],
+            "iso3": monthly["REF_AREA"],
+            "period": monthly["TIME_PERIOD"].astype(str),
+            "value": monthly["OBS_VALUE"],
+            "age_band": monthly["AGE"],
         }
     ).dropna()
-    have = {(r.iso3, r.age_band, str(r.period)[:4]) for r in out.itertuples()}
-    out = pd.concat([out, annual_from_monthly(m, have, ["iso3", "age_band"])], ignore_index=True)
+    have = {(row.iso3, row.age_band, str(row.period)[:4]) for row in out.itertuples()}
+    out = pd.concat(
+        [out, annual_from_monthly(monthly, have, ["iso3", "age_band"])], ignore_index=True
+    )
     return frame(
         out.assign(series="DF_IALFS_UNE_M"),
         measure="unemployment_rate",
@@ -137,17 +149,17 @@ def unemployment_oecd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def unemployment_europe_monthly(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def unemployment_europe_monthly(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Current-year (year-to-date) unemployment for Europe from the monthly series; the
     annual table (une_rt_a) only has complete years."""
-    yr = datetime.now().year
+    this_year = datetime.now().year
     df = eurostat(
-        f,
+        fetcher,
         "une_rt_m",
         required={"unit": ["PC_ACT"], "sex": ["T"], "s_adj": ["SA"]},
         optional={"age": ["TOTAL", "Y_LT25"]},
-        since=yr - 1,
-        geo=EU_GEOS,
+        since=this_year - 1,
+        countries=EU_EUROSTAT_CODES,
     )
     df = df[df["iso3"] != "GBR"]
     out = pd.DataFrame(
@@ -159,7 +171,9 @@ def unemployment_europe_monthly(f: CachedFetcher, since: int | None) -> pd.DataF
         }
     )
     out = out.dropna()
-    out = annual_from_monthly(out[out["period"].str[:4] == str(yr)], set(), ["iso3", "age_band"])
+    out = annual_from_monthly(
+        out[out["period"].str[:4] == str(this_year)], set(), ["iso3", "age_band"]
+    )
     return frame(
         out.assign(series="une_rt_m"),
         measure="unemployment_rate",
@@ -173,7 +187,7 @@ def unemployment_europe_monthly(f: CachedFetcher, since: int | None) -> pd.DataF
 
 # ---- unemployment, slack and underemployment by age and education ---------------------
 # Education keys used everywhere downstream (ISCED 2011 attainment):
-EDU_EUROSTAT = {
+EDUCATION_EUROSTAT = {
     "TOTAL": "all",
     "ED0-2": "below_upper_secondary",
     "ED3_4": "upper_secondary",
@@ -181,7 +195,7 @@ EDU_EUROSTAT = {
 }
 
 
-EDU_OECD = {
+EDUCATION_OECD = {
     "_T": "all",
     "ISCED11A_0T2": "below_upper_secondary",
     "ISCED11A_3_4": "upper_secondary",
@@ -194,34 +208,34 @@ EDU_OECD = {
 
 def _age(code: str) -> str:
     """'Y15-24' / 'Y25T34' / 'Y_GE15' -> '15-24' / '25-34' / '15+'."""
-    s = str(code)
-    if m := re.fullmatch(r"Y(\d+)[-T](\d+)", s):
-        return f"{m.group(1)}-{m.group(2)}"
-    if m := re.fullmatch(r"Y_GE(\d+)", s):
-        return f"{m.group(1)}+"
-    return s
+    text = str(code)
+    if match := re.fullmatch(r"Y(\d+)[-T](\d+)", text):
+        return f"{match.group(1)}-{match.group(2)}"
+    if match := re.fullmatch(r"Y_GE(\d+)", text):
+        return f"{match.group(1)}+"
+    return text
 
 
-def unemp_by_education_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def unemployment_by_education_europe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = eurostat(
-        f,
+        fetcher,
         "lfsa_urgaed",
         required={"unit": ["PC"], "sex": ["T"]},
         optional={
             "age": ["Y15-24", "Y20-24", "Y25-29", "Y30-34", "Y25-64"],
-            "isced11": list(EDU_EUROSTAT),
+            "isced11": list(EDUCATION_EUROSTAT),
         },
         since=max(since or 2010, 2010),
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
-    df = df[df["isced11"].isin(EDU_EUROSTAT)]
+    df = df[df["isced11"].isin(EDUCATION_EUROSTAT)]
     out = pd.DataFrame(
         {
             "iso3": df["iso3"],
             "period": df["time"],
             "value": df["value"],
             "age_band": df["age"].map(_age),
-            "category": df["isced11"].map(EDU_EUROSTAT),
+            "category": df["isced11"].map(EDUCATION_EUROSTAT),
             "series": "lfsa_urgaed",
         }
     )
@@ -240,29 +254,29 @@ def unemp_by_education_europe(f: CachedFetcher, since: int | None) -> pd.DataFra
 SLACK_STATUS = ["UNE", "UEMP_PT", "SEEK_NAVL", "NSEEK_AVL", "SLACK"]
 
 
-def slack_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def slack_europe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Eurostat labour-market slack (the EU's U-6): unemployed + underemployed part-timers
     + people available but not seeking + seeking but not available, % of the extended
     labour force (labour force + the last two groups)."""
     parts = []
-    a = eurostat(
-        f,
+    annual = eurostat(
+        fetcher,
         "lfsi_sla_a",
         required={"sex": ["T"], "unit": ["PC_ELF", "THS_PER"]},
         optional={"age": ["Y15-24", "Y15-29", "Y25-54", "Y15-74"], "wstatus": SLACK_STATUS},
         since=max(since or 2010, 2010),
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
     parts.append(
         pd.DataFrame(
             {
-                "iso3": a["iso3"],
-                "period": a["time"],
-                "value": a["value"],
-                "age_band": a["age"].map(_age),
+                "iso3": annual["iso3"],
+                "period": annual["time"],
+                "value": annual["value"],
+                "age_band": annual["age"].map(_age),
                 "category": "all",
-                "statistic": a["wstatus"].str.lower(),
-                "unit": a["unit"].map(
+                "statistic": annual["wstatus"].str.lower(),
+                "unit": annual["unit"].map(
                     {"PC_ELF": "% of extended labour force", "THS_PER": "thousand persons"}
                 ),
                 "series": "lfsi_sla_a",
@@ -270,14 +284,14 @@ def slack_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
         )
     )
     e = eurostat(
-        f,
+        fetcher,
         "lfsa_sup_edu",
         required={"sex": ["T"], "unit": ["PC_ELF", "THS_PER"]},
-        optional={"age": ["Y25-74"], "isced11": list(EDU_EUROSTAT), "wstatus": SLACK_STATUS},
+        optional={"age": ["Y25-74"], "isced11": list(EDUCATION_EUROSTAT), "wstatus": SLACK_STATUS},
         since=max(since or 2010, 2010),
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
-    e = e[e["isced11"].isin(EDU_EUROSTAT)]
+    e = e[e["isced11"].isin(EDUCATION_EUROSTAT)]
     parts.append(
         pd.DataFrame(
             {
@@ -285,7 +299,7 @@ def slack_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
                 "period": e["time"],
                 "value": e["value"],
                 "age_band": e["age"].map(_age),
-                "category": e["isced11"].map(EDU_EUROSTAT),
+                "category": e["isced11"].map(EDUCATION_EUROSTAT),
                 "statistic": e["wstatus"].str.lower(),
                 "unit": e["unit"].map(
                     {"PC_ELF": "% of extended labour force", "THS_PER": "thousand persons"}
@@ -305,14 +319,14 @@ def slack_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def overqualification_europe(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def overqualification_europe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = eurostat(
-        f,
+        fetcher,
         "lfsa_eoqgan",
         required={"sex": ["T"], "unit": ["PC"]},
         optional={"citizen": ["TOTAL"], "age": ["Y20-34", "Y25-34", "Y20-64"]},
         since=max(since or 2010, 2010),
-        geo=EU_GEOS,
+        countries=EU_EUROSTAT_CODES,
     )
     out = pd.DataFrame(
         {
@@ -337,7 +351,7 @@ def overqualification_europe(f: CachedFetcher, since: int | None) -> pd.DataFram
     )
 
 
-EAG_DIMS = [
+EAG_DIMENSIONS = [
     "REF_AREA",
     "SEX",
     "AGE",
@@ -370,26 +384,26 @@ EAG_FLOWS = {  # flow -> (measure, statistic, unit)
 }
 
 
-def education_oecd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def education_oecd(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """OECD Education at a Glance: unemployment, employment, attainment shares and relative
     full-time earnings by education level and age (all OECD countries + BG/HR/RO)."""
     parts = []
-    for flow, (measure, stat, unit) in EAG_FLOWS.items():
+    for flow, (measure, statistic, unit) in EAG_FLOWS.items():
         df = oecd(
-            f,
+            fetcher,
             f"OECD.EDU.IMEP,DSD_EAG_LSO_EA@{flow}",
-            EAG_DIMS,
+            EAG_DIMENSIONS,
             {
-                "REF_AREA": [c for c in COUNTRIES if c != "LIE"],
+                "REF_AREA": [iso3 for iso3 in COUNTRIES if iso3 != "LIE"],
                 "SEX": ["_T"],
                 "AGE": ["Y25T34", "Y35T44", "Y45T54", "Y55T64", "Y25T64"],
-                "ATTAINMENT_LEV": list(EDU_OECD),
+                "ATTAINMENT_LEV": list(EDUCATION_OECD),
             },
             max(since or 2010, 2010),
         )
         df = df[
             (df.get("STATISTICAL_OPERATION", "OBS") == "OBS")
-            & df["ATTAINMENT_LEV"].isin(EDU_OECD)
+            & df["ATTAINMENT_LEV"].isin(EDUCATION_OECD)
             & (df["SEX"] == "_T")
         ]
         if "WORK_TIME_ARNGMNT" in df and flow == "DF_LSO_EARN_REL_UPPER":
@@ -400,12 +414,12 @@ def education_oecd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
                     df,
                     {
                         "age_band": df["AGE"].map(_age),
-                        "category": df["ATTAINMENT_LEV"].map(EDU_OECD),
+                        "category": df["ATTAINMENT_LEV"].map(EDUCATION_OECD),
                         "series": flow,
                     },
                 ),
                 measure=measure,
-                statistic=stat,
+                statistic=statistic,
                 unit=unit,
                 frequency="A",
                 source="OECD Education at a Glance",
@@ -420,14 +434,22 @@ def education_oecd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     return pd.concat(parts, ignore_index=True)
 
 
-INVPT_DIMS = ["REF_AREA", "MEASURE", "UNIT_MEASURE", "SEX", "AGE", "WORKER_STATUS", "FREQ"]
+INVOLUNTARY_PART_TIME_DIMENSIONS = [
+    "REF_AREA",
+    "MEASURE",
+    "UNIT_MEASURE",
+    "SEX",
+    "AGE",
+    "WORKER_STATUS",
+    "FREQ",
+]
 
 
-def involuntary_pt_oecd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def involuntary_part_time_oecd(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     df = oecd(
-        f,
+        fetcher,
         "OECD.ELS.SAE,DSD_INVPT_EMP@DF_INVPT_I",
-        INVPT_DIMS,
+        INVOLUNTARY_PART_TIME_DIMENSIONS,
         {
             "REF_AREA": ["USA", "CAN", "GBR"],
             "UNIT_MEASURE": ["PT_LF"],
@@ -457,46 +479,46 @@ def involuntary_pt_oecd(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def slack_canada(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def slack_canada(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """StatCan supplementary unemployment rates (monthly, unadjusted): R4 = official,
     R6 = + discouraged searchers + waiting group (people who want work and would take it
     but are not counted as unemployed)."""
     df = statcan(
-        f,
+        fetcher,
         "14100077",
         match={"supplementary": ["R4 -", "R6 -"], "gender": "Total", "age": None},
         since=max(since or 2010, 2010),
     )
-    agec = col_like(df, "age")
-    rc = col_like(df, "supplementary")
+    age_column = column_like(df, "age")
+    rate_column = column_like(df, "supplementary")
     bands = {
         "15 to 24 years": "15-24",
         "25 to 44 years": "25-44",
         "25 to 54 years": "25-54",
         "15 years and over": "15+",
     }
-    df = df[df[agec].isin(bands)]
-    m = pd.DataFrame(
+    df = df[df[age_column].isin(bands)]
+    monthly = pd.DataFrame(
         {
             "iso3": "CAN",
             "period": df["REF_DATE"].astype(str).str[:7],
             "value": df["VALUE"],
-            "age_band": df[agec].map(bands),
-            "statistic": df[rc].str[:2].str.lower(),
+            "age_band": df[age_column].map(bands),
+            "statistic": df[rate_column].str[:2].str.lower(),
         }
     ).dropna()
-    m = m.assign(year=m["period"].str[:4])
-    g = m.groupby(["iso3", "age_band", "statistic", "year"], as_index=False).agg(
+    monthly = monthly.assign(year=monthly["period"].str[:4])
+    annual = monthly.groupby(["iso3", "age_band", "statistic", "year"], as_index=False).agg(
         value=("value", "mean"), n=("value", "size"), last=("period", "max")
     )
-    g = g.assign(
-        period=g["year"],
-        estimated=g["n"] < 12,
+    annual = annual.assign(
+        period=annual["year"],
+        estimated=annual["n"] < 12,
         category="all",
-        method=[f"mean of {n} months (to {b})" for n, b in zip(g["n"], g["last"])],
+        method=[f"mean of {n} months (to {last})" for n, last in zip(annual["n"], annual["last"])],
     )
     return frame(
-        g.drop(columns=["year", "n", "last"]).assign(series="14-10-0077-01"),
+        annual.drop(columns=["year", "n", "last"]).assign(series="14-10-0077-01"),
         measure="labour_slack",
         frequency="A",
         unit="% of labour force",
@@ -505,37 +527,48 @@ def slack_canada(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-ONS_LMS = (
+ONS_LABOUR_MARKET = (
     "https://www.ons.gov.uk/employmentandlabourmarket/peopleinwork/"
     "employmentandemployeetypes/timeseries/{cdid}/lms/data"
 )
 
 
-def slack_uk(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def slack_uk(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """UK discouraged workers (ONS LF8B, 16-64) as % of the extended labour force (LF2K
     economically active 16-64 + discouraged). Eurostat stopped UK slack data in 2019."""
 
-    def series(cdid):
-        js = json.loads(f.get(ONS_LMS.format(cdid=cdid), label=f"ons:{cdid}", validate=is_json))
+    def monthly_series(series_id):
+        document = json.loads(
+            fetcher.get(
+                ONS_LABOUR_MARKET.format(cdid=series_id),
+                label=f"ons:{series_id}",
+                validate=is_json,
+            )
+        )
         out = {}
-        for p in js.get("months") or []:
+        for point in document.get("months") or []:
             try:
-                out.setdefault(int(p["year"]), []).append(float(p["value"]))
+                out.setdefault(int(point["year"]), []).append(float(point["value"]))
             except (KeyError, TypeError, ValueError):
                 continue
         return out
 
-    disc, lf = series("lf8b"), series("lf2k")
+    discouraged, labour_force = monthly_series("lf8b"), monthly_series("lf2k")
     rows = [
         {
             "iso3": "GBR",
             "period": str(y),
-            "value": 100 * (sum(d) / len(d)) / (sum(lf[y]) / len(lf[y]) + sum(d) / len(d)),
-            "estimated": len(d) < 12,
-            "method": f"mean of {len(d)} months",
+            "value": 100
+            * (sum(discouraged_count) / len(discouraged_count))
+            / (
+                sum(labour_force[y]) / len(labour_force[y])
+                + sum(discouraged_count) / len(discouraged_count)
+            ),
+            "estimated": len(discouraged_count) < 12,
+            "method": f"mean of {len(discouraged_count)} months",
         }
-        for y, d in disc.items()
-        if y in lf and y >= max(since or 2010, 2010)
+        for y, discouraged_count in discouraged.items()
+        if y in labour_force and y >= max(since or 2010, 2010)
     ]
     if not rows:
         raise FetchError("ONS LF8B/LF2K: no observations")
@@ -546,7 +579,7 @@ def slack_uk(f: CachedFetcher, since: int | None) -> pd.DataFrame:
         age_band="16-64",
         category="all",
         frequency="A",
-        unit=PC_ELF,
+        unit=PERCENT_EXTENDED_LABOUR_FORCE,
         source="ONS LFS",
         comparability_note="ONS discouraged workers (inactive, want a job, believe "
         "no jobs are available): narrower than US 'marginally attached'.",
@@ -559,7 +592,7 @@ CPS_BASIC = "https://api.census.gov/data/{y}/cps/basic/{m}"
 CPS_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 
 
-CPS_VARS = (
+CPS_VARIABLES = (
     "PRTAGE,PEEDUCA,PEMLR,PRWKSTAT,PRDISC,PEHRWANT,PEHRAVL,PRMJOCC1,PTIO1OCD,"
     "PWCMPWGT,PESEX,PTERNWA,PWORWGT,PRERELG,HRMIS,HRHHID,HRHHID2,PULINENO,PESCHENR,"
     "PEHRUSL1"
@@ -569,7 +602,7 @@ CPS_VARS = (
 _CPS_MEMO: dict = {}
 
 
-def cps_month(f: CachedFetcher, y: int, i: int, keep: bool = True) -> pd.DataFrame | None:
+def cps_month(fetcher: CachedFetcher, y: int, i: int, keep: bool = True) -> pd.DataFrame | None:
     """One month of CPS basic microdata (ages 16-64), or None if not released / not
     collected (October 2025: federal shutdown). i = month index 0-11. keep=False: not
     kept in memory for reuse (the older months only the job-market history needs)."""
@@ -582,10 +615,10 @@ def cps_month(f: CachedFetcher, y: int, i: int, keep: bool = True) -> pd.DataFra
             "https://api.census.gov/data/key_signup.html)"
         )
     try:
-        js = json.loads(
-            f.get(
+        document = json.loads(
+            fetcher.get(
                 CPS_BASIC.format(y=y, m=CPS_MONTHS[i]),
-                {"get": CPS_VARS, "PRTAGE": "16:64", "key": key},
+                {"get": CPS_VARIABLES, "PRTAGE": "16:64", "key": key},
                 label=f"census:cps:{y}-{CPS_MONTHS[i]}",
                 validate=is_json,
                 timeout=180,
@@ -597,18 +630,35 @@ def cps_month(f: CachedFetcher, y: int, i: int, keep: bool = True) -> pd.DataFra
                 _CPS_MEMO[(y, i)] = None
             return None
         raise
-    d = pd.DataFrame(js[1:], columns=js[0]).loc[:, lambda x: ~x.columns.duplicated()]
-    ids = d[["HRHHID", "HRHHID2"]].astype(str)
-    d = d.drop(columns=["HRHHID", "HRHHID2"]).apply(pd.to_numeric, errors="coerce")
-    d = pd.concat([d, ids], axis=1).assign(month=i + 1, year=y)
+    people = pd.DataFrame(document[1:], columns=document[0]).loc[
+        :, lambda x: ~x.columns.duplicated()
+    ]
+    ids = people[["HRHHID", "HRHHID2"]].astype(str)
+    people = people.drop(columns=["HRHHID", "HRHHID2"]).apply(pd.to_numeric, errors="coerce")
+    people = pd.concat([people, ids], axis=1).assign(month=i + 1, year=y)
     if keep:
-        _CPS_MEMO[(y, i)] = d
-    return d
+        _CPS_MEMO[(y, i)] = people
+    return people
 
 
 # Sales / office occupations that ISCO-08 puts in major groups 2-3 (professionals,
 # associate professionals): graduate-level jobs for the over-qualification measure.
-CPS_GRAD_OCC = {4710, 4800, 4810, 4820, 4840, 4850, 4920, 4930, 5000, 5250, 5500, 5710, 5720, 5730}
+CPS_GRADUATE_OCCUPATIONS = {
+    4710,
+    4800,
+    4810,
+    4820,
+    4840,
+    4850,
+    4920,
+    4930,
+    5000,
+    5250,
+    5500,
+    5710,
+    5720,
+    5730,
+}
 
 
 CPS_BANDS = {
@@ -638,42 +688,74 @@ def cps_education(peeduca: pd.Series) -> pd.Series:
     ).astype(str)
 
 
-def cps_rates(d: pd.DataFrame) -> dict:
+def cps_rates(people: pd.DataFrame) -> dict:
     """Weighted labour-market rates for a CPS microdata frame (columns as CPS_VARS)."""
-    w = d["PWCMPWGT"]
-    lf = d["PEMLR"].between(1, 4)
-    un = d["PEMLR"].isin([3, 4])
-    emp = d["PEMLR"].isin([1, 2])
+    weights = people["PWCMPWGT"]
+    in_labour_force = people["PEMLR"].between(1, 4)
+    unemployed = people["PEMLR"].isin([3, 4])
+    employed = people["PEMLR"].isin([1, 2])
     # marginally attached (BLS): want a job, available, searched in the past 12 months
-    ma = d["PEMLR"].between(5, 7) & d["PRDISC"].isin([1, 2])
+    marginally_attached = people["PEMLR"].between(5, 7) & people["PRDISC"].isin([1, 2])
     # part-timers who want full-time hours and are available (Eurostat UEMP_PT concept)
-    ptw = emp & (d["PEHRWANT"] == 1) & (d["PEHRAVL"] != 2)
-    pte = emp & d["PRWKSTAT"].isin([3, 6])  # BLS 'part time for economic reasons'
-    occ = emp & d["PRMJOCC1"].between(1, 10)
+    part_time_wanting_more = employed & (people["PEHRWANT"] == 1) & (people["PEHRAVL"] != 2)
+    part_time_economic = employed & people["PRWKSTAT"].isin(
+        [3, 6]
+    )  # BLS 'part time for economic reasons'
+    has_occupation = employed & people["PRMJOCC1"].between(1, 10)
     # non-graduate job ~ ISCO 4-9: outside management/business/financial/professional,
     # except the sales and office jobs ISCO classes as associate professional
-    ocd = d["PTIO1OCD"] if "PTIO1OCD" in d else pd.Series(-1, index=d.index)
-    nongrad_job = occ & d["PRMJOCC1"].between(3, 10) & ~ocd.isin(CPS_GRAD_OCC)
+    detailed_occupation = (
+        people["PTIO1OCD"] if "PTIO1OCD" in people else pd.Series(-1, index=people.index)
+    )
+    nongrad_job = (
+        has_occupation
+        & people["PRMJOCC1"].between(3, 10)
+        & ~detailed_occupation.isin(CPS_GRADUATE_OCCUPATIONS)
+    )
     # underemployed (ILO): working too few hours, or - graduates - in a job below their
     # skills (associate degree and above, as TERTIARY)
-    grad = d["PEEDUCA"] >= 41
-    under = emp & (ptw | (grad & nongrad_job))
-    W = lambda m: float(w[m].sum())  # noqa: E731
-    lfw, elf, empw = W(lf), W(lf) + W(ma), W(emp)
-    if lfw <= 0:
+    grad = people["PEEDUCA"] >= 41
+    under = employed & (part_time_wanting_more | (grad & nongrad_job))
+    weighted_count = lambda mask: float(weights[mask].sum())  # noqa: E731
+    labour_force_count, extended_labour_force, employed_count = (
+        weighted_count(in_labour_force),
+        weighted_count(in_labour_force) + weighted_count(marginally_attached),
+        weighted_count(employed),
+    )
+    if labour_force_count <= 0:
         return {}
     nan = float("nan")
     return {
-        "unemployment": 100 * W(un) / lfw,
-        "functional": 100 * (W(un) + W(ptw) + W(ma)) / elf,
-        "u6": 100 * (W(un) + W(pte) + W(ma)) / elf,
-        "hours_underemployment": 100 * W(ptw) / elf,
-        "slack_extra": 100 * (W(ptw) + W(ma)) / elf,
-        "marginally_attached": 100 * W(ma) / elf,
-        "overqualification": 100 * W(nongrad_job) / W(occ) if W(occ) else nan,
-        "time_underemployment": 100 * W(ptw) / empw if empw else nan,
-        "underemployment": 100 * W(under) / empw if empw else nan,
-        "n_lf": float(lf.sum()),
+        "unemployment": 100 * weighted_count(unemployed) / labour_force_count,
+        "functional": 100
+        * (
+            weighted_count(unemployed)
+            + weighted_count(part_time_wanting_more)
+            + weighted_count(marginally_attached)
+        )
+        / extended_labour_force,
+        "u6": 100
+        * (
+            weighted_count(unemployed)
+            + weighted_count(part_time_economic)
+            + weighted_count(marginally_attached)
+        )
+        / extended_labour_force,
+        "hours_underemployment": 100
+        * weighted_count(part_time_wanting_more)
+        / extended_labour_force,
+        "slack_extra": 100
+        * (weighted_count(part_time_wanting_more) + weighted_count(marginally_attached))
+        / extended_labour_force,
+        "marginally_attached": 100 * weighted_count(marginally_attached) / extended_labour_force,
+        "overqualification": 100 * weighted_count(nongrad_job) / weighted_count(has_occupation)
+        if weighted_count(has_occupation)
+        else nan,
+        "time_underemployment": 100 * weighted_count(part_time_wanting_more) / employed_count
+        if employed_count
+        else nan,
+        "underemployment": 100 * weighted_count(under) / employed_count if employed_count else nan,
+        "n_lf": float(in_labour_force.sum()),
     }
 
 
@@ -683,7 +765,7 @@ CPS_HISTORY_FROM = 2015
 CPS_HISTORY_MONTHS = (0, 3, 6, 9)  # Jan, Apr, Jul, Oct
 
 
-def labour_us_cps(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def labour_us_cps(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """US rates by age and education straight from the CPS basic monthly microdata (Census
     API), pooled by calendar year: every month of last year and of the current year so
     far; one month a quarter back to CPS_HISTORY_FROM, for the history charts. BLS
@@ -697,34 +779,37 @@ def labour_us_cps(f: CachedFetcher, since: int | None) -> pd.DataFrame:
         for i in range(12) if recent else CPS_HISTORY_MONTHS:
             if y == now.year and i + 1 >= now.month:
                 break
-            d = cps_month(f, y, i, keep=recent)
-            if d is not None:
-                months.append(d.copy() if recent else d)
+            people = cps_month(fetcher, y, i, keep=recent)
+            if people is not None:
+                months.append(people.copy() if recent else people)
         if not months:
             continue
-        d = pd.concat(months, ignore_index=True)
+        people = pd.concat(months, ignore_index=True)
         del months
-        d["PWCMPWGT"] = d["PWCMPWGT"] / d["month"].nunique()  # pooled = average month
-        d["edu"] = cps_education(d["PEEDUCA"])
-        tert = d["edu"].isin(["short_tertiary", "bachelor", "master_plus"])
-        got = sorted(d["month"].unique())
+        people["PWCMPWGT"] = (
+            people["PWCMPWGT"] / people["month"].nunique()
+        )  # pooled = average month
+        people["edu"] = cps_education(people["PEEDUCA"])
+        is_tertiary = people["edu"].isin(["short_tertiary", "bachelor", "master_plus"])
+        got = sorted(people["month"].unique())
         span = f"{CPS_MONTHS[got[0] - 1].title()}-{CPS_MONTHS[got[-1] - 1].title()} {y}"
-        for band, (lo, hi) in CPS_BANDS.items():
-            b = d[d["PRTAGE"].between(lo, hi)]
-            for edu, sub in [("all", b), ("tertiary", b[tert.loc[b.index]])] + [
-                (e, g) for e, g in b.groupby("edu")
-            ]:
-                if edu == "nan":
+        for band, (youngest, oldest) in CPS_BANDS.items():
+            band_people = people[people["PRTAGE"].between(youngest, oldest)]
+            for education, group in [
+                ("all", band_people),
+                ("tertiary", band_people[is_tertiary.loc[band_people.index]]),
+            ] + [(e, rows) for e, rows in band_people.groupby("edu")]:
+                if education == "nan":
                     continue
-                for stat, v in cps_rates(sub).items():
+                for statistic, value in cps_rates(group).items():
                     rows.append(
                         {
                             "iso3": "USA",
                             "period": str(y),
                             "age_band": band,
-                            "category": edu,
-                            "statistic": stat,
-                            "value": v,
+                            "category": education,
+                            "statistic": statistic,
+                            "value": value,
                             "estimated": recent and len(got) < 12,
                             "method": (
                                 f"{len(got)} months pooled ({span})"
@@ -778,7 +863,7 @@ CAREER_GROUPS = {
 }
 
 
-CAREER_EDU = {
+CAREER_EDUCATION = {
     "below_upper_secondary": ["below_upper_secondary"],
     "upper_secondary": ["upper_secondary"],
     "short_tertiary": ["short_tertiary"],
@@ -790,80 +875,98 @@ CAREER_EDU = {
 }
 
 
-EARN_Q = (10, 25, 50, 75, 90)
+EARNINGS_QUANTILES = (10, 25, 50, 75, 90)
 
 
-def cps_career_state(d: pd.DataFrame) -> pd.Series:
+def cps_career_state(people: pd.DataFrame) -> pd.Series:
     """Each person's situation: full-time in a graduate-level job (management, business,
     financial, professional, or the sales/office jobs ISCO puts in groups 2-3), full-time
     in another job, part-time (< 35 usual hours), or unemployed (incl. discouraged and
     other marginally attached workers). Students (enrolled, 16-24) and people not looking
     for work are left out."""
-    emp = d["PEMLR"].isin([1, 2])
-    un = d["PEMLR"].isin([3, 4]) | (d["PEMLR"].between(5, 7) & d["PRDISC"].isin([1, 2]))
-    hrs = d["PEHRUSL1"]
-    pt = emp & (hrs.between(1, 34) | ((hrs < 0) & d["PRWKSTAT"].isin([3, 4, 5, 6])))
-    grad = d["PRMJOCC1"].isin([1, 2]) | d["PTIO1OCD"].isin(CPS_GRAD_OCC)
-    st = np.select([un, pt, emp & grad, emp], ["U", "PT", "FT_grad", "FT_nongrad"], "NILF")
-    st = pd.Series(st, index=d.index)
-    st[d["PESCHENR"] == 1] = "student"
+    employed = people["PEMLR"].isin([1, 2])
+    unemployed = people["PEMLR"].isin([3, 4]) | (
+        people["PEMLR"].between(5, 7) & people["PRDISC"].isin([1, 2])
+    )
+    hours = people["PEHRUSL1"]
+    part_time = employed & (
+        hours.between(1, 34) | ((hours < 0) & people["PRWKSTAT"].isin([3, 4, 5, 6]))
+    )
+    grad = people["PRMJOCC1"].isin([1, 2]) | people["PTIO1OCD"].isin(CPS_GRADUATE_OCCUPATIONS)
+    st = np.select(
+        [unemployed, part_time, employed & grad, employed],
+        ["U", "PT", "FT_grad", "FT_nongrad"],
+        "NILF",
+    )
+    st = pd.Series(st, index=people.index)
+    st[people["PESCHENR"] == 1] = "student"
     return st
 
 
-def _wq(x: pd.Series, w: pd.Series, qs) -> list[float]:
-    o = np.argsort(x.to_numpy())
-    xv, wv = x.to_numpy()[o], w.to_numpy()[o]
-    c = np.cumsum(wv) / wv.sum()
-    return [float(xv[min(np.searchsorted(c, q / 100), len(xv) - 1)]) for q in qs]
+def _weighted_quantiles(x: pd.Series, weights: pd.Series, quantiles) -> list[float]:
+    order = np.argsort(x.to_numpy())
+    sorted_values, sorted_weights = x.to_numpy()[order], weights.to_numpy()[order]
+    cumulative = np.cumsum(sorted_weights) / sorted_weights.sum()
+    return [
+        float(
+            sorted_values[min(np.searchsorted(cumulative, quantile / 100), len(sorted_values) - 1)]
+        )
+        for quantile in quantiles
+    ]
 
 
-def _edu_mask(edu: pd.Series, key: str) -> pd.Series:
-    v = CAREER_EDU[key]
-    return pd.Series(True, index=edu.index) if v is None else edu.isin(v)
+def _education_mask(education: pd.Series, key: str) -> pd.Series:
+    levels = CAREER_EDUCATION[key]
+    return pd.Series(True, index=education.index) if levels is None else education.isin(levels)
 
 
-def career_us_cps(f: CachedFetcher, since: int | None) -> pd.DataFrame:
+def career_us_cps(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """The current US career picture from CPS microdata, last 12 months vs the 12 before:
     shares of each situation by age and degree; pay distributions in each (outgoing
     rotation groups); year-on-year moves between situations and individual pay growth
     (the same people matched one year apart, months-in-sample 1-4 -> 5-8 and 4 -> 8)."""
-    got = _cps_recent_months(f)
+    got = _cps_recent_months(fetcher)
     if not got:
         raise FetchError("CPS microdata: no months fetched")
     last = max(got)
-    cpi = fred(f, "CPIAUCSL").assign(per=lambda x: pd.PeriodIndex(x["date"].str[:7], freq="M"))
+    cpi = fred(fetcher, "CPIAUCSL").assign(
+        per=lambda x: pd.PeriodIndex(x["date"].str[:7], freq="M")
+    )
     cpi = cpi.set_index("per")["value"]
     rows = []
 
-    def add(window, stat, band, edu, value, n, method):
+    def add_row(window, statistic, band, education, value, n, method):
         rows.append(
             {
                 "iso3": "USA",
                 "period": str(window[1]),
                 "age_band": band,
-                "category": edu,
-                "statistic": stat,
+                "category": education,
+                "statistic": statistic,
                 "value": value,
                 "method": f"{method}; n={n}; {window[0]}..{window[1]}",
                 "estimated": False,
             }
         )
 
-    for wname, (w0, w1) in {"current": (last - 11, last), "prior": (last - 23, last - 12)}.items():
-        months = [m for m in got if w0 <= m <= w1]
+    for window, (month_from, month_to) in {
+        "current": (last - 11, last),
+        "prior": (last - 23, last - 12),
+    }.items():
+        months = [month for month in got if month_from <= month <= month_to]
         if not months:
             continue
-        win = (w0, w1)
-        tag = lambda s: s if wname == "current" else f"prior:{s}"  # noqa: E731
-        d = pd.concat([got[m] for m in months], ignore_index=True)
-        d["wc"] = d["PWCMPWGT"] / len(months)
-        d["wo"] = d["PWORWGT"] / len(months)
-        _career_shares_and_pay(add, win, tag, wname == "current", d)
+        win = (month_from, month_to)
+        tag = lambda statistic: statistic if window == "current" else f"prior:{statistic}"  # noqa: E731
+        people = pd.concat([got[month] for month in months], ignore_index=True)
+        people["wc"] = people["PWCMPWGT"] / len(months)
+        people["wo"] = people["PWORWGT"] / len(months)
+        _career_shares_and_pay(add_row, win, tag, window == "current", people)
         pairs, grow = _matched_pairs(months, got, cpi)
         if pairs:
-            _career_moves(add, win, tag, pairs)
-        if grow and wname == "current":
-            _pay_growth(f, add, win, grow, months)
+            _career_moves(add_row, win, tag, pairs)
+        if grow and window == "current":
+            _pay_growth(fetcher, add_row, win, grow, months)
     if not rows:
         raise FetchError("CPS career: nothing computed")
     return frame(
@@ -875,63 +978,66 @@ def career_us_cps(f: CachedFetcher, since: int | None) -> pd.DataFrame:
     )
 
 
-def _cps_recent_months(f: CachedFetcher) -> dict:
+def _cps_recent_months(fetcher: CachedFetcher) -> dict:
     """The CPS basic monthly files of about the last 3 years, with each person's degree
     and situation."""
     now = pd.Period(datetime.now(), "M")
     got = {}
     for k in range(1, 40):  # newest release back ~3 years
         per = now - k
-        d = cps_month(f, per.year, per.month - 1)
-        if d is not None:
-            d = d.copy()
-            d["edu"] = cps_education(d["PEEDUCA"]).astype(str)
-            d["state"] = cps_career_state(d)
-            got[per] = d
+        people = cps_month(fetcher, per.year, per.month - 1)
+        if people is not None:
+            people = people.copy()
+            people["edu"] = cps_education(people["PEEDUCA"]).astype(str)
+            people["state"] = cps_career_state(people)
+            got[per] = people
     return got
 
 
-def _career_shares_and_pay(add, win, tag, current: bool, d: pd.DataFrame) -> None:
+def _career_shares_and_pay(add, window, tag, current: bool, people: pd.DataFrame) -> None:
     """Shares of each situation by age and degree; pay distributions in each (outgoing
     rotation groups; current window only)."""
-    inlf = d["state"].isin(CAREER_STATES)
-    org = (
-        d["HRMIS"].isin([4, 8])
-        & d["state"].isin(CAREER_STATES[:3])
-        & (d["PRERELG"] == 1)
-        & (d["PTERNWA"] > 0)
+    in_labour_force = people["state"].isin(CAREER_STATES)
+    outgoing_rotation = (
+        people["HRMIS"].isin([4, 8])
+        & people["state"].isin(CAREER_STATES[:3])
+        & (people["PRERELG"] == 1)
+        & (people["PTERNWA"] > 0)
     )
-    for band, (lo, hi) in CAREER_BANDS.items():
-        b = d["PRTAGE"].between(lo, hi)
-        for ek in CAREER_EDU:
-            m = b & _edu_mask(d["edu"], ek)
-            s = d[m & inlf]
-            if len(s) < 50:
+    for band, (youngest, oldest) in CAREER_BANDS.items():
+        in_band = people["PRTAGE"].between(youngest, oldest)
+        for education_key in CAREER_EDUCATION:
+            selected = in_band & _education_mask(people["edu"], education_key)
+            members = people[selected & in_labour_force]
+            if len(members) < 50:
                 continue
-            tot = s["wc"].sum()
-            for stn in CAREER_STATES:
+            total = members["wc"].sum()
+            for state in CAREER_STATES:
                 add(
-                    win,
-                    tag(f"share|{stn}"),
+                    window,
+                    tag(f"share|{state}"),
                     band,
-                    ek,
-                    float(s.loc[s["state"] == stn, "wc"].sum() / tot),
-                    len(s),
+                    education_key,
+                    float(members.loc[members["state"] == state, "wc"].sum() / total),
+                    len(members),
                     "share of the labour force (incl. discouraged), students excluded",
                 )
             if not current:
                 continue
-            for stn in CAREER_STATES[:3]:
-                e = d[m & org & (d["state"] == stn)]
+            for state in CAREER_STATES[:3]:
+                e = people[selected & outgoing_rotation & (people["state"] == state)]
                 if len(e) < 30:
                     continue
-                for q, v in zip(EARN_Q, _wq(e["PTERNWA"], e["wo"], EARN_Q)):
+                for quantile, value in zip(
+                    EARNINGS_QUANTILES,
+                    _weighted_quantiles(e["PTERNWA"], e["wo"], EARNINGS_QUANTILES),
+                ):
                     add(
-                        win,
-                        f"earn_q{q}|{stn}",
+                        window,
+                        f"earn_q{quantile}|{state}",
                         band,
-                        ek,
-                        v * 52 / 12,
+                        education_key,
+                        value * 52 / 12,
                         len(e),
                         "usual weekly earnings x 52 / 12, outgoing rotation groups",
                     )
@@ -941,19 +1047,19 @@ def _matched_pairs(months: list, got: dict, cpi: pd.Series) -> tuple[list, list]
     """The same people one year apart: all matched pairs, and those in the same situation
     with pay both years (with the CPI change over that year)."""
     pairs, grow = [], []
-    for m in months:
-        prev = m - 12
-        if prev not in got:
+    for month in months:
+        year_before = month - 12
+        if year_before not in got:
             continue
-        a, b = got[prev], got[m]
+        before, after = got[year_before], got[month]
         k = ["HRHHID", "HRHHID2", "PULINENO"]
-        x = a[a["HRMIS"].between(1, 4)].merge(
-            b[b["HRMIS"].between(5, 8)], on=k, suffixes=("0", "1")
+        x = before[before["HRMIS"].between(1, 4)].merge(
+            after[after["HRMIS"].between(5, 8)], on=k, suffixes=("0", "1")
         )
         ok = (x["PESEX0"] == x["PESEX1"]) & (x["PRTAGE1"] - x["PRTAGE0"]).between(0, 2)
         x = x[ok]
         pairs.append(x)
-        g = x[
+        matched = x[
             (x["HRMIS0"] == 4)
             & (x["HRMIS1"] == 8)
             & (x["PRERELG0"] == 1)
@@ -963,9 +1069,9 @@ def _matched_pairs(months: list, got: dict, cpi: pd.Series) -> tuple[list, list]
             & x["state0"].isin(CAREER_STATES[:3])
             & (x["state1"] == x["state0"])
         ]
-        if prev in cpi.index and m in cpi.index:
-            g = g.assign(cpi_g=float(cpi[m] / cpi[prev] - 1))
-            grow.append(g)
+        if year_before in cpi.index and month in cpi.index:
+            matched = matched.assign(cpi_g=float(cpi[month] / cpi[year_before] - 1))
+            grow.append(matched)
     return pairs, grow
 
 
@@ -973,60 +1079,73 @@ def _career_moves(add, win, tag, pairs: list) -> None:
     """Year-on-year moves between situations, by age group and degree."""
     x = pd.concat(pairs, ignore_index=True)
     x = x[x["state0"].isin(CAREER_STATES) & x["state1"].isin(CAREER_STATES)]
-    for grp, (lo, hi) in CAREER_GROUPS.items():
-        for ek in CAREER_EDU:
-            sub = x[x["PRTAGE0"].between(lo, hi) & _edu_mask(x["edu0"], ek)]
-            for s0 in CAREER_STATES:
-                o = sub[sub["state0"] == s0]
-                if len(o) < 40:
+    for group, (youngest, oldest) in CAREER_GROUPS.items():
+        for education_key in CAREER_EDUCATION:
+            members = x[
+                x["PRTAGE0"].between(youngest, oldest) & _education_mask(x["edu0"], education_key)
+            ]
+            for state_from in CAREER_STATES:
+                from_rows = members[members["state0"] == state_from]
+                if len(from_rows) < 40:
                     continue
-                tot = o["PWCMPWGT0"].sum()
-                for s1 in CAREER_STATES:
+                total = from_rows["PWCMPWGT0"].sum()
+                for state_to in CAREER_STATES:
                     add(
                         win,
-                        tag(f"trans|{s0}>{s1}"),
-                        grp,
-                        ek,
-                        float(o.loc[o["state1"] == s1, "PWCMPWGT0"].sum() / tot),
-                        len(o),
+                        tag(f"trans|{state_from}>{state_to}"),
+                        group,
+                        education_key,
+                        float(
+                            from_rows.loc[from_rows["state1"] == state_to, "PWCMPWGT0"].sum()
+                            / total
+                        ),
+                        len(from_rows),
                         "share of those in the first situation who are in "
                         "the second a year later (matched CPS households)",
                     )
 
 
-def _pay_growth(f: CachedFetcher, add, win, grow: list, months: list) -> None:
+def _pay_growth(fetcher: CachedFetcher, add, win, grow: list, months: list) -> None:
     """Inflation, economy-wide wage growth and the same workers' pay growth over a year."""
-    g = pd.concat(grow, ignore_index=True)
-    g["lg"] = np.log(g["PTERNWA1"] / g["PTERNWA0"])
-    g = g[g["lg"].abs() < 1.5]  # coding errors (e.g. weekly vs annual)
-    infl = float(np.log(1 + g["cpi_g"]).mean())
+    growth_rows = pd.concat(grow, ignore_index=True)
+    growth_rows["lg"] = np.log(growth_rows["PTERNWA1"] / growth_rows["PTERNWA0"])
+    growth_rows = growth_rows[
+        growth_rows["lg"].abs() < 1.5
+    ]  # coding errors (e.g. weekly vs annual)
+    inflation = float(np.log(1 + growth_rows["cpi_g"]).mean())
     add(
         win,
         "cpi_yoy",
         "total",
         "all",
-        100 * (np.exp(infl) - 1),
-        len(g),
+        100 * (np.exp(inflation) - 1),
+        len(growth_rows),
         "CPI-U change over the matched years",
     )
-    ahe = fred(f, "CES0500000003")
-    ahe = ahe.assign(per=pd.PeriodIndex(ahe["date"].str[:7], freq="M")).set_index("per")["value"]
-    yo = [ahe[m] / ahe[m - 12] - 1 for m in months if m in ahe.index and (m - 12) in ahe.index]
-    if yo:
+    average_hourly_earnings = fred(fetcher, "CES0500000003")
+    average_hourly_earnings = average_hourly_earnings.assign(
+        per=pd.PeriodIndex(average_hourly_earnings["date"].str[:7], freq="M")
+    ).set_index("per")["value"]
+    yearly_growth = [
+        average_hourly_earnings[month] / average_hourly_earnings[month - 12] - 1
+        for month in months
+        if month in average_hourly_earnings.index and (month - 12) in average_hourly_earnings.index
+    ]
+    if yearly_growth:
         add(
             win,
             "agg_wage_yoy",
             "total",
             "all",
-            100 * float(np.mean(yo)),
-            len(yo),
+            100 * float(np.mean(yearly_growth)),
+            len(yearly_growth),
             "average hourly earnings, all private employees (BLS CES), change over a year",
         )
-    for grp, (lo, hi) in list(CAREER_GROUPS.items()) + [
+    for group, (youngest, oldest) in list(CAREER_GROUPS.items()) + [
         ("25-54", (25, 54)),
         ("16-64", (16, 64)),
     ]:
-        for ek in (
+        for education_key in (
             "all",
             "degree",
             "no_degree",
@@ -1034,21 +1153,24 @@ def _pay_growth(f: CachedFetcher, add, win, grow: list, months: list) -> None:
             "bachelor",
             "master_plus",
         ):
-            sub = g[g["PRTAGE0"].between(lo, hi) & _edu_mask(g["edu0"], ek)]
-            if len(sub) < 60:
+            members = growth_rows[
+                growth_rows["PRTAGE0"].between(youngest, oldest)
+                & _education_mask(growth_rows["edu0"], education_key)
+            ]
+            if len(members) < 60:
                 continue
-            med = _wq(sub["lg"], sub["PWORWGT0"], (50,))[0]
+            median = _weighted_quantiles(members["lg"], members["PWORWGT0"], (50,))[0]
             add(
                 win,
                 "pay_growth_median",
-                grp,
-                ek,
-                100 * (np.exp(med) - 1),
-                len(sub),
+                group,
+                education_key,
+                100 * (np.exp(median) - 1),
+                len(members),
                 "median change in the same worker's usual weekly pay over "
                 "a year, nominal, workers in the same situation both years (moves "
                 "between situations are modelled separately)",
             )
 
 
-PC_ELF = "% of extended labour force"
+PERCENT_EXTENDED_LABOUR_FORCE = "% of extended labour force"

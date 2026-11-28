@@ -23,8 +23,13 @@ CSV = b"observation_date,JTSJOR\n2024-01-01,5.4\n2024-02-01,.\n2024-03-01,5.2\n"
 API = json.dumps(
     {
         "observations": [
-            {"realtime_start": "2026-01-01", "realtime_end": "2026-01-01", "date": d, "value": v}
-            for d, v in [("2024-01-01", "5.4"), ("2024-02-01", "."), ("2024-03-01", "5.2")]
+            {
+                "realtime_start": "2026-01-01",
+                "realtime_end": "2026-01-01",
+                "date": date,
+                "value": value,
+            }
+            for date, value in [("2024-01-01", "5.4"), ("2024-02-01", "."), ("2024-03-01", "5.2")]
         ]
     }
 ).encode()
@@ -37,12 +42,12 @@ class FakeFetcher(CachedFetcher):
         super().__init__(tmp_path)
         self.responses, self.calls = responses, []
 
-    def get(self, url, params=None, **kw):
-        self.calls.append((url, dict(params or {}), kw))
-        r = self.responses[url]
-        if isinstance(r, Exception):
-            raise r
-        return r
+    def get(self, url, params=None, **options):
+        self.calls.append((url, dict(params or {}), options))
+        result = self.responses[url]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 def expected():
@@ -55,44 +60,44 @@ def check(df):
 
 def test_csv_endpoint_without_key(tmp_path, monkeypatch):
     monkeypatch.delenv("FRED_API_KEY", raising=False)
-    f = FakeFetcher(tmp_path, {FRED_CSV: CSV})
-    check(fred(f, "JTSJOR"))
-    ((url, params, kw),) = f.calls
+    fetcher = FakeFetcher(tmp_path, {FRED_CSV: CSV})
+    check(fred(fetcher, "JTSJOR"))
+    ((url, params, options),) = fetcher.calls
     assert params == {"id": "JTSJOR"}
     # Regression guard: FRED's edge stalled the pipeline's own UA; keep requests' default.
-    assert kw["headers"]["User-Agent"].startswith("python-requests/")
-    assert kw["timeout"] <= 30
+    assert options["headers"]["User-Agent"].startswith("python-requests/")
+    assert options["timeout"] <= 30
 
 
 def test_api_with_key(tmp_path, monkeypatch):
     monkeypatch.setenv("FRED_API_KEY", "abc123")
-    f = FakeFetcher(tmp_path, {FRED_API: API})
-    check(fred(f, "JTSJOR"))
-    ((url, params, _),) = f.calls
+    fetcher = FakeFetcher(tmp_path, {FRED_API: API})
+    check(fred(fetcher, "JTSJOR"))
+    ((url, params, _),) = fetcher.calls
     assert url == FRED_API and params["api_key"] == "abc123" and params["file_type"] == "json"
 
 
 def test_api_failure_falls_back_to_csv(tmp_path, monkeypatch):
     monkeypatch.setenv("FRED_API_KEY", "abc123")
-    f = FakeFetcher(tmp_path, {FRED_API: FetchError("timeout"), FRED_CSV: CSV})
-    check(fred(f, "JTSJOR"))
-    assert [c[0] for c in f.calls] == [FRED_API, FRED_CSV]
+    fetcher = FakeFetcher(tmp_path, {FRED_API: FetchError("timeout"), FRED_CSV: CSV})
+    check(fred(fetcher, "JTSJOR"))
+    assert [call[0] for call in fetcher.calls] == [FRED_API, FRED_CSV]
 
 
 def test_rejected_key_disables_api_for_the_run(tmp_path, monkeypatch):
     monkeypatch.setenv("FRED_API_KEY", "bad")
-    err = FetchError("HTTP 400: Bad Request.  The value for variable api_key is not registered.")
-    f = FakeFetcher(tmp_path, {FRED_API: err, FRED_CSV: CSV})
-    fred(f, "A")
-    fred(f, "B")
-    assert [c[0] for c in f.calls] == [FRED_API, FRED_CSV, FRED_CSV]
+    error = FetchError("HTTP 400: Bad Request.  The value for variable api_key is not registered.")
+    fetcher = FakeFetcher(tmp_path, {FRED_API: error, FRED_CSV: CSV})
+    fred(fetcher, "A")
+    fred(fetcher, "B")
+    assert [call[0] for call in fetcher.calls] == [FRED_API, FRED_CSV, FRED_CSV]
 
 
-def test_csv_not_a_csv(tmp_path, monkeypatch):
+def test_csv_endpoint_returning_html_fails(tmp_path, monkeypatch):
     monkeypatch.delenv("FRED_API_KEY", raising=False)
-    f = FakeFetcher(tmp_path, {FRED_CSV: b"<html>error</html>"})
+    fetcher = FakeFetcher(tmp_path, {FRED_CSV: b"<html>error</html>"})
     with pytest.raises(FetchError):
-        fred(f, "NOPE")
+        fred(fetcher, "NOPE")
 
 
 def test_redact():
@@ -130,10 +135,10 @@ def test_live_fred(tmp_path, monkeypatch, use_api):
         pytest.skip("FRED_API_KEY not set")
     if not use_api:
         monkeypatch.delenv("FRED_API_KEY", raising=False)
-    f = CachedFetcher(tmp_path, refresh=True)
-    df = fred(f, "LEU0252881500A")  # CPS median weekly earnings (US earnings)
+    fetcher = CachedFetcher(tmp_path, refresh=True)
+    df = fred(fetcher, "LEU0252881500A")  # CPS median weekly earnings (US earnings)
     assert len(df) > 20 and df["value"].gt(0).all()
-    assert all(r["how"] == "network" for r in f.log_rows), f.log_rows
+    assert all(row["how"] == "network" for row in fetcher.log_rows), fetcher.log_rows
 
 
 def test_unsplit_cp04_keeps_only_utilities():
@@ -156,7 +161,7 @@ def test_unsplit_cp04_keeps_only_utilities():
     ]
     split = {"CP043": [0.02, 0.04], "CP044": [0.08, 0.10], "CP045": [0.20, 0.24]}
     out = _split_unsplit_cp04(rows, split)
-    cats = {r["category"]: r["monthly_local"] for r in out}
+    cats = {row["category"]: row["monthly_local"] for row in out}
     assert "cp04_unsplit" not in cats and cats["clothing"] == 50.0
     assert cats == pytest.approx(
         {"clothing": 50.0, "home_maintenance": 30.0, "water_refuse": 90.0, "energy_home": 220.0}
