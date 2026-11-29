@@ -1,17 +1,14 @@
-# Words allowed in names (see STYLE.md 6): English words of up to five letters, the
-# glossary's abbreviations and standard programming terms. Dictionary words that read
-# as abbreviations (inc, avg, est, med, hi, lo, yr, ...) were left out on purpose.
 abaci
 aback
 abaft
 abase
 abash
 abate
+abbé
+abbés
 abbey
 abbot
 abbr
-abbé
-abbés
 abeam
 abed
 abet
@@ -305,6 +302,7 @@ arts
 artsy
 arty
 as
+# as abbreviations (inc, avg, est, med, hi, lo, yr, ...) were left out on purpose.
 ascot
 asec
 ash
@@ -655,8 +653,8 @@ blame
 bland
 blank
 blare
-blast
 blasé
+blast
 blat
 blats
 blaze
@@ -1993,6 +1991,7 @@ ebony
 ecb
 echo
 echos
+éclat
 ecru
 eddy
 edema
@@ -2025,6 +2024,7 @@ eke
 eked
 ekes
 eking
+élan
 elate
 elbow
 elder
@@ -2081,6 +2081,8 @@ envoy
 envy
 eon
 eons
+épée
+épées
 epic
 epics
 epoch
@@ -2110,6 +2112,7 @@ etch
 ether
 ethic
 ethos
+étude
 eu
 eur
 euro
@@ -2268,7 +2271,9 @@ fests
 feta
 fetal
 fetch
+fête
 feted
+fêtes
 fetid
 fetus
 feud
@@ -2595,8 +2600,6 @@ fuzz
 fuzzy
 fwd
 fx
-fête
-fêtes
 gab
 gabby
 gable
@@ -2766,6 +2769,7 @@ gloom
 glop
 glory
 gloss
+# glossary's abbreviations and standard programming terms. Dictionary words that read
 glove
 glow
 glows
@@ -3677,8 +3681,8 @@ kook
 kooks
 kooky
 kopek
-krone
 króna
+krone
 kudos
 kudzu
 label
@@ -4202,6 +4206,7 @@ megs
 meh
 meld
 melds
+mêlée
 melon
 melt
 melts
@@ -4471,7 +4476,6 @@ mynas
 myrrh
 myth
 myths
-mêlée
 naag
 nab
 nabob
@@ -4520,6 +4524,7 @@ neat
 neath
 neck
 necks
+née
 need
 needs
 needy
@@ -4650,7 +4655,6 @@ nuts
 nutty
 nylon
 nymph
-née
 oaf
 oafs
 oak
@@ -5669,14 +5673,14 @@ rot
 rote
 rotor
 rots
+roué
+roués
 rouge
 rough
 round
 rouse
 route
 routs
-roué
-roués
 rove
 roved
 rover
@@ -6435,6 +6439,7 @@ spits
 splat
 splay
 split
+spm
 spoil
 spoke
 spoof
@@ -7694,6 +7699,7 @@ woos
 woozy
 word
 words
+# Words allowed in names (see STYLE.md 6): English words of up to five letters, the
 wordy
 wore
 work
@@ -7895,8 +7901,3 @@ zoom
 zooms
 zoos
 zorch
-éclat
-élan
-épée
-épées
-étude

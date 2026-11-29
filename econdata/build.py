@@ -247,7 +247,10 @@ from econdata.sources.wellbeing import (
     depression_europe,
     depression_us,
     happiness_world_report,
-    poverty_prosperity_line,
+    poverty_canada_basket,
+    poverty_europe_deprivation,
+    poverty_uk_absolute,
+    poverty_us_supplemental,
     suicide_who,
 )
 from econdata.tidy import TIDY_COLUMNS
@@ -355,7 +358,10 @@ MODULES: dict[str, list[tuple[str, Callable]]] = {
     "uncertainty": [("WUI", uncertainty_wui), ("WGI", uncertainty_wgi)],
     "wellbeing": [
         ("World Happiness Report", happiness_world_report),
-        ("World Bank PIP poverty", poverty_prosperity_line),
+        ("US Supplemental Poverty Measure", poverty_us_supplemental),
+        ("Canada Market Basket Measure", poverty_canada_basket),
+        ("UK absolute low income", poverty_uk_absolute),
+        ("Eurostat material deprivation", poverty_europe_deprivation),
         ("WHO suicide rates", suicide_who),
         ("Eurostat EHIS depression", depression_europe),
         ("CDC BRFSS depression", depression_us),

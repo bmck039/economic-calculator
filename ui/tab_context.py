@@ -117,14 +117,16 @@ WELLBEING_CHARTS = (  # (indicator, title, axis, what it measures)
         "Gallup World Poll as in the World Happiness Report: comparable across countries.",
     ),
     (
-        "poverty_prosperity_line",
+        "poverty_cost_of_living",
         "Poverty at the cost of living",
         "% of people",
-        "People living on less than $28 a day each (the World Bank's prosperity standard, "
-        "at 2021 PPP: what money buys in each country, not exchange rates). Unlike official "
-        "rates (60% of each country's median, or the US line), it is one standard of living "
-        "for every country; years between surveys, and since the last one, are the World Bank's "
-        "estimates.",
+        "Each country's own measure of who cannot meet its cost of living, so levels are "
+        "not comparable across countries. US: the Supplemental Poverty Measure (a line "
+        "set from the cost of food, clothing, shelter and utilities, adjusted for local "
+        "rents; income after taxes, benefits, medical and childcare costs). Canada: the "
+        "Market Basket Measure. UK: absolute low income after housing costs (from 2021/22, "
+        "when the series was rebased). Europe: people who cannot afford at least 5 of 13 "
+        "necessities, such as bills on time, heating or an unexpected expense.",
     ),
     (
         "depression",

@@ -42,4 +42,6 @@ from __future__ import annotations
 #      market tenants); spending levels refitted with each country's tenure discount.
 #  17: wellbeing over time (happiness, poverty at $28/day PPP, depression, addiction
 #      deaths, suicide) in context_series.
-DATA_VERSION = "17"
+#  18: poverty by each country's own cost-of-living measure (US SPM, Canada MBM, UK
+#      absolute after housing costs, EU material deprivation) instead of $28/day PPP.
+DATA_VERSION = "18"

@@ -34,12 +34,14 @@ them with the same birth years later on.
 - **Comparison.** The same plan in up to three places, with net worth, saving, wages and
   prices over time, and 🏠 where each household buys.
 - **Wellbeing over time** (Context tab), for each place compared: happiness (World
-  Happiness Report), poverty at one cost-of-living standard ($28 a day at 2021 PPP, World
-  Bank), depression (Eurostat EHIS; US: CDC BRFSS), deaths from alcohol and drugs
-  (Eurostat; US: CDC overdose deaths) and suicide (WHO). Depression and addiction come
-  from national surveys and registers on different definitions, so compare them over
-  time within a country; no country publishes yearly addiction prevalence on a common
-  definition.
+  Happiness Report), poverty at each country's own cost of living (US: the Census
+  Supplemental Poverty Measure, computed from the CPS microdata; Canada: the Market
+  Basket Measure; UK: absolute low income after housing costs; Europe: the share who
+  cannot afford at least 5 of 13 necessities, Eurostat), depression (Eurostat EHIS; US:
+  CDC BRFSS), deaths from alcohol and drugs (Eurostat; US: CDC overdose deaths) and
+  suicide (WHO). Poverty, depression and addiction are national measures on different
+  definitions, so compare them over time within a country; no country publishes yearly
+  addiction prevalence on a common definition.
 - **Your own inflation.** A cost index of the household's own basket, with your rent or
   mortgage, next to the CPI.
 - **Shareable.** Settings are kept in your browser. "🔗 Share this plan" gives a link that

@@ -221,6 +221,7 @@ python -m tools.golden check && python -m tools.app_golden check && python -m to
 | `ses` | Eurostat Structure of Earnings Survey |
 | `shs` | Statistics Canada Survey of Household Spending |
 | `silc` | EU Statistics on Income and Living Conditions |
+| `spm` | US Census Supplemental Poverty Measure |
 | `ssc` | social security contributions |
 | `ui` | user interface |
 | `uri` | uniform resource identifier (an address in an API) |

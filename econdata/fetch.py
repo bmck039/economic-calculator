@@ -86,7 +86,7 @@ class CachedFetcher:
         headers: dict | None = None,
         validate: Callable[[bytes], bool] | None = None,
         method: str = "GET",
-        json_body: dict | None = None,
+        json_body: dict | list | None = None,
     ) -> bytes:
         """Fetch with cache. `validate(body)` must return True for the body to be
         cached; otherwise FetchError (so an HTML error page is never cached as data)."""

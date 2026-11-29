@@ -1,9 +1,11 @@
 """Wellbeing over time: happiness, poverty at a cost-of-living line, depression, addiction
 and suicide (measure "wellbeing"; one statistic each, annual).
 
-Comparable across countries: happiness (World Happiness Report), poverty (World Bank PIP
-at one line in PPP dollars, so it allows for each country's prices), suicide (WHO).
-National surveys, comparable over time within a country but not across them: depression
+Comparable across countries: happiness (World Happiness Report), suicide (WHO).
+National measures, comparable over time within a country but not across them: poverty at
+each country's own cost of living (US Supplemental Poverty Measure, Canada's Market Basket
+Measure, the UK's absolute low income after housing costs, and in Europe the share who
+cannot afford everyday necessities), depression
 (Europe: Eurostat EHIS, current depressive symptoms; US: CDC BRFSS, ever diagnosed) and
 addiction (Europe: Eurostat deaths from alcohol and drug use disorders; US: CDC drug
 overdose deaths, the main way US drug deaths are recorded).
@@ -12,18 +14,30 @@ overdose deaths, the main way US drug deaths are recorded).
 from __future__ import annotations
 
 import io
+import json
+import os
+from datetime import date
 
 import pandas as pd
 
 from econdata.clients import eurostat
 from econdata.config import COUNTRIES, EUROSTAT_TO_ISO3
 from econdata.fetch import CachedFetcher, FetchError, is_json
+from econdata.sources.cohorts import ASEC, census_table
 from econdata.tidy import frame
 
 HAPPINESS_CSV = "https://ourworldindata.org/grapher/happiness-cantril-ladder.csv"
-PIP_API = "https://api.worldbank.org/pip/v1/pip"
-PROSPERITY_LINE = 28.0  # USD a day per person, 2021 PPP: the World Bank's prosperity
-#                         standard, about the average income at the high-income threshold
+SPM_FIRST_SURVEY = 2019  # first March supplement on the Census API with SPM_POOR (2018 income)
+STATCAN_COORDINATE_API = (
+    "https://www150.statcan.gc.ca/t1/wds/rest/getDataFromCubePidCoordAndLatestNPeriods"
+)
+# StatCan 11-10-0135-01: Canada, all persons, % in low income, by Market Basket Measure base
+MARKET_BASKET_COORDINATES = {2023: "1.1.7.2.0.0.0.0.0.0", 2018: "1.1.6.2.0.0.0.0.0.0"}
+# DWP HBAI FYE 2025 summary tables (26 March 2026), table 1.3a: % of individuals in absolute
+# low income after housing costs, by the year each financial year starts (2021 = 2021/22).
+# Earlier years use a different line (the 2010/11 median) and unlinked benefit data, so they
+# are not comparable and are left out.
+UK_ABSOLUTE_AFTER_HOUSING = {2021: 20.71, 2022: 21.65, 2023: 21.00, 2024: 19.64}
 WHO_SUICIDE = "https://ghoapi.azureedge.net/api/MH_12"  # age-standardised, per 100,000
 CDC_BRFSS = "https://data.cdc.gov/resource/dttw-5yxu.json"
 CDC_MORTALITY = "https://data.cdc.gov/resource/489q-934x.json"  # VSRR quarterly estimates
@@ -68,41 +82,136 @@ def happiness_world_report(fetcher: CachedFetcher, since: int | None) -> pd.Data
     )
 
 
-def poverty_prosperity_line(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
-    """% of people living on less than PROSPERITY_LINE a day (World Bank PIP: household
-    surveys, incomes in PPP dollars, years between surveys filled by the Bank)."""
-    body = fetcher.get(
-        PIP_API,
-        {
-            "country": "all",
-            "year": "all",
-            "povline": str(PROSPERITY_LINE),
-            "fill_gaps": "true",
-            "format": "csv",
-        },
-        label="worldbank:pip:prosperity",
-        timeout=300,
+def poverty_us_supplemental(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    """% of people below the US Supplemental Poverty Measure, computed from the CPS ASEC
+    microdata (SPM_POOR, person weights). The line is the cost of food, clothing, shelter
+    and utilities, set each year from what families spend and adjusted for local rents;
+    income is after taxes and benefits, less medical, work and childcare costs."""
+    key = os.environ.get("CENSUS_API_KEY")
+    if not key:
+        raise FetchError("the Supplemental Poverty Measure needs CENSUS_API_KEY")
+    rates = []
+    for survey_year in range(max(SPM_FIRST_SURVEY, (since or 0) + 1), date.today().year + 1):
+        try:
+            people = census_table(
+                fetcher.get(
+                    ASEC.format(y=survey_year),
+                    {"get": "SPM_POOR,MARSUPWT", "key": key},
+                    label=f"census:asec:spm:{survey_year}",
+                    validate=is_json,
+                    timeout=300,
+                )
+            )
+        except FetchError as e:
+            if any(marker in str(e) for marker in ("HTTP 404", "HTTP 204", "unexpected response")):
+                break  # this year's supplement is not out yet
+            raise
+        weights = people["MARSUPWT"]
+        rate_pct = 100 * weights[people["SPM_POOR"] == 1].sum() / weights.sum()
+        rates.append({"iso3": "USA", "period": survey_year - 1, "value": rate_pct})
+    if not rates:
+        raise FetchError("CPS ASEC: no Supplemental Poverty Measure years")
+    return _rows(
+        "poverty_cost_of_living",
+        "% of people",
+        "US Census Bureau, CPS ASEC (Supplemental Poverty Measure)",
+        pd.DataFrame(rates),
+        "Supplemental Poverty Measure: below the cost of food, clothing, shelter and "
+        "utilities, adjusted for local rents; income after taxes, benefits and necessary "
+        "costs",
     )
-    table = pd.read_csv(io.BytesIO(body))
-    table = table[table["country_code"].isin(COUNTRIES) & (table["reporting_level"] == "national")]
-    table = table.rename(columns={"country_code": "iso3", "reporting_year": "period"})
-    table["value"] = table["headcount"] * 100
+
+
+def poverty_canada_basket(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    """% of people below Canada's Market Basket Measure, Canada's official poverty line:
+    the cost of a basket of food, clothing, shelter, transport and other needs in each
+    region (StatCan 11-10-0135-01). The 2023-base basket starts in 2020; earlier years are
+    the 2018-base series scaled by the ratio of the two over the years both cover."""
+    series = {}
+    for base, coordinate in MARKET_BASKET_COORDINATES.items():
+        body = fetcher.get(
+            STATCAN_COORDINATE_API,
+            label=f"statcan:mbm:{base}",
+            method="POST",
+            json_body=[{"productId": 11100135, "coordinate": coordinate, "latestN": 40}],
+            validate=is_json,
+        )
+        points = json.loads(body)[0]["object"]["vectorDataPoint"]
+        series[base] = pd.Series(
+            {
+                int(point["refPer"][:4]): point["value"]
+                for point in points
+                if point["value"] is not None
+            },
+            dtype=float,
+        )
+    newer, older = series[2023], series[2018]
+    overlap = newer.index.intersection(older.index)
+    scaled_older = older[older.index < newer.index.min()] * (
+        newer[overlap].mean() / older[overlap].mean() if len(overlap) else 1.0
+    )
+    rates = pd.concat([scaled_older, newer]).sort_index()
+    table = pd.DataFrame({"iso3": "CAN", "period": rates.index, "value": rates.values})
     if since:
         table = table[table["period"] >= since]
     return _rows(
-        "poverty_prosperity_line",
+        "poverty_cost_of_living",
         "% of people",
-        "World Bank PIP",
+        "Statistics Canada 11-10-0135-01 (Market Basket Measure)",
+        table,
+        "Market Basket Measure: below the cost of a basket of food, clothing, shelter, "
+        "transport and other needs where people live",
+    )
+
+
+def poverty_uk_absolute(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    """% of people in absolute low income after housing costs (DWP HBAI, table 1.3a): below
+    60% of the 2024/25 median, held fixed in what it buys, after rent and mortgage interest.
+    DWP publishes it once a year as a spreadsheet, so the values are kept here."""
+    table = pd.DataFrame(
+        {
+            "iso3": "GBR",
+            "period": list(UK_ABSOLUTE_AFTER_HOUSING),
+            "value": list(UK_ABSOLUTE_AFTER_HOUSING.values()),
+        }
+    )
+    if since:
+        table = table[table["period"] >= since]
+    return _rows(
+        "poverty_cost_of_living",
+        "% of people",
+        "DWP Households Below Average Income, table 1.3a",
+        table,
+        "absolute low income after housing costs: below a fixed real line (60% of the "
+        "2024/25 median), after rent and mortgage interest",
+    )
+
+
+def poverty_europe_deprivation(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    """% of people who cannot afford at least 5 of 13 everyday necessities (rent and bills
+    on time, heating, an unexpected expense, a proper meal every other day, ...): Eurostat's
+    material and social deprivation rate (EU-SILC, ilc_mdsd07). It is measured at each
+    country's own prices, so it rises when the cost of living outruns incomes."""
+    table = eurostat(
+        fetcher,
+        "ilc_mdsd07",
+        {"unit": ["PC"], "age": ["TOTAL"], "sex": ["T"]},
+        since=since,
+    )
+    table["iso3"] = table["geo"].map(EUROSTAT_TO_ISO3)
+    table = table[table["iso3"] != "GBR"]  # the UK has its own measure, and none here since 2018
+    table = table.dropna(subset=["iso3", "value"]).rename(columns={"time": "period"})
+    return _rows(
+        "poverty_cost_of_living",
+        "% of people",
+        "Eurostat EU-SILC (ilc_mdsd07)",
         table[["iso3", "period", "value"]],
-        f"below ${PROSPERITY_LINE:.0f} a day per person (2021 PPP, so prices differ by "
-        "country); incomes after taxes and transfers in most rich countries",
+        "material and social deprivation: cannot afford at least 5 of 13 necessities",
     )
 
 
 def suicide_who(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Age-standardised suicide deaths per 100,000, both sexes (WHO Global Health Estimates)."""
-    import json
-
     document = json.loads(
         fetcher.get(
             WHO_SUICIDE,
@@ -148,8 +257,6 @@ def depression_europe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame
 
 def depression_us(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """% of adults ever told they have a form of depression (CDC BRFSS, median of states)."""
-    import json
-
     document = json.loads(
         fetcher.get(
             CDC_BRFSS,
@@ -207,8 +314,6 @@ def addiction_deaths_europe(fetcher: CachedFetcher, since: int | None) -> pd.Dat
 def addiction_deaths_us(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """Drug overdose deaths per 100,000, age-adjusted (CDC NCHS 1999-2018, NCHS Data Brief
     491 for 2019-2022, then the VSRR 12-month estimates at each fourth quarter)."""
-    import json
-
     history = pd.DataFrame(
         json.loads(
             fetcher.get(
