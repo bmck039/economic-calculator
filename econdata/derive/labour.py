@@ -651,4 +651,247 @@ def derive_labour_market(long: pd.DataFrame, context: DeriveContext) -> pd.DataF
                             else "B",
                         }
                     )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows + _job_finding_cells(long))
+
+
+# Eurostat publishes job finding for ages 15-24, 25-54 and 55-74 only: the band each of
+# the app's bands takes it from
+JOB_FINDING_EUROSTAT_BAND = {
+    "20-24": "15-24",
+    "25-29": "25-54",
+    "30-34": "25-54",
+    "25-64": "25-54",
+}
+
+
+def _job_finding_cells(long: pd.DataFrame) -> list[dict]:
+    """labour_market rows for indicator 'job_finding': the share of the unemployed in work
+    three months later. US: by the app's age bands and degree (matched CPS households).
+    Europe: Eurostat's nearest age band, all degrees (flagged estimated, as a proxy);
+    Liechtenstein uses Switzerland's."""
+    if "measure" not in long:  # a table of job-market series only
+        return []
+    rows = long[long["measure"] == "job_finding"].dropna(subset=["year", "value"])
+    cells = []
+    for iso3 in COUNTRIES:
+        source_iso3 = "CHE" if iso3 == "LIE" else iso3
+        country_rows = rows[rows["iso3"] == source_iso3]
+        for row in country_rows.itertuples(index=False):
+            if source_iso3 == "USA":
+                if row.age_band not in LABOUR_BANDS:
+                    continue
+                bands = [(row.age_band, bool(row.estimated), str(row.method))]
+                education = str(row.category)
+            else:
+                bands = [
+                    (band, True, f"Eurostat ages {source_band}, all degrees")
+                    for band, source_band in JOB_FINDING_EUROSTAT_BAND.items()
+                    if source_band == row.age_band
+                ]
+                education = "all"
+                if source_iso3 != iso3:
+                    bands = [
+                        (band, True, note + f"; proxy: {source_iso3} data")
+                        for band, _, note in bands
+                    ]
+            for band, estimated, note in bands:
+                cells.append(
+                    {
+                        "iso3": iso3,
+                        "indicator": "job_finding",
+                        "age_band": band,
+                        "education": education,
+                        "year": int(row.year),
+                        "value": round(float(row.value), 2),
+                        "unit": str(row.unit),
+                        "source": str(row.source),
+                        "method": note,
+                        "estimated": estimated,
+                        "quality": "B" if estimated else "A",
+                    }
+                )
+    return cells + _job_finding_degree_gaps(cells)
+
+
+def _job_finding_degree_gaps(cells: list[dict]) -> list[dict]:
+    """US cells for a degree level whose sample was too small that year: all graduates'
+    rate (flagged estimated), as for unemployment."""
+    us_cells = {
+        (cell["year"], cell["age_band"], cell["education"]): cell
+        for cell in cells
+        if cell["iso3"] == "USA"
+    }
+    gaps = []
+    for (year, band, education), cell in us_cells.items():
+        if education != "tertiary":
+            continue
+        for level in TERTIARY_LEVELS:
+            if (year, band, level) not in us_cells:
+                gaps.append(
+                    cell
+                    | {
+                        "education": level,
+                        "estimated": True,
+                        "quality": "B",
+                        "method": cell["method"] + f"; all graduates (too few with a "
+                        f"{level.replace('_', ' ')} degree in the sample)",
+                    }
+                )
+    return gaps
+
+
+# ---------- Open jobs against the people who want one ---------------------------------
+TIGHTNESS_SOURCE = {
+    "europe": "Eurostat JVS (vacancies) + Eurostat LFS slack (people)",
+    "USA": "BLS JOLTS (openings) + OECD IALFS and BLS CPS (people)",
+    "CAN": "StatCan JVWS (vacancies) + OECD IALFS and StatCan LFS R4/R6 (people)",
+    "GBR": "ONS Vacancy Survey + OECD IALFS and ONS discouraged workers (people)",
+}
+
+
+def _yearly_values(rows: pd.DataFrame, **match: str) -> dict[int, tuple[float, bool]]:
+    """year -> (value, estimated) for the rows matching every column = value given."""
+    for column, wanted in match.items():
+        rows = rows[rows[column].astype(str) == wanted]
+    rows = rows.dropna(subset=["year", "value"])
+    return {
+        int(row.year): (float(row.value), bool(row.estimated))
+        for row in rows.itertuples(index=False)
+    }
+
+
+def _people_europe(context: DeriveContext, iso3: str) -> dict[int, tuple[dict, bool]]:
+    """year -> ({employed, unemployed, potential}, estimated), thousands, ages 15-74, from
+    Eurostat's slack table. Employed = extended labour force (unemployed count / unemployed
+    %) less the unemployed and both potential groups. 'potential' is the available but not
+    seeking: people seeking work who cannot start (mostly students) are left out, as in the
+    functional unemployment rate."""
+    slack = context.measure_for("labour_slack", iso3)
+    slack = slack[(slack["series"] == "lfsi_sla_a") & (slack["age_band"] == "15-74")]
+    thousands = {
+        status: _yearly_values(slack, statistic=status, unit="thousand persons")
+        for status in ("une", "seek_navl", "nseek_avl")
+    }
+    unemployed_pct = _yearly_values(slack, statistic="une", unit=PERCENT_EXTENDED_LABOUR_FORCE)
+    out = {}
+    for year, (unemployed, estimated) in thousands["une"].items():
+        if year not in unemployed_pct or not unemployed_pct[year][0]:
+            continue
+        extended_labour_force = unemployed / unemployed_pct[year][0] * 100
+        seeking_not_available = thousands["seek_navl"].get(year, (0.0, False))[0]
+        available_not_seeking = thousands["nseek_avl"].get(year, (0.0, False))[0]
+        out[year] = (
+            {
+                "employed": extended_labour_force
+                - unemployed
+                - seeking_not_available
+                - available_not_seeking,
+                "unemployed": unemployed,
+                "potential": available_not_seeking,
+            },
+            estimated,
+        )
+    return out
+
+
+def _people_north_america_uk(context: DeriveContext, iso3: str) -> dict[int, tuple[dict, bool]]:
+    """year -> ({employed, unemployed, potential}, estimated), thousands, ages 15+ (OECD).
+    Potential: US marginally attached (BLS); Canada: people counted in StatCan's broadest
+    rate R6 and not in the official R4 (discouraged searchers and the waiting group),
+    LF x (R6 - R4) / (1 - R6); UK: discouraged workers (ONS), a narrower group."""
+    counts = context.measure_for("labour_force_count", iso3)
+    employed = _yearly_values(counts, statistic="emp")
+    unemployed = _yearly_values(counts, statistic="une")
+    if iso3 == "USA":
+        potential_by_year = {
+            year: value
+            for year, (value, _) in _yearly_values(
+                counts, statistic="potential_labour_force"
+            ).items()
+        }
+    else:
+        slack = context.measure_for("labour_slack", iso3)
+        potential_by_year = {}
+        for year in employed.keys() & unemployed.keys():
+            labour_force = employed[year][0] + unemployed[year][0]
+            if iso3 == "CAN":
+                official = _yearly_values(slack, statistic="r4", age_band="15+").get(year)
+                broadest = _yearly_values(slack, statistic="r6", age_band="15+").get(year)
+                if official and broadest:
+                    potential_by_year[year] = (
+                        labour_force * (broadest[0] - official[0]) / (100 - broadest[0])
+                    )
+            else:
+                discouraged = _yearly_values(slack, statistic="discouraged").get(year)
+                if discouraged:
+                    potential_by_year[year] = (
+                        labour_force * discouraged[0] / (100 - discouraged[0])
+                    )
+    return {
+        year: (
+            {
+                "employed": employed[year][0],
+                "unemployed": unemployed[year][0],
+                "potential": potential_by_year[year],
+            },
+            employed[year][1] or unemployed[year][1],
+        )
+        for year in employed.keys() & unemployed.keys() & potential_by_year.keys()
+    }
+
+
+def job_market_tightness(context: DeriveContext) -> pd.DataFrame:
+    """Two context series per country and year:
+
+    * open_jobs_per_unemployed: job vacancies / unemployed people (the 'V/U' ratio economists
+      use for how tight a job market is; above 1, more openings than people looking).
+    * jobs_per_100_wanting_work: (filled jobs + open jobs) per 100 people who have or want
+      a job (the employed + the unemployed + people who want work and could start but are
+      not searching). Below 100, there are not enough jobs to go round even if every
+      opening were filled.
+
+    Counts by people (an employed person holds one job, a second job is not counted)."""
+    vacancies = context.measure("job_vacancies")
+    out = []
+    for iso3 in COUNTRIES:
+        vacancies_by_year = _yearly_values(vacancies[vacancies["iso3"] == iso3])
+        if not vacancies_by_year:
+            continue
+        is_eurostat = iso3 not in ("USA", "CAN", "GBR")
+        people_by_year = (
+            _people_europe(context, iso3)
+            if is_eurostat
+            else _people_north_america_uk(context, iso3)
+        )
+        for year, (open_jobs, vacancies_estimated) in vacancies_by_year.items():
+            if year not in people_by_year:
+                continue
+            people, people_estimated = people_by_year[year]
+            if people["unemployed"] <= 0:
+                continue
+            common = {
+                "iso3": iso3,
+                "year": year,
+                "estimated": vacancies_estimated or people_estimated,
+                "source": TIGHTNESS_SOURCE["europe" if is_eurostat else iso3],
+                "n": 1,
+            }
+            out.append(
+                common
+                | {
+                    "indicator": "open_jobs_per_unemployed",
+                    "value": open_jobs / people["unemployed"],
+                    "unit": "open jobs per unemployed person",
+                }
+            )
+            out.append(
+                common
+                | {
+                    "indicator": "jobs_per_100_wanting_work",
+                    "value": 100
+                    * (people["employed"] + open_jobs)
+                    / (people["employed"] + people["unemployed"] + people["potential"]),
+                    "unit": "jobs per 100 people who have or want one",
+                }
+            )
+    return pd.DataFrame(out)

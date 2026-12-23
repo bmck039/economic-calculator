@@ -28,7 +28,11 @@ MOBILITY / RAISES
   income_transitions       Eurostat EU-SILC year-to-year moves between pay deciles;
                            StatCan one-year income mobility.
   (derived) age-earnings profiles and pseudo-cohort growth from SES waves.
-JOB MARKET                 unemployment by age, job vacancy rate (as v1).
+JOB MARKET                 unemployment by age, job vacancy rate and counts, employed
+                           and unemployed counts, job finding (unemployed -> employed
+                           in 3 months) by age (and degree, US).
+PUBLIC FINANCE             government gross and net debt, balances, revenue, growth (IMF
+                           Fiscal Monitor / WEO, with projections).
 SAVING                     household saving rate (net OECD; gross Eurostat).
 COST OF LIVING (raw costs, couple household, towns & suburbs where possible)
   household_spending       Household budget surveys by category: Eurostat HBS (couple
@@ -66,7 +70,11 @@ Outputs (in --out, default ./econ_data)
                            currency and international $ (latest prices).
   life_events.csv          Wedding, per-child costs, house purchase (price, down payment,
                            transfer tax, mortgage payment), emergency measures.
-  real_wage_history.csv    Wages/incomes deflated to latest-year prices, indexed, CAGR.
+  real_wage_history.csv    Wages/incomes deflated to latest-year prices, indexed, CAGR;
+                           by the CPI and by the cost of living (below).
+  cost_of_living.csv       A cost-of-living index: costs households cannot squeeze
+                           (housing, utilities, health, insurance) at what they spend
+                           per person on them, everything else at its price index.
   mobility_summary.csv     Age-earnings profiles, pseudo-cohort growth, raise metrics.
   expat_tax.csv            Local vs US tax rates for the model couple + US rules.
   country_snapshot.csv     One row per country with the headline numbers.
@@ -113,6 +121,7 @@ from econdata.derive.budget import (
     derive_price_outlook,
 )
 from econdata.derive.context import DeriveContext
+from econdata.derive.cost_of_living import derive_cost_of_living
 from econdata.derive.earnings import (
     derive_earnings_ppp,
     derive_earnings_profile,
@@ -160,7 +169,23 @@ from econdata.sources.cohorts import (
     vacancies_uk,
     vacancies_us,
 )
+from econdata.sources.consumption import (
+    health_spending_us_ce,
+    household_consumption_eurostat,
+    household_consumption_oecd,
+    population_imf,
+)
 from econdata.sources.energy_health import energy_prices_eu, health_worldbank
+from econdata.sources.hiring import (
+    job_finding_europe,
+    job_finding_us_cps,
+    labour_force_counts_oecd,
+    marginally_attached_us,
+    vacancy_counts_canada,
+    vacancy_counts_europe,
+    vacancy_counts_uk,
+    vacancy_counts_us,
+)
 from econdata.sources.history import history_europe, history_us
 from econdata.sources.housing import (
     house_price_index_eu,
@@ -228,6 +253,7 @@ from econdata.sources.life import (
     university_cost_oecd,
 )
 from econdata.sources.prices import price_levels_eurostat, price_levels_worldbank
+from econdata.sources.public_finance import public_finance_imf
 from econdata.sources.saving import household_assets_typical_ecb, saving_eurostat, saving_oecd
 from econdata.sources.spending import (
     hicp_eurostat,
@@ -307,6 +333,14 @@ MODULES: dict[str, list[tuple[str, Callable]]] = {
         ("JOLTS", vacancies_us),
         ("StatCan JVWS", vacancies_canada),
         ("ONS vacancies", vacancies_uk),
+        ("Eurostat JVS counts", vacancy_counts_europe),
+        ("JOLTS openings", vacancy_counts_us),
+        ("StatCan JVWS counts", vacancy_counts_canada),
+        ("ONS vacancy counts", vacancy_counts_uk),
+        ("OECD employed and unemployed", labour_force_counts_oecd),
+        ("BLS marginally attached", marginally_attached_us),
+        ("Eurostat job finding", job_finding_europe),
+        ("CPS job finding (US)", job_finding_us_cps),
     ],
     "saving": [("OECD saving", saving_oecd), ("Eurostat saving", saving_eurostat)],
     "cost_of_living": [
@@ -318,6 +352,10 @@ MODULES: dict[str, list[tuple[str, Callable]]] = {
         ("BLS CE", spending_us_ce),
         ("StatCan SHS", spending_canada_shs),
         ("ONS Family Spending", spending_uk_family),
+        ("OECD household consumption", household_consumption_oecd),
+        ("Eurostat household consumption", household_consumption_eurostat),
+        ("IMF population", population_imf),
+        ("BLS CE health (US)", health_spending_us_ce),
         ("StatCan MBM", spending_canada_mbm),
         ("EU-SILC housing costs", housing_costs_silc),
         ("Eurostat HPI", house_price_index_eu),
@@ -356,6 +394,7 @@ MODULES: dict[str, list[tuple[str, Callable]]] = {
         ("EU-SILC emergencies", emergency_eu),
     ],
     "uncertainty": [("WUI", uncertainty_wui), ("WGI", uncertainty_wgi)],
+    "public_finance": [("IMF public finances", public_finance_imf)],
     "wellbeing": [
         ("World Happiness Report", happiness_world_report),
         ("US Supplemental Poverty Measure", poverty_us_supplemental),
@@ -610,6 +649,7 @@ def derive_tables(
     steps = [
         ("earnings_ppp", lambda: derive_earnings_ppp(long, context)),
         ("real_wage_history", lambda: derive_real_wages(long, context)),
+        ("cost_of_living", lambda: derive_cost_of_living(long, context)),
         ("couple_budget", lambda: derive_couple_budget(long, context)),
         ("life_events", lambda: derive_life_events(long, context, home_size_square_metres)),
         ("mobility_summary", lambda: derive_mobility(long, context)),

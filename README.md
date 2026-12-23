@@ -42,6 +42,21 @@ them with the same birth years later on.
   suicide (WHO). Poverty, depression and addiction are national measures on different
   definitions, so compare them over time within a country; no country publishes yearly
   addiction prevalence on a common definition.
+- **Government debt** (Context tab): gross and net debt, interest as a share of
+  government revenue, and the fiscal gap (the yearly budget change that would stop debt
+  growing faster than the economy), with the IMF's projections dashed (IMF Fiscal Monitor
+  and World Economic Outlook).
+- **Jobs and the people who want them** (Context tab): open jobs per unemployed person;
+  all jobs, filled and open, per 100 people who have or want one; and the share of
+  unemployed people at the partner's age (and, in the US, degree) who are in work three
+  months later. No statistical office counts openings by career level, so the career
+  stage shows on the seekers' side, in how quickly they are hired (US: matched CPS
+  households; Europe: Eurostat labour-market transitions).
+- **Real wages against the cost of living.** Average wages deflated by the CPI and by a
+  cost-of-living index that counts what households cannot squeeze (housing, utilities,
+  health, insurance) at what they spend per person on it, quality upgrades they are pushed
+  into included, and everything else at its price index (national accounts; US health care
+  from the Consumer Expenditure Survey).
 - **Your own inflation.** A cost index of the household's own basket, with your rent or
   mortgage, next to the CPI.
 - **Shareable.** Settings are kept in your browser. "🔗 Share this plan" gives a link that
@@ -727,7 +742,7 @@ rebuild.
 | `econdata/build.py` | The builder's command line: every source, the derived tables, writing, the summary |
 | `econdata/fetch.py`, `clients.py`, `tidy.py` | HTTP with a disk cache and retries; clients for Eurostat, OECD, FRED, World Bank and StatCan; the tidy row layout |
 | `econdata/config.py`, `version.py`, `references.py` | Countries, currencies and comparability notes; `DATA_VERSION`; hand-curated reference values |
-| `econdata/sources/` | One function per source, grouped by topic (income, labour, cohorts, history, saving, prices, spending, housing, energy and health, life events, uncertainty, wellbeing) |
+| `econdata/sources/` | One function per source, grouped by topic (income, labour, cohorts, history, saving, prices, spending, housing, energy and health, life events, uncertainty, wellbeing, public finance, hiring, consumption) |
 | `econdata/derive/` | The derived tables, grouped by topic (earnings, budget, life events, tax, labour, wealth, macro, history, snapshot) |
 | `econsim/model.py` | `Sourced` (value + provenance), `CountryData`, `Plan` |
 | `econsim/data.py`, `params.py`, `params/*.csv` | Builds `CountryData` from the tables and the curated parameters (+ US state) |

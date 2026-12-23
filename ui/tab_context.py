@@ -91,6 +91,7 @@ def render(choices) -> None:
             "That is why this section uses ages 20-24 / 25-29 / 30-34 and the partner's "
             "degree: it compares people like you rather than all teenagers."
         )
+    _jobs_and_seekers(choices, places_iso3, age1, degree1)
 
     _real_wages(choices, places_iso3)
     left, right = st.columns(2)
@@ -105,6 +106,7 @@ def render(choices) -> None:
         ]
     ):
         _context_chart(choices, places_iso3, indicator, title, ytitle, (left, right)[k % 2])
+    _government_debt(choices, places_iso3)
     _wellbeing(choices, places_iso3)
 
 
@@ -241,18 +243,24 @@ def _labour_chart(
     dashed=None,
     column=None,
     dashed_name="headline",
+    any_degree_fallback=False,
 ):
     """One labour-market indicator over time, for each place (dashed: a second indicator,
-    dotted)."""
+    dotted). any_degree_fallback: a place with no figures for this degree shows all
+    degrees together, marked in its name."""
     store, names = choices.store, choices.names
     band, figure, sources = age_band(age), go.Figure(), set()
     for i, iso3 in enumerate(places_iso3):
         for indicator_now, dash in [(indicator, None)] + ([(dashed, "dot")] if dashed else []):
             history = store.labour_history(iso3, indicator_now, band, degree)
+            label = ""
+            if history.empty and any_degree_fallback and degree != "all":
+                history = store.labour_history(iso3, indicator_now, band, "all")
+                label = " (all degrees)"
             if history.empty:
                 continue
             sources.add(str(history["source"].iloc[-1]))
-            name = names[iso3] + ("" if dash is None else f" ({dashed_name})")
+            name = names[iso3] + label + ("" if dash is None else f" ({dashed_name})")
             figure.add_scatter(
                 x=history["year"],
                 y=history["value"],
@@ -300,37 +308,212 @@ def _context_chart(choices, places_iso3, indicator, title, ytitle, column=None):
 
 
 def _real_wages(choices, places_iso3) -> None:
-    """Real average wages, indexed (wage stagnation)."""
+    """Real average wages, indexed: deflated by the cost of living (solid) and by the CPI
+    (dotted), both from the first year the cost-of-living index covers."""
     store, names = choices.store, choices.names
+    wages = store.real_wage_history
     figure = go.Figure()
     sources = set()
+    has_cost_of_living = "index_cost_of_living_first_year_100" in wages
     for i, iso3 in enumerate(places_iso3):
-        rows = store.real_wage_history[
-            (store.real_wage_history["iso3"] == iso3)
-            & (store.real_wage_history["measure"] == "avg_wage")
-            & (store.real_wage_history["source"] == "OECD average wages")
+        rows = wages[
+            (wages["iso3"] == iso3)
+            & (wages["measure"] == "avg_wage")
+            & (wages["source"] == "OECD average wages")
         ]
         if rows.empty:
-            rows = store.real_wage_history[
-                (store.real_wage_history["iso3"] == iso3)
-                & (store.real_wage_history["measure"] == "avg_wage")
-            ]
+            rows = wages[(wages["iso3"] == iso3) & (wages["measure"] == "avg_wage")]
         if rows.empty:
             continue
         rows = rows[rows["unit_nominal"] == rows["unit_nominal"].iloc[0]].sort_values("year")
         sources.add(str(rows["source"].iloc[0]))
-        figure.add_scatter(
-            x=rows["year"],
-            y=rows["index_first_year_100"],
-            name=names[iso3],
-            mode="lines",
-            line=dict(color=PALETTE[i], width=2),
-            hovertemplate=names[iso3] + ": %{y:.0f}<extra></extra>",
-        )
-    layout = base_layout(figure, "Real average wage (first year = 100) — wage stagnation", "index")
-    layout.update_layout(height=340, xaxis_title="Year")
+        lines = [("real_local", "CPI", "dot")]
+        if has_cost_of_living and rows["real_local_cost_of_living"].notna().any():
+            rows = rows[rows["real_local_cost_of_living"].notna()]
+            lines.insert(0, ("real_local_cost_of_living", "cost of living", None))
+        for column, deflator, dash in lines:
+            # rebased to the first year shown, so both lines start at 100 together
+            index = rows[column] / rows[column].iloc[0] * 100
+            name = f"{names[iso3]} ({deflator})"
+            figure.add_scatter(
+                x=rows["year"],
+                y=index,
+                name=name,
+                mode="lines",
+                line=dict(color=PALETTE[i], width=2, dash=dash),
+                hovertemplate=name + ": %{y:.0f}<extra></extra>",
+            )
+    layout = base_layout(
+        figure,
+        "Real average wage (first year = 100): cost of living (solid) vs CPI (dotted)",
+        "index",
+    )
+    layout.update_layout(height=380, xaxis_title="Year")
     st.plotly_chart(layout, width="stretch")
     st.caption(
-        "MEAN wages per full-time equivalent, deflated by CPI. Source: "
-        + ", ".join(sorted(sources))
+        "MEAN wages per full-time equivalent. **Solid: deflated by the cost of living.** "
+        "The costs people have little control over are counted at what households "
+        "actually spend on them per person: rent and owners' housing, water, energy, "
+        "health care and insurance (national accounts; US health care from the BLS "
+        "Consumer Expenditure Survey, because US national accounts count what Medicare and "
+        "insurers pay). That includes being pushed up the quality ladder when cheaper homes "
+        "disappear, which the CPI leaves out. Everything people can cut back on (food, "
+        "clothing, transport, leisure, ...) keeps its price index. **Dotted: deflated by "
+        "the CPI**, which prices the same basket at constant quality. Caveat: housing "
+        "spending per person also rises when people choose bigger homes, so the solid line "
+        "overstates the squeeze by however much of that was a choice. Years after the "
+        "national accounts end move with the CPI. Wages: " + ", ".join(sorted(sources))
+    )
+
+
+GOVERNMENT_DEBT_CHARTS = (  # (indicator, dotted indicator, title, axis, what it measures)
+    (
+        "net_debt",
+        "gross_debt",
+        "Government debt (dotted: gross)",
+        "% of GDP",
+        "Debt relative to the economy that has to carry it. Net debt subtracts what the "
+        "government owns in financial assets (Norway's oil fund makes its net debt "
+        "negative). The ratio alone says little: Japan has carried over 200% for years, "
+        "while countries have hit crises below 100%. What makes debt a problem is what it "
+        "costs to carry and whether it keeps outgrowing the economy (the next two charts).",
+    ),
+    (
+        "interest_share_of_revenue",
+        None,
+        "Interest as a share of government revenue",
+        "% of revenue",
+        "Net interest paid (interest paid less interest received) as a share of everything "
+        "the government collects: how much of each tax dollar goes to carrying the debt "
+        "before any services. Rating agencies watch this ratio; it rises when old cheap "
+        "debt is refinanced at higher rates, even if the debt ratio stands still.",
+    ),
+    (
+        "fiscal_gap",
+        None,
+        "Fiscal gap: budget change needed to stop debt outgrowing the economy",
+        "% of GDP",
+        "The deficit, less the deficit at which debt would grow only as fast as the "
+        "economy (debt x nominal GDP growth, averaged over the 5 years around it, IMF "
+        "projections included). Above zero, debt is on "
+        "course to keep rising relative to GDP unless taxes rise or spending falls by that "
+        "much of GDP every year; below zero, it is falling. This is the main reason "
+        "economists worry about the US: a large deficit in good times, with interest rates "
+        "no longer below growth.",
+    ),
+)
+
+
+def _government_debt(choices, places_iso3) -> None:
+    """Government debt: its size, what it costs to carry and where it is heading."""
+    st.subheader("Government debt")
+    st.caption(
+        "General government (all levels), IMF definitions, the same in every country. "
+        "Dashed: IMF projections (Fiscal Monitor / World Economic Outlook), which assume "
+        "today's policies."
+    )
+    left, right = st.columns(2)
+    for k, (indicator, dotted, title, axis, explanation) in enumerate(GOVERNMENT_DEBT_CHARTS):
+        column = (left, right)[k % 2]
+        _projected_chart(choices, places_iso3, indicator, title, axis, column, dotted)
+        column.caption(explanation)
+
+
+def _projected_chart(choices, places_iso3, indicator, title, ytitle, column, dotted=None):
+    """A context series over time for each place: outturns solid, projections (rows flagged
+    estimated) dashed; an optional second indicator dotted."""
+    store, names = choices.store, choices.names
+    figure, sources = go.Figure(), set()
+    for i, iso3 in enumerate(places_iso3):
+        for indicator_now, is_dotted in [(indicator, False)] + (
+            [(dotted, True)] if dotted else []
+        ):
+            series = store.context(iso3, indicator_now)
+            series = series[series["year"] >= 2005]
+            if series.empty:
+                continue
+            sources |= set(series["source"].astype(str))
+            projected = series["estimated"].astype(bool)
+            outturn = series[~projected]
+            # the projection starts at the last outturn, so the line joins up
+            projection = series[projected | (series["year"] == outturn["year"].max())]
+            suffix = " (gross)" if is_dotted else ""
+            for part, dash, show in (
+                (outturn, "dot" if is_dotted else None, True),
+                (projection, "dot" if is_dotted else "dash", outturn.empty),
+            ):
+                if part.empty:
+                    continue
+                name = names[iso3] + suffix
+                figure.add_scatter(
+                    x=part["year"],
+                    y=part["value"],
+                    name=name,
+                    legendgroup=iso3 + suffix,
+                    showlegend=show and not is_dotted,
+                    mode="lines",
+                    line=dict(color=PALETTE[i], width=1.5 if is_dotted else 2, dash=dash),
+                    opacity=0.75 if dash == "dash" else 1.0,
+                    hovertemplate=name + ": %{y:.1f}<extra></extra>",
+                )
+    layout = base_layout(figure, title, ytitle)
+    layout.update_layout(height=340, xaxis_title=None)
+    column.plotly_chart(layout, width="stretch")
+    column.caption("Source: " + ", ".join(sorted(sources)) if sources else "No data.")
+
+
+def _jobs_and_seekers(choices, places_iso3, age: int, degree: str) -> None:
+    """Open jobs against job seekers, all jobs against everyone who wants one, and the odds
+    that someone at the partner's stage who is looking finds work."""
+    st.markdown("**Jobs and the people who want them**")
+    left, right = st.columns(2)
+    _context_chart(
+        choices,
+        places_iso3,
+        "open_jobs_per_unemployed",
+        "Open jobs per unemployed person",
+        "openings per person looking",
+        left,
+    )
+    left.caption(
+        "Jobs employers are trying to fill now, divided by the people looking for work: "
+        "above 1, more openings than people looking. Openings: BLS JOLTS, Eurostat, "
+        "StatCan, ONS; some European countries count only firms with 10+ employees, which "
+        "lowers their ratio. No statistical office counts openings by career level, so "
+        "this is for the whole economy; the hiring chart below is by career stage."
+    )
+    _context_chart(
+        choices,
+        places_iso3,
+        "jobs_per_100_wanting_work",
+        "All jobs (filled + open) per 100 people who want one",
+        "jobs per 100 people",
+        right,
+    )
+    right.caption(
+        "Filled jobs plus openings, per 100 people who have a job or want one (the "
+        "employed + the unemployed + people who want work and could start but are not "
+        "searching). Below 100, there would not be enough jobs to go round even if every "
+        "opening were filled (in practice openings and seekers rarely match up). A person "
+        "with two jobs counts once. UK: only discouraged workers count among those not "
+        "searching, a narrower group."
+    )
+    lower_left, _ = st.columns(2)
+    _labour_chart(
+        choices,
+        places_iso3,
+        "job_finding",
+        f"Hired within 3 months: unemployed people, ages {age_band(age)}, "
+        f"{DEGREE_SHORT[degree].lower()}",
+        age,
+        degree,
+        None,
+        lower_left,
+        any_degree_fallback=True,
+    )
+    lower_left.caption(
+        "Share of unemployed people who are in work three months later: how hard it is to "
+        "get hired at this stage. US: the same people three months apart in the CPS, by age "
+        "and degree. Europe: Eurostat labour-market transitions, by age only (20-24 uses "
+        "15-24; older bands use 25-54). Canada and the UK publish no comparable figure."
     )

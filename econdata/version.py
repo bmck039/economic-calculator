@@ -44,4 +44,8 @@ from __future__ import annotations
 #      deaths, suicide) in context_series.
 #  18: poverty by each country's own cost-of-living measure (US SPM, Canada MBM, UK
 #      absolute after housing costs, EU material deprivation) instead of $28/day PPP.
-DATA_VERSION = "18"
+#  19: government debt (IMF: debt, interest against revenue, fiscal gap); open jobs per
+#      unemployed person and jobs per 100 people who want one; job finding by age (and
+#      degree, US) in labour_market; cost_of_living.csv and cost-of-living real wages in
+#      real_wage_history (two new columns); Canada's vacancies from the monthly JVWS.
+DATA_VERSION = "19"

@@ -10,6 +10,7 @@ import pandas as pd
 
 from econdata.config import COUNTRIES, EUROPE, LOCAL_CURRENCY, NOTES
 from econdata.derive.context import PER_YEAR, DeriveContext
+from econdata.derive.cost_of_living import cost_of_living_by_country
 from econdata.derive.labour import _LabourLookup
 from econdata.tidy import TIDY_COLUMNS
 
@@ -149,6 +150,37 @@ def derive_real_wages(long: pd.DataFrame, context: DeriveContext) -> pd.DataFram
         groups["year"].transform("first"),
     )
     rows["index_first_year_100"] = rows["real_local"] / first_real * 100
+    # the same wages deflated by the cost of living at what households pay for the costs
+    # they cannot squeeze (derive/cost_of_living.py), in the same price-base year
+    cost_by_country = cost_of_living_by_country(long, context)
+    cost_index = pd.to_numeric(
+        pd.Series(
+            [
+                cost_by_country.get("CHE" if iso3 == "LIE" else iso3, {}).get(year)
+                for iso3, year in zip(rows["iso3"], rows["year"])
+            ],
+            index=rows.index,
+        ),
+        errors="coerce",
+    )
+    cost_index_base = pd.to_numeric(
+        pd.Series(
+            [
+                cost_by_country.get("CHE" if iso3 == "LIE" else iso3, {}).get(base_year)
+                for iso3, base_year in zip(rows["iso3"], rows["price_base_year"])
+            ],
+            index=rows.index,
+        ),
+        errors="coerce",
+    )
+    rows["real_local_cost_of_living"] = rows["local"] * cost_index_base / cost_index
+    # "first" skips missing values: the first year the cost-of-living index covers
+    first_real_cost_of_living = rows.groupby(keys, sort=False)[
+        "real_local_cost_of_living"
+    ].transform("first")
+    rows["index_cost_of_living_first_year_100"] = (
+        rows["real_local_cost_of_living"] / first_real_cost_of_living * 100
+    )
     last = groups.tail(1).copy()
     span = last["year"] - first_year.loc[last.index]
     last["real_cagr_pct_since_first_year"] = (
@@ -185,6 +217,8 @@ def derive_real_wages(long: pd.DataFrame, context: DeriveContext) -> pd.DataFram
         "real_local",
         "real_intl_dollars",
         "index_first_year_100",
+        "real_local_cost_of_living",
+        "index_cost_of_living_first_year_100",
         "estimated",
         "real_cagr_pct_since_first_year",
         "real_cagr_pct_last_10y",

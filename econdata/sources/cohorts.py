@@ -855,13 +855,15 @@ def vacancies_us(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
 
 
 def vacancies_canada(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
-    rows = statcan(fetcher, "14100325", "Canada", {"statistic": "job vacancy rate"})
+    """Job vacancy rate, monthly, unadjusted (StatCan 14-10-0371-01, 2015-04 on; the
+    quarterly 14-10-0325-01 was archived after 2023 Q3)."""
+    rows = statcan(fetcher, "14100371", "Canada", {"statistic": "job vacancy rate"})
     out = pd.DataFrame(
         {
             "iso3": "CAN",
             "period": rows["REF_DATE"],
             "value": rows["VALUE"],
-            "series": "14-10-0325-01",
+            "series": "14-10-0371-01",
         }
     )
     if since:
@@ -870,7 +872,7 @@ def vacancies_canada(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
         out,
         measure="job_vacancy_rate",
         statistic="rate",
-        frequency="Q",
+        frequency="M",
         unit="%",
         source="StatCan JVWS",
         comparability_note=NOTES["jvr_ca"],

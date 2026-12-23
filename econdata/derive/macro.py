@@ -9,6 +9,7 @@ import pandas as pd
 
 from econdata.config import COUNTRIES, EURO_AREA
 from econdata.derive.context import DeriveContext
+from econdata.derive.labour import job_market_tightness
 
 
 def derive_fx_ppp(context: DeriveContext) -> pd.DataFrame:
@@ -47,7 +48,103 @@ CONTEXT = [  # (indicator, measure, statistic regex, age_band regex or None)
     ("depression", "wellbeing", "^depression$", None),
     ("addiction_deaths", "wellbeing", "^addiction_deaths$", None),
     ("suicide_rate", "wellbeing", "^suicide_rate$", None),
+    ("gross_debt", "public_finance", "^gross_debt$", None),
+    ("net_debt", "public_finance", "^net_debt$", None),
 ]
+
+
+# Nominal GDP growth averaged over this many years, centred on the year (IMF projections
+# for the years ahead), when asking what deficit would hold debt steady: one year's growth
+# swings with recessions and inflation spikes, and a debt ratio follows growth over years.
+# Centred rather than trailing, as debt sustainability analyses look ahead: a trailing
+# average would carry the 2021-2022 inflation boom, which eroded debt once, into later years.
+GROWTH_TREND_YEARS = 5
+
+
+DEBT_BURDEN_SOURCE = "IMF Fiscal Monitor; growth: IMF World Economic Outlook"
+
+
+def public_debt_burden(context: DeriveContext) -> pd.DataFrame:
+    """How heavy government debt is, beyond its size, for the context charts (% per year):
+
+    * interest_share_of_revenue: net interest paid (primary balance less overall balance)
+      as % of government revenue: how much of each unit of tax goes to carrying the debt.
+    * fiscal_gap: the deficit less the deficit that would hold debt steady relative to
+      GDP, in % of GDP. Debt grows with the deficit and GDP with nominal growth g, so the
+      ratio d stays put when the deficit is d x g / (1 + g) (the debt-stabilising balance,
+      as in IMF debt sustainability analyses). Positive: debt is on course to keep rising
+      faster than the economy unless taxes rise or spending falls by that much a year.
+      Debt is net of the government's financial assets (gross where net is not reported),
+      matching net interest; g is the average over the GROWTH_TREND_YEARS years centred on
+      the year (IMF projections included).
+
+    IMF projection years are flagged estimated."""
+    rows = context.measure("public_finance").dropna(subset=["year", "value"])
+    if rows.empty:
+        return pd.DataFrame()
+    out = []
+    for iso3, country_rows in rows.groupby("iso3"):
+        by_statistic = {
+            statistic: statistic_rows.set_index(statistic_rows["year"].astype(int))
+            for statistic, statistic_rows in country_rows.groupby("statistic")
+        }
+
+        def series(statistic: str) -> pd.Series:
+            frame = by_statistic.get(statistic)
+            return frame["value"].astype(float) if frame is not None else pd.Series(dtype=float)
+
+        def projected(statistic: str) -> pd.Series:
+            frame = by_statistic.get(statistic)
+            return frame["estimated"].astype(bool) if frame is not None else pd.Series(dtype=bool)
+
+        primary, overall, revenue = (
+            series("primary_balance"),
+            series("overall_balance"),
+            series("revenue"),
+        )
+        debt_statistic = "net_debt" if not series("net_debt").empty else "gross_debt"
+        debt = series(debt_statistic)
+        nominal_growth = (1 + series("real_gdp_growth") / 100) * (
+            1 + series("inflation") / 100
+        ) - 1
+        growth_trend = (
+            nominal_growth.sort_index()
+            .rolling(GROWTH_TREND_YEARS, min_periods=GROWTH_TREND_YEARS - 2, center=True)
+            .mean()
+        )
+        interest = primary - overall
+        for year in interest.dropna().index:
+            is_projection = bool(
+                projected("primary_balance").get(year, False)
+                or projected("overall_balance").get(year, False)
+            )
+            if year in revenue.index and revenue[year] > 0:
+                out.append(
+                    {
+                        "iso3": iso3,
+                        "year": year,
+                        "indicator": "interest_share_of_revenue",
+                        "value": 100 * interest[year] / revenue[year],
+                        "unit": "% of revenue",
+                        "estimated": is_projection,
+                    }
+                )
+            growth = growth_trend.get(year)
+            if year - 1 in debt.index and growth is not None and growth == growth:
+                stabilising_deficit = debt[year - 1] * growth / (1 + growth)
+                out.append(
+                    {
+                        "iso3": iso3,
+                        "year": year,
+                        "indicator": "fiscal_gap",
+                        "value": -overall[year] - stabilising_deficit,
+                        "unit": "% of GDP",
+                        # growth around the year includes the years ahead: projections
+                        "estimated": is_projection
+                        or bool(projected("real_gdp_growth").get(year + 2, False)),
+                    }
+                )
+    return pd.DataFrame(out).assign(source=DEBT_BURDEN_SOURCE, n=1)
 
 
 def derive_context(long: pd.DataFrame, context: DeriveContext) -> pd.DataFrame:
@@ -86,6 +183,8 @@ def derive_context(long: pd.DataFrame, context: DeriveContext) -> pd.DataFrame:
                 n=1,
             )
         )
+    parts.append(public_debt_burden(context))
+    parts.append(job_market_tightness(context))
     df = pd.concat(parts, ignore_index=True)
     return df[df["iso3"].isin(COUNTRIES)]
 

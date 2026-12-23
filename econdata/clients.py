@@ -1,4 +1,4 @@
-"""Clients for the statistical APIs (Eurostat, OECD, FRED, World Bank, StatCan)."""
+"""Clients for the statistical APIs (Eurostat, OECD, FRED, World Bank, StatCan, IMF)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import re
 import zipfile
 from datetime import datetime
 from urllib.parse import urlparse
@@ -516,3 +517,42 @@ def column_like(df: pd.DataFrame, *keywords: str) -> str | None:
             if keyword.lower() in column.lower():
                 return column
     return None
+
+
+IMF_DATAMAPPER = "https://www.imf.org/external/datamapper/api/v1/"
+
+
+def imf_publication_years(fetcher: CachedFetcher) -> dict[str, int]:
+    """IMF DataMapper indicator -> the year of the edition it comes from (the "source" text,
+    e.g. "World Economic Outlook (October 2026)"). The IMF's projections start in that year:
+    an October edition has the year before as its last outturn."""
+    document = json.loads(
+        fetcher.get(IMF_DATAMAPPER + "indicators", label="imf:indicators", validate=is_json)
+    )
+    years = {}
+    for code, description in (document.get("indicators") or {}).items():
+        match = re.search(r"(19|20)\d{2}", str((description or {}).get("source") or ""))
+        if match:
+            years[code] = int(match.group(0))
+    return years
+
+
+def imf_datamapper(fetcher: CachedFetcher, indicator: str) -> pd.DataFrame:
+    """One IMF DataMapper indicator for the covered countries as iso3 / period / value (the
+    API returns every country, history and projections together)."""
+    document = json.loads(
+        fetcher.get(
+            IMF_DATAMAPPER + indicator, label=f"imf:{indicator}", validate=is_json, timeout=120
+        )
+    )
+    by_country = (document.get("values") or {}).get(indicator) or {}
+    rows = [
+        {"iso3": iso3, "period": str(year), "value": value}
+        for iso3, by_year in by_country.items()
+        if iso3 in COUNTRIES
+        for year, value in by_year.items()
+        if value is not None
+    ]
+    if not rows:
+        raise FetchError(f"IMF DataMapper {indicator}: no rows for the covered countries")
+    return pd.DataFrame(rows)
