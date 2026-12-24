@@ -6,26 +6,29 @@ of inflation, but not of what living costs when the cheaper version of a necessi
 being available: when the stock of flats shifts to new, better-equipped ones, rents paid
 rise faster than the CPI's rent for the same flat, and tenants cannot buy the old flat at
 the old price. So the costs households have little control over (rent and owners' housing,
-water and other dwelling services, energy, health, insurance) move here with spending per
-person on them, which includes being pushed up the quality ladder. What households can cut
-back on (food, clothing, transport, leisure, ...) keeps its price index, because there a
-quality upgrade is a choice.
+water and other dwelling services, energy, health, insurance) move here with what is
+spent on them, which includes being pushed up the quality ladder: the costs of the home
+per household (people living in smaller households is not a higher price; per person
+where the number of households is not published), health and insurance per person.
+What households can cut back on (food, clothing, transport, leisure, ...) keeps its price
+index, because there a quality upgrade is a choice.
 
 The index is chained each year, with last year's spending shares as weights:
 
     growth = sum over the costs households cannot squeeze of share x growth of spending
-             per person on it
+             per household (the home's costs) or per person (health, insurance) on it
            + share of everything else x growth of its price index
 
 The price index of everything else comes from the national accounts: the price index of
 all household spending less the share-weighted price indices of the costs above.
 
-Caveats: spending per person on housing also grows when people choose a bigger home, so
-this index overstates the cost of living by however much of that is a choice; and for
+Caveats: spending per household on housing also grows when people choose a bigger home,
+so this index overstates the cost of living by however much of that is a choice; and for
 years after the national accounts end it moves with the CPI (flagged estimated).
 
 Sources: OECD / Eurostat national accounts (household consumption by COICOP purpose), IMF
-population, World Bank CPI; US health care from the BLS Consumer Expenditure Survey.
+population, Eurostat LFS / US Census private households, World Bank CPI; US health care
+from the BLS Consumer Expenditure Survey.
 """
 
 from __future__ import annotations
@@ -47,6 +50,7 @@ INFLEXIBLE_COSTS = {
 }
 
 HEALTH = "CP06"
+PER_HOME = {"CP041", "CP042", "CP044", "CP045", "CP04"}  # the home's costs: per household
 
 COST_OF_LIVING_SOURCE = {
     "national_accounts": "OECD / Eurostat national accounts (household consumption by "
@@ -139,6 +143,7 @@ def cost_of_living_index(context: DeriveContext, iso3: str) -> pd.DataFrame:
     population_projected = {
         int(year) for year in population_rows.loc[population_rows["estimated"], "year"]
     }
+    households = _by_year(context.measure_for("private_households", iso3))
     health_per_person, health_share = (
         _us_health_per_household(context) if iso3 == "USA" else ({}, {})
     )
@@ -183,11 +188,18 @@ def cost_of_living_index(context: DeriveContext, iso3: str) -> pd.DataFrame:
         price_growth = {
             category: prices[category][year] / prices[category][year - 1] for category in costs
         }
-        spending_per_person_growth = {
+        per_home = {year, year - 1} <= households.keys()
+        spending_growth = {
             category: (spending[category][year] / population[year])
             / (spending[category][year - 1] / population[year - 1])
             for category in costs
         }
+        if per_home:  # the home's costs per household
+            people_per_home_growth = (population[year] / households[year]) / (
+                population[year - 1] / households[year - 1]
+            )
+            for category in PER_HOME & set(costs):
+                spending_growth[category] *= people_per_home_growth
         flexible_weight = 1 - sum(weight.values())
         # the price index of all spending, less the costs above, is that of the rest
         flexible_price_growth = (
@@ -200,11 +212,9 @@ def cost_of_living_index(context: DeriveContext, iso3: str) -> pd.DataFrame:
             weight = {category: share * rescale for category, share in weight.items()}
             weight[HEALTH] = health_share[year - 1]
             flexible_weight *= rescale
-            spending_per_person_growth[HEALTH] = (
-                health_per_person[year] / health_per_person[year - 1]
-            )
+            spending_growth[HEALTH] = health_per_person[year] / health_per_person[year - 1]
         growth = (
-            sum(weight[category] * spending_per_person_growth[category] for category in costs)
+            sum(weight[category] * spending_growth[category] for category in costs)
             + flexible_weight * flexible_price_growth
         )
         index *= growth
@@ -216,6 +226,7 @@ def cost_of_living_index(context: DeriveContext, iso3: str) -> pd.DataFrame:
                 "price_inflation_pct": 100 * (total_prices[year] / total_prices[year - 1] - 1),
                 "inflexible_share_pct": 100 * sum(weight.values()),
                 "estimated": year in population_projected,
+                "method": "" if per_home else "housing per person (households not published)",
             }
         )
     return pd.DataFrame(rows) if len(rows) > 1 else pd.DataFrame()

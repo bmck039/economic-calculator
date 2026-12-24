@@ -1,17 +1,14 @@
 """How much a country's households save, in the model and in the national accounts.
 
-A synthetic population of couples - heads aged 25-64, pay percentiles 25-75, with and
-without children - is simulated for its first two years under today's conditions; its
-aggregate saving rate (saving incl. mortgage principal and employer pension
-contributions, over disposable income incl. those contributions) is compared with the
-national accounts' household net saving rate. The fit uses what households PLAN to spend
-(no cuts when money runs short): with the cuts, saving cannot fall much below zero, so a
-level far too high still "fits" - every couple's spending is then cut instead. The same
-model and behavioural parameters run everywhere (fitted in econsim.backtest on what US
-couples actually accumulated); each country's spending is its own survey basket raised
-to its own national accounts totals. This checks that the countries are comparable: a
-model that saved far more in one country than its households do would make that country
-look better.
+A check, not a fit: saving comes out of the life-cycle plan (econsim.consumption), with
+the same preferences everywhere, and nothing here is tuned per country. A synthetic
+population of couples - heads aged 25-64, pay percentiles 25-75, with and without
+children, renting - is simulated for its first two years under today's conditions; its
+aggregate saving rate (saving incl. employer pension contributions, over disposable
+income incl. those contributions) is compared with the national accounts' household net
+saving rate. The national rate also covers the self-employed, the retired dissaving and
+the very rich, so only a rough match is expected; a model that saved far more in one
+country than its households do would make that country look better.
 
     python -m econsim.calibrate [--countries USA DEU ...]
 """
@@ -64,111 +61,6 @@ def population_saving(country_data, us=None, **plan_options) -> dict:
         "rate": 100 * saving_total / income_total if income_total else float("nan"),
         "cells": rows,
     }
-
-
-def fit_level(
-    country_data,
-    national: float,
-    us=None,
-    lowest: float = 0.7,
-    highest: float = 2.0,
-    tolerance: float = 0.25,
-    **plan_options,
-) -> tuple[float, float]:
-    """Spending level (x the survey basket raised to national accounts) at which the
-    population saves the national rate: secant on [lo, hi]."""
-
-    def gap_to_national(level):
-        return (
-            population_saving(
-                country_data, us, spending_level=level, budget_constraint=False, **plan_options
-            )["rate"]
-            - national
-        )
-
-    level_before, level_now = 1.0, 1.4
-    gap_before, gap_now = gap_to_national(level_before), gap_to_national(level_now)
-    for _ in range(6):
-        if abs(gap_now) < tolerance or gap_now == gap_before:
-            break
-        level_next = min(
-            max(level_now - gap_now * (level_now - level_before) / (gap_now - gap_before), lowest),
-            highest,
-        )
-        level_before, gap_before, level_now, gap_now = (
-            level_now,
-            gap_now,
-            level_next,
-            gap_to_national(level_next),
-        )
-    return round(level_now, 3), round(gap_now + national, 2)
-
-
-def _fit_one(args):
-    data_folder, iso3, plan_options = args
-    global _GROSS_FOLDER
-    _GROSS_FOLDER = data_folder
-    warnings.simplefilter("ignore")
-    store = DataStore(data_folder)
-    national = target(store, iso3)
-    if national is None:
-        return None
-    country_data = store.country(iso3)
-    level, saving_model = fit_level(
-        country_data,
-        national,
-        store.us_params() if iso3 == "USA" else None,
-        spending_fit=False,
-        **plan_options,
-    )
-    return {
-        "iso3": iso3,
-        "spending_level": level,
-        "saving_model": saving_model,
-        "saving_national": national,
-        "source": "fitted: a population of couples (25-64, pay percentiles 25-75, with "
-        "and without children) saves the national accounts' household net saving rate "
-        "(OECD; else Eurostat gross less the usual depreciation; at least 0%), on planned "
-        "spending (before any cuts when money runs short); shared "
-        "behaviour from the US backtest",
-    }
-
-
-def write_levels(data_folder, workers: int = 16, **plan_options) -> pd.DataFrame:
-    """spending_level.csv for every country (run after the data build). kw: plan settings
-    (for trying other behaviour)."""
-    from concurrent.futures import ProcessPoolExecutor
-    from pathlib import Path
-
-    Path(f"{data_folder}/spending_level.csv").unlink(missing_ok=True)  # fit from scratch
-    countries = [i for i, _ in DataStore(data_folder).countries()]
-    with ProcessPoolExecutor(workers) as pool:
-        rows = [
-            row
-            for row in pool.map(_fit_one, [(data_folder, i, plan_options) for i in countries])
-            if row
-        ]
-    levels = pd.DataFrame(rows)
-    # each country as fitted (the 0% floor already tames national accounts that miss
-    # informal income); countries without any saving rate take the median
-    median_level = float(np.exp(np.log(levels["spending_level"]).median()))
-    levels["level_fit"] = levels["spending_level"]
-    have = set(levels["iso3"])
-    extra = [
-        {
-            "iso3": i,
-            "spending_level": round(median_level, 3),
-            "level_fit": None,
-            "saving_model": None,
-            "saving_national": None,
-            "source": "median of the countries with a national household saving rate",
-        }
-        for i in countries
-        if i not in have
-    ]
-    levels = pd.concat([levels, pd.DataFrame(extra)], ignore_index=True)
-    levels.to_csv(f"{data_folder}/spending_level.csv", index=False)
-    return levels
 
 
 SAVING_FLOOR = 0.0  # national accounts where households "dissave" (Greece, Bulgaria,

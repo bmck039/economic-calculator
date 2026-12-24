@@ -3,6 +3,35 @@ and the categories of the living budget the rules work on."""
 
 from __future__ import annotations
 
+# ---------------------------------------------------------------- how households plan
+# Consumption follows a life-cycle plan under income risk (econsim.consumption). Every
+# household in every country and decade shares these preferences and risks; saving rates
+# are not fitted to any country or period.
+RISK_AVERSION = 2.0  # relative risk aversion rho (inverse of the intertemporal elasticity
+#                      of substitution, 0.5): Attanasio & Weber 1995, Gourinchas & Parker
+#                      2002 (0.5-1.4), the standard value in buffer-stock models
+PATIENCE = 0.96  # beta: weight on next year's wellbeing - the one preference estimated,
+#                 jointly on the household backtests (US SFCC/SCF 1963-2025, Italy SHIW
+#                 1989-2022; econsim.estimate, 300 households a wave, renters deciding
+#                 whether and when to buy): the loss (mean absolute median-wealth error,
+#                 years of wages) is 1.966 at 0.95, 1.943 at 0.96, 1.983 at 0.97; at 0.96
+#                 US wealth is unbiased (-0.01), Italy's 1.2 years low; home ownership
+#                 hardly moves with it (US -10, Italy -5 points at all three)
+PERMANENT_SHOCK_DEVIATION = 0.1  # sd of lasting yearly changes in a household's pay (log):
+#                            Carroll 1992, Blundell, Pistaferri & Preston 2008 (0.10-0.14)
+TRANSITORY_SHOCK_DEVIATION = 0.1  # sd of passing yearly changes (log), beyond unemployment:
+#                             Carroll 1992 (0.1); BPP's 0.17-0.2 includes measurement error
+SUBSISTENCE_SHARE = 0.1  # the least a household spends per equivalent adult, x its
+#                          expected income, whatever happens (beyond: borrowing or help)
+REPLAN_YEARS = 5  # households revise what they expect from interest rates this often
+PURCHASE_YEARS_TRIED = (0, 1, 2, 3, 4, 6, 8, 11, 15, 20)  # years after the earliest
+#                             at which the plan weighs buying (against renting for good)
+BUYER_RESERVE_MONTHS = 2.0  # spending kept back after buying a home (lenders' reserve
+#                             rules: Fannie Mae 0-6 months of payments, 2 typical)
+STARTER_HOME_STEPS = (1.0, 0.9, 0.8, 0.7)  # share of the planned home's price a buyer
+#                             settles for when the planned one is out of reach (NAR:
+#                             first-time buyers pay ~80% of what repeat buyers pay)
+
 # ---------------------------------------------------------------- calibrated behaviour
 # Calibrated in econsim.backtest (SCF couples 2004-2022 run through what happened, vs the
 # same birth years in later waves) and econsim.calibrate (national saving rates):
@@ -45,6 +74,10 @@ DISCRETIONARY = {
 MAX_SQUEEZE = 0.5
 CHILD_DISCRETIONARY = 0.4
 BORROW_LIMIT = 0.25  # unsecured debt a household can carry, x a year's net income
+#                      (budget spending: the overdraft before cuts)
+PLAN_BORROW_LIMIT = 0.0  # the life-cycle plan does not count on unsecured borrowing (the
+#                      buffer-stock model's usual constraint: Deaton 1991, Carroll 1997);
+#                      a shortfall still runs into the overdraft above
 SUBSISTENCE_CUT = 0.3  # beyond it, living costs are cut by up to this share
 
 # ---------------------------------------------------------------- living budget
@@ -122,6 +155,33 @@ RENT_CHILD_FACTOR = (1.07, 1.16)  # US: new lease with 1 / 2+ children vs none, 
 SWISS_STYLE_MORTGAGE = {"CHE", "LIE"}  # interest-only first mortgage, 2nd tranche amortised
 OWNER_MAINTENANCE_PCT = 0.7  # upkeep beyond the minor repairs already in the budget
 MOVING_PCT = 1.0  # removals + furnishing a bigger home, % of the price
+RENT_HOME_SQUARE_METRES = 70  # size of the new-lease rents in params/housing.csv (rent_new_lease)
+OWNER_MOVES = (  # owners who move to another owned home each year, by age: people in owner-
+    #             occupied homes who moved in the last year (US CPS ASEC 2019, table 6:
+    #             25-29 11.1%, 30-44 6.9%, 45-64 3.6%, 65-74 2.4%, 75+ 1.9%) less first-time
+    #             buyers (33% of buyers: NAR Profile of Home Buyers and Sellers 2019);
+    #             x the country's renting.csv mover_scale (all households' moves vs the US)
+    (30, 0.074),
+    (45, 0.046),
+    (65, 0.024),
+    (75, 0.016),
+    (999, 0.013),
+)
+SELLING_PCT = 3.0  # seller's agent fee, % of the price: the European average (EUI and
+#                    DNotI 2005, 3%; UNECE 2019 cost survey, 3.1% across 14 countries)
+SELLING_PCT_BY_COUNTRY = {  # where the seller's usual fee is published
+    "USA": 6.0,  # both agents, paid by the seller (Miller et al., Real Estate Issues 45(2)
+    "DNK": 2.0,  # 2021: Q1 2020 survey of seller / buyer commission rates)
+    "NLD": 2.0,
+    "GBR": 1.5,
+    "SWE": 2.7,
+    "BEL": 3.0,
+    "FIN": 3.5,
+    "NOR": 1.8,
+    "IRL": 1.5,  # EU consumer market study on real estate services 2018, Ireland fiche
+    "ITA": 2.5,  # each party 2-3% (Delcoure and Miller 2002, in OECD 2008, Improving
+    #              Competition in Real Estate Transactions, table 1)
+}
 REFINANCE_COUNTRIES = {"USA", "DNK"}  # loans repaid without penalty: refinanced when cheaper
 REFINANCE_GAP = 0.01  # refinance when new loans cost this much less
 REFINANCE_COST = 0.01  # closing costs, added to the balance
@@ -135,5 +195,24 @@ START_WEALTH_EDUCATION = {
     "upper_secondary": "no_degree",
     "below_upper_secondary": "no_degree",
 }
+# one adult living alone vs a couple (the surveys' budgets, rents and homes are couples'):
+SINGLE_PER_PERSON = 1 / 1.5  # food, clothes, recreation, ... and the income they go with
+#                              (OECD-modified scale: a couple 1.5, one adult 1)
+SINGLE_SHARED = 0.8  # energy, furnishings, insurance, ... (shared costs fall less: the
+#                      square-root scale, 1 / sqrt(2) ~ 0.7, to per-household 1)
+SINGLE_HOME = 0.75  # rent and home price: a smaller home (one bedroom fewer; the square-
+#                     root scale, 1 / sqrt(2))
+CAREER_START_AGE = {  # age people with this education start work (pension years before
+    #                    the simulation starts)
+    "below_upper_secondary": 17,
+    "upper_secondary": 19,
+    "short_tertiary": 21,
+    "bachelor": 22,
+    "master_plus": 24,
+}
+OECD_CAREER_START = 22  # the OECD's replacement rates assume a career from 22 to the
+#                         normal pension age
+EXIT_DECISION_AGE = 60  # backtests: households leave work at the average exit age of the
+#                         year they turn this (OECD, by year)
 LAST_SURVIVOR_YEARS = 2.0  # a couple's second death comes ~2-4 years after the longer
 #                             single life expectancy (independent lives); 2 is conservative

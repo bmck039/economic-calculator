@@ -32,6 +32,12 @@ class History:
     cash: list  # % on money-market / bills in year t
     deposit: list  # % banks paid on savings deposits in year t
     unemployment_factor: list  # national unemployment in t vs the data year
+    bond_yield: list = field(default_factory=list)  # % 10-year government yield in year t
+    # how heavily pay was taxed in year t vs the data year: income taxes and social
+    # contributions, average rates (US: BEA; Europe: Eurostat national accounts; before
+    # a series starts: its first year)
+    income_tax_factor: list = field(default_factory=list)
+    payroll_tax_factor: list = field(default_factory=list)
     relative_price: dict = field(default_factory=dict)  # key -> price relative to the CPI, by t
     #                                           (1 at year0)
     relative_price_level: dict = field(default_factory=dict)  # key -> (price / CPI) in year0
@@ -40,9 +46,70 @@ class History:
     home_level: float = 1.0  # real home prices in year0 vs the data year
     rent_level: float = 1.0  # real rents in year0 vs the data year
     cpi_level: float = 1.0  # CPI in year0 vs the data year
+    cpi_by_year: dict = field(default_factory=dict)  # year -> CPI, the whole series (to
+    #                                           move any year's money to year0's)
+    missing: list = field(default_factory=list)  # series with no value in year0: the run
+    #                                           keeps their level at the data year's
+    # what households saw before year0 (yearly averages over TRAILING_YEARS): what they
+    # could expect from then on
+    trailing_inflation: float = float("nan")
+    trailing_wage_real: float = float("nan")
+    trailing_home_real: float = float("nan")
+    trailing_rent_real: float = float("nan")
 
     def n(self) -> int:
         return len(self.inflation)
+
+    def expected(self, n_years: int = 0) -> "History":
+        """What a household could expect in year0: the levels of that year; prices, wages,
+        home prices and rents moving as they had over the years before (home prices and
+        rents for that many years ahead, then with inflation); rates, returns and
+        unemployment staying where they were (no hindsight). n_years: how many years
+        it plans for (at least the history's own)."""
+        n_years = max(n_years, len(self.years))
+        n_changes = n_years - (len(self.years) - self.n())
+
+        def constant(value: float, n: int) -> list:
+            return [value if value == value else float("nan")] * n
+
+        def first(values: list) -> float:
+            return values[0] if values else float("nan")
+
+        def for_a_while(value: float, n: int) -> list:
+            """A trend households carry on for as long as the past they drew it from
+            (TRAILING_YEARS), then prices that keep pace with inflation."""
+            value = value if value == value else float("nan")
+            return [value if k < TRAILING_YEARS else 0.0 for k in range(n)]
+
+        return History(
+            year0=self.year0,
+            years=list(range(self.year0, self.year0 + n_years)),
+            inflation=constant(self.trailing_inflation, n_changes),
+            wage_real=constant(self.trailing_wage_real, n_changes),
+            home_real=for_a_while(self.trailing_home_real, n_changes),
+            rent_real=for_a_while(self.trailing_rent_real, n_changes),
+            mortgage_rate=constant(first(self.mortgage_rate), n_years),
+            equity=constant(float("nan"), n_years),
+            bond=constant(float("nan"), n_years),
+            cash=constant(first(self.cash), n_years),
+            deposit=constant(first(self.deposit), n_years),
+            unemployment_factor=constant(first(self.unemployment_factor), n_years),
+            bond_yield=constant(first(self.bond_yield), n_years),
+            income_tax_factor=constant(first(self.income_tax_factor), n_years),
+            payroll_tax_factor=constant(first(self.payroll_tax_factor), n_years),
+            relative_price={k: [1.0] * n_years for k in self.relative_price},
+            relative_price_level=dict(self.relative_price_level),
+            wage_level=self.wage_level,
+            home_level=self.home_level,
+            rent_level=self.rent_level,
+            cpi_level=self.cpi_level,
+            cpi_by_year=self.cpi_by_year,
+            missing=list(self.missing),
+            trailing_inflation=self.trailing_inflation,
+            trailing_wage_real=self.trailing_wage_real,
+            trailing_home_real=self.trailing_home_real,
+            trailing_rent_real=self.trailing_rent_real,
+        )
 
     def at(self, name: str, t: int, default=None):
         values = getattr(self, name)
@@ -52,6 +119,38 @@ class History:
 def _series(table: pd.DataFrame, name: str) -> pd.Series:
     rows = table[table["series"] == name]
     return pd.Series(rows["value"].to_numpy(float), index=rows["year"].to_numpy(int))
+
+
+TRAILING_YEARS = 10  # the past households extrapolate from
+
+
+def _trailing_growth(series: pd.Series, year0: int) -> float:
+    """Average yearly growth over the TRAILING_YEARS to year0 (fewer where the series
+    starts later; nan without two years)."""
+    series = series.dropna()
+    years = [y for y in series.index if year0 - TRAILING_YEARS <= y <= year0]
+    if len(years) < 2 or not series[min(years)] > 0:
+        return float("nan")
+    first_year, last_year = min(years), max(years)
+    return float((series[last_year] / series[first_year]) ** (1 / (last_year - first_year)) - 1)
+
+
+def _relative_rates(rates: pd.Series, years: list, data_year: int) -> list:
+    """A rate in each year vs the data year's (1 without the series; before it starts,
+    its first year's)."""
+    rates = rates.dropna()
+    if rates.empty:
+        return [1.0] * len(years)
+    base = rates[data_year] if data_year in rates.index else rates[rates.index.max()]
+    first_year = int(rates.index.min())
+    return [
+        float(rates[y] / base)
+        if y in rates.index
+        else float(rates[first_year] / base)
+        if y < first_year
+        else 1.0
+        for y in years
+    ]
 
 
 def from_table(
@@ -135,10 +234,23 @@ def from_table(
             else 1.0
             for y in years
         ],
+        bond_yield=[float(yield_10_year.get(y, np.nan)) for y in years],
+        income_tax_factor=_relative_rates(_series(table, "income_tax_rate"), years, data_year),
+        payroll_tax_factor=_relative_rates(_series(table, "payroll_tax_rate"), years, data_year),
         wage_level=relative_to_data_year(wage),
         home_level=relative_to_data_year(home_prices),
         rent_level=relative_to_data_year(rent),
         cpi_level=relative_to_data_year(cpi),
+        cpi_by_year={int(year): float(value) for year, value in cpi.dropna().items()},
+        missing=[
+            name
+            for name, series in (("wage", wage), ("hpi", home_prices), ("rent", rent))
+            if year0 not in series.dropna().index
+        ],
+        trailing_inflation=_trailing_growth(cpi, year0),
+        trailing_wage_real=_trailing_growth(wage, year0),
+        trailing_home_real=_trailing_growth(home_prices, year0),
+        trailing_rent_real=_trailing_growth(rent, year0),
     )
     keys = sorted({x[4:] for x in table["series"].unique() if str(x).startswith("cpi:")})
     for k in keys:

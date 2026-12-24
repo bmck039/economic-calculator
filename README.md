@@ -1,7 +1,7 @@
 # Economic Calculator and Planner
 
 **What would our financial life look like in another country?** This app simulates a
-couple's working life and retirement, year by year, in any of 34 countries (EU27, EFTA,
+couple's - or a single person's - working life and retirement, year by year, in any of 34 countries (EU27, EFTA,
 the UK, the US and Canada) or any US state: what they earn, pay in tax and spend, what
 they save, when they can buy a home, and what they retire with. It uses official
 statistics throughout, and every default shows its source.
@@ -54,8 +54,9 @@ them with the same birth years later on.
   households; Europe: Eurostat labour-market transitions).
 - **Real wages against the cost of living.** Average wages deflated by the CPI and by a
   cost-of-living index that counts what households cannot squeeze (housing, utilities,
-  health, insurance) at what they spend per person on it, quality upgrades they are pushed
-  into included, and everything else at its price index (national accounts; US health care
+  health, insurance) at what they spend on it - the home's costs per household, health
+  and insurance per person - quality upgrades they are pushed into included, and
+  everything else at its price index (national accounts; US health care
   from the Consumer Expenditure Survey).
 - **Your own inflation.** A cost index of the household's own basket, with your rent or
   mortgage, next to the CPI.
@@ -243,19 +244,33 @@ official statistics ──► econdata/ ──► econ_data/*.csv ──► econ
 | Stage | What happens |
 |---|---|
 | Prices and returns | Prices, wages, rents and home prices move along their paths. Investments earn the 10-year yield plus the share in stocks × a 3.5% equity premium, minus fees and the tax drag. The share in stocks falls to half over the 15 years before retirement. |
-| Pay | Each partner's gross pay: their career situation and pay level, the generation's lasting gap, economy-wide real wage growth. A stated current pay fades toward the chosen percentile (ranks correlate ~0.6 over 10 years). |
+| Pay | Each partner's gross pay: their career situation and pay level, the generation's lasting gap, economy-wide real wage growth. A stated current pay fades toward the chosen percentile slowly: 3% of the gap a year (ranks correlate ~0.74 over 10 years; the persistent part of earnings is close to a random walk: Storesletten, Telmer & Yaron 2004, Guvenen 2009). |
 | Family | Births start the country's parental leave. Afterwards, the main parent works the country's typical employment rate × hours of mothers, until the youngest is 18. |
 | Taxes | The local average tax-rate curve with joint taxation where it exists (DE/LU/PT/PL splitting, FR quotient familial), youth exemptions (PL, HU, HR, PT, GR), compulsory occupational pensions (CH, NL, DK, IS, LI). US: federal + state + local, FICA, CTC, EITC, Medicaid / CHIP. |
 | Job loss and risk | A simulated job loss replaces pay with benefits at the OECD replacement rates. Otherwise, the expected cost of unemployment for each partner's age and degree is deducted. |
-| Spending | The survey couple's basket, raised to national accounts category by category, × the country's calibrated spending level. It scales with income relative to the survey couple's: ^1.0 below it, ^0.4 above it. The home a buyer can afford (^0.75) and cars (^0.25) follow income too. Children add per-person spending (OECD-modified scale) and childcare until free pre-school. Before retirement, 4% of savings above the emergency fund is spent each year (not by renters saving for a home). |
+| Spending | A life-cycle plan (below): each year the household spends what is best for it given its savings, what it expects to earn and to have to pay later (rent or mortgage, childcare, taxes, the home it plans to buy), the real return it expects and the risk of losing income. Nothing is tuned per country: the same patience everywhere, estimated on the historical backtests, with risk aversion 2. What it spends is split across the survey basket (raised to national accounts) in its usual shares. The home a buyer can afford (^0.75) and cars (^0.25) follow income. Children add per-person spending (OECD-modified scale) and childcare until free pre-school. "A typical household's budget" spends the survey basket scaled to income instead (^1.0 below the survey couple's, ^0.4 above). |
 | Renting | You stay in your home, and its rent rises with the rent index less the tenure discount (US 1.5% a year). Each year, the share of renting couples your age who move (US: 35% under 25, 19% at 30-34, 10% after 45; scaled by each country's renters' moves) take a new lease. It costs what a couple with your income (US ^0.4; each country's own) and children (+7% / +16% or the country's ratio) pays now. If the rent passes 60% of net income and a cheaper place is found, you move. The rent shown is the expected one, so it rises smoothly rather than at one guessed moving date. |
-| Housing | Renters buy once the down payment, taxes and fees are saved (keeping 6 months' spending as a buffer) and the loan fits the country's limits. The mortgage follows the country's fixation and term. US and Danish owners refinance when new loans cost a point less. Owned homes follow the repeat-sales price index. |
-| Shortfalls | If money runs short (savings used up), discretionary spending is cut first, by up to half. Then a little is borrowed (unsecured, up to a quarter of a year's income), then all living costs are cut, by up to 30%. With "Cut optional spending before using savings", the cuts start as soon as a working year's income falls short of the regular bills. Retired owners borrow against the home, and the state's minimum income for older people covers the rest. |
+| Housing | Renters buy once the down payment, taxes and fees are saved (keeping 2 months' spending as a buffer; 6 with the typical budget) and the loan fits the country's limits; if the planned home is out of reach, a home 10-30% cheaper is tried. The plan is redone when the purchase is delayed. The mortgage follows the country's fixation and term. US and Danish owners refinance when new loans cost a point less. Owned homes follow the repeat-sales price index. |
+| Shortfalls | The life-cycle plan does not count on unsecured borrowing, so it spends less when savings run out. With the typical budget: if money runs short (savings used up), discretionary spending is cut first, by up to half. Then a little is borrowed (unsecured, up to a quarter of a year's income), then all living costs are cut, by up to 30%. With "Cut optional spending before using savings", the cuts start as soon as a working year's income falls short of the regular bills. Retired owners borrow against the home, and the state's minimum income for older people covers the rest. |
 | Balances | The emergency fund (6 months) is kept in cash. Savings above it are split between deposits and investments as typical households (the bottom 70% by wealth) hold theirs, moving toward the whole household sector's mix as savings grow (halfway at a year's income). Employer pension contributions build a retirement account. |
-| Retirement | From the retirement age for today's young workers, each partner gets a pension: career-average pay relative to the average wage × the OECD net replacement rate, indexed to prices. Savings are drawn down over the years left, until the longer-living partner's projected lifespan. |
+| Retirement | From the retirement age for today's young workers, less how much earlier people actually stop working today than the official age (OECD effective exit age), each partner gets a pension: career-average pay relative to the average wage × the OECD net replacement rate, × the share of a full career worked (from the usual age of starting work by degree), indexed to prices. Savings are drawn down over the years left, until the projected lifespan (the longer-living partner's). |
 
-The tunable behaviour (the spending elasticities, the wealth effect, borrowing limits, how
-far spending is cut) is in one place: `econsim/assumptions.py`.
+The behaviour (patience, risk aversion, the income risks the plan expects, the typical
+budget's elasticities, borrowing limits, how far spending is cut) is in one place:
+`econsim/assumptions.py`.
+
+**The life-cycle plan** (`econsim/consumption.py`) is the standard buffer-stock model of
+consumption (Deaton 1991, Carroll 1997, Gourinchas & Parker 2002), solved by the
+endogenous-grid method. The household knows its expected income, the costs it cannot
+easily cut and its household size year by year, from a run of the model under what it can
+expect at the start (in backtests: the trends of the previous 10 years, and that year's
+rates; no hindsight). It faces lasting and passing shocks to its income (10% each a year)
+and the chance of losing its job at the country's rate. It weighs a year of spending later
+against one now by its patience, and does not plan to borrow unsecured. Saving therefore
+differs between countries because their pay, prices, pensions, rates, housing and risks
+differ, not because a parameter is set per country. In backtests the plan is redone every
+5 years and whenever the planned home purchase is delayed, and expected income follows
+what was actually earned.
 
 ### Careers: today's job market, not full-time averages
 
@@ -506,119 +521,88 @@ through what actually happened, then compared with the **same birth years** in l
 surveys, never with another generation. Forecasts from today are not tuned to look
 plausible.
 
-### United States: the SCF's households
+### Households: the US since 1963, Italy since 1989
 
-`python -m econsim.backtest` starts every couple in the Fed's Survey of Consumer Finances
-whose head was aged 25-60 in the 2004, 2007, ..., 2022 waves (about 10,000 households).
-Each starts from its own ages, degree, children, wages, savings, retirement accounts,
-home, mortgage and student debt.
+`python -m econsim.backtest` starts real households from past wealth surveys - couples and
+people living alone, heads aged 25-60 - and runs each through what actually happened in
+its country, year by year:
 
-They then live through what actually happened (`us_history.csv`, from FRED, BLS and the
-Kenneth French data library): the price of each cost category, rents, home prices, the
-mortgage rate for new loans, stock and bond returns, deposit rates and unemployment. They
-earn their own generation's wages: the median wages of couples of their birth years and
-degree in each later wave.
+- **US:** the Fed's 1962 Survey of Financial Characteristics of Consumers (as "1963"),
+  the 1983 SCF and every SCF from 1989 to 2025.
+- **Italy:** the Bank of Italy's Survey on Household Income and Wealth (SHIW), 1989-2022.
+  Net pay is grossed up with the model's own Italian tax curve.
 
-The results are compared with the same birth years (5-year cohorts) and degree in every
-later wave, on two measures: median wealth (financial assets + home equity − student
-debt) and the share who own. That makes 359 cohort cells, never another generation.
+Each household starts from its own ages, degree, children, wages, savings, retirement
+accounts, home, mortgage and debts. It then lives through its country's history:
+- prices of each cost, wages, rents and home prices;
+- mortgage rates, market returns and deposit rates;
+- unemployment;
+- the tax burden of the time (income tax and contributions as a share of pay, scaled
+  against today's);
+- the age people of its generation actually stopped working (OECD).
 
-Result with the defaults:
+It plans its spending only with what it could see at the time: the trends of the
+previous ten years and that year's rates. Its pay follows its own generation's median in
+later waves, plus its own distance from that median, its own lasting and passing luck,
+and years out of work at the national rate. It may receive an inheritance or a large gift
+at the chance and size the 2022 SCF reports for its age and degree. It is then compared
+with the same birth years, degree and household type in every later wave: median wealth
+in years of the cohort's median wages, the spread, and the share owning their home.
 
-| | Bias | Mean absolute error |
-|---|---|---|
-| Wealth (years of the cohort's median wages) | −0.08 (v0.9: −0.08) | 0.74 (0.74; ~0.5 of it is sampling noise in the survey cells and the model's sample) |
-| Home ownership (percentage points) | −0.5 (−0.5) | 5.3 (5.3) |
-| Spread: 25th / 75th percentile of wealth | +0.03 / −0.68 (+0.07 / −0.68) | |
-| Bottom / top third by wages | −0.52 / +0.10 (−0.44 / +0.10) | |
+The one preference the model has, patience, is estimated here once for both countries
+(`python -m econsim.estimate`; 300 households per wave and type):
 
-By degree:
-
-- Couples with a degree are −0.28 at the median, −0.34 for their top third by pay, and
-  −1.4 for their top quarter of wealth.
-- Couples without a degree are +0.11, with their top quarter on target.
-
-The bias grows with the horizon: −0.02 up to 6 years, −0.46 beyond 12. The top of the
-wealth distribution also reflects inheritances, own businesses and returns above the
-market's, which the model does not have. The bottom third by wages holds about half a
-year's wages too little in every variant. Couples who started young (head under 32) end
-up with about the right wealth (−0.11) but own 8 points too rarely: they hold more in the
-bank and less in a home than the survey's couples.
-
-The backtest found, and fixed, problems that a forward-looking check cannot see:
-
-| Found | Fix |
-|---|---|
-| Wealth 1.9× too high after 3 years, 3× after 21 | Spending: the survey basket raised to national-accounts totals in full (the US Consumer Expenditure Survey records 50-65% of what households spend on several categories), and a calibrated level. A wealth effect of 4% of free savings a year (Carroll, Otsuka & Slacalek 2011 find 2-6 cents per dollar; the backtest cannot pin it down, as few couples hold much above the emergency fund) |
-| The model held 84% of investments in shares, as the household sector does (led by the wealthiest); typical families hold ~50-60% | Portfolios of the bottom 70% by wealth (ECB DWA, SCF) |
-| Low-income couples ran up six-figure debts | A borrowing limit (beyond it, living costs are cut), Medicaid / CHIP, the EITC, and rent and cars that follow income |
-| The SCF's public files state every wave in the latest survey's dollars (2025), not that year's | Each wave converted back to its own year's dollars (CPI). An apparent "ageing" of owned homes (−0.3 to −2.5%/yr vs the price index) was this mistake: in nominal terms SCF owners' homes kept pace with the index (or gained, trading up), so homes now follow it |
-| A price series missing its latest year (car insurance, 2025) silently broke the households that pay it | A missing year counts as the year before |
-| The spending levels were fitted wrongly (v0.9) | See below |
-
-**How the spending levels are fitted.** Each country's level is fitted so that a
-population of couples saves the national household saving rate, measured on what the
-couples *plan* to spend. Until v0.8, the fit used what they ended up spending, after the
-cuts the model makes when money runs short. Those cuts keep saving from falling much below
-zero, so a level far too high still "fitted" wherever the national rate is low: every
-couple's spending was cut instead.
-
-The US level fell from 1.49 to 1.32. The US backtest, which never sees the national rate,
-does best between 1.3 and 1.32:
-
-| US spending level | 1.0 | 1.15 | 1.3 | 1.49 |
-|---|---|---|---|---|
-| Wealth bias | +0.54 | +0.21 | −0.05 | −0.27 |
-| Mean absolute error | 0.87 | 0.75 | 0.74 | 0.77 |
-
-Canada, Italy, the UK, Greece, Bulgaria, Romania and the Baltic states also fell. Where
-the cuts never bound (Germany, France, the Netherlands, ...), nothing changed.
-
-**How strongly spending follows income** (the budget elasticity) is fitted on both
-backtests at once, this one and Europe's below, refitting every country's spending level
-to its national saving rate at each value. With one elasticity for every income, the
-model's households ended up too alike. The top quarter of each cohort, and the top third
-by earnings, held far less than the survey's: a couple in the top 10% of pay saved almost
-nothing.
-
-So the backtest also compares the spread within each cell: the 25th and 75th percentiles
-of wealth, and the median of the bottom and top third by wages. The elasticity may also
-differ below and above the survey couple's income. In the table, wealth is in years of the
-cohort's median wages, and "spread" is the mean absolute error of those four measures; the
-runs used the v0.7 spending levels.
-
-| Below / above | US median bias / MAE | Top quarter | Top third by pay | Spread | Degree / no degree | Europe bias / MAE |
+| Patience | Loss | US wealth bias | US abs. error | Italy wealth bias | Italy abs. error | Ownership bias (US / Italy) |
 |---|---|---|---|---|---|---|
-| 0.8 / 0.8 (v0.6) | −0.36 / 0.78 | −1.36 | −0.79 | 1.31 | −0.60 / −0.11 | +0.28 / 0.89 |
-| 0.6 / 0.6 | −0.54 / 0.84 | −1.37 | −0.65 | 1.41 | −0.61 / −0.48 | +0.17 / 0.91 |
-| 0.8 / 0.4 | −0.41 / 0.77 | −1.22 | −0.48 | 1.30 | −0.59 / −0.25 | +0.24 / 0.89 |
-| 1.0 / 0.8 | −0.28 / 0.79 | −1.30 | −0.76 | 1.29 | −0.58 / +0.04 | +0.39 / 0.91 |
-| 1.0 / 0.4 | −0.29 / 0.77 | −1.12 | −0.42 | 1.27 | −0.56 / −0.03 | +0.35 / 0.90 |
-| **1.0 / 0.4, portfolios that grow with savings (default)** | **−0.27 / 0.77** | **−0.98** | **−0.27** | **1.27** | −0.52 / −0.03 | +0.35 / 0.90 |
+| 0.95 | 1.966 | −0.33 | 2.14 | −1.35 | 1.79 | −11.0 / −6.1 pts |
+| **0.96** | **1.943** | **−0.01** | 2.20 | −1.16 | 1.68 | −10.1 / −5.4 pts |
+| 0.97 | 1.983 | +0.35 | 2.39 | −0.94 | 1.58 | −9.2 / −4.8 pts |
 
-All nine combinations of 0.6 / 0.8 / 1.0 below and 0.4 / 0.6 / 0.8 above were run; 0.6
-below is worse on every US measure. Below the middle, spending is proportional to income:
-the saving rate does not rise with income there (Straub 2019 finds ~0.7 overall). Above
-it, richer households save a larger share (Dynan, Skinner & Zeldes 2004).
+Wealth is in years of the cohort's median wages. The loss is the mean of the two
+countries' absolute median-wealth errors. It is lowest at 0.96, which is also where US
+wealth is unbiased.
 
-Kept:
+**Buying a home.** Renters decide for themselves whether and when to buy
+(`home_buying="when_it_pays"`; `econsim.tenure`). Owning must cost less a year than
+renting the same home. The cost of owning (the user cost) counts:
 
-- **Portfolios that grow with savings.** Savings are held as typical households hold
-  them, moving toward the whole household sector's mix as they grow (wealth-weighted, so
-  led by the wealthiest: more shares). Halfway at 1 year's income fits better than at 3.
+- interest on the loan and on the household's own money tied up in the home;
+- upkeep, property tax, insurance and mortgage insurance, less interest relief (in the
+  US, the income tax that itemising saves, beyond that year's standard deduction);
+- the yearly chance that owners of that age move again, times the costs of selling,
+  buying and moving;
+- this purchase's own costs, spread over the years left;
+- less the rise in prices the household expects (the last ten years' trend, for ten
+  years).
 
-Tested on the same cells and not used, because they gave no clear gain:
+The plan must also expect to live better buying in that year than in any other, or than
+renting for good. A home's value is drawn on in retirement. Lenders and savings must
+allow it. Households change tenure only in a year they move: renters' yearly chances of
+moving (CPS by age, scaled by each country's renter mobility) add up, and each whole move
+is a chance to buy. German, Italian and Dutch renters move a third as often as American
+ones, and buy that much more slowly.
 
-- **A wealth effect that falls as savings grow relative to income** (Fagereng, Holm &
-  Natvik 2021: wealthier households spend less of a windfall). It had no measurable effect
-  (top quarter −1.06 vs −1.12), as few couples hold much above the emergency fund.
-- **Renters saving for a home spend 30% / 50% less on extras until they buy** (Engelhardt
-  1996). Young couples' ownership improved to −6 / −4 points instead of −8, but ownership
-  overall went to +1 / +2.4 points, and wealth was no better. The backtest's renters all
-  plan to buy at once, older ones too.
-- **Keeping only 2 months' spending (or none) after buying**, instead of the emergency
-  fund. Ownership went to −0.2 / +0.1 instead of −0.5, and young couples to −7.8 / −7.6:
-  within noise.
+What this shows:
+
+- **US wealth** comes out right on average across six decades of start years, with the
+  same patience for 1963 and 2022 households. The saving differences between eras come
+  from rates, taxes, prices and pay.
+- **Italy saves too little at any patience**, by about one year of wages. Something
+  specific to Italy is missing, not a different preference. The likely candidates:
+  - inherited homes: about a third of Italian owners' properties appear to have been
+    inherited or given in the SHIW, judging from its acquisition codes, which are
+    unconfirmed;
+  - inheritances in general: the US chances and amounts are used for Italy;
+  - pre-1995 credit rules.
+- **US ownership is 10 points low**, worst for households starting in 1983 and 1989,
+  when mortgage rates were 10-13%. The US user cost of owning computed from the data
+  (7-8% of the price a year) sits above the rent of the same home (5-7%) in almost
+  every year since 1963, so few renters buy. Americans bought anyway: the user cost
+  misses something US buyers value (the security of tenure, a hedge against rising
+  rents, the homes for sale not being for rent). Verbrugge (2008) finds the same gap
+  between user costs and rents. Nothing is tuned to close it.
+- **Italian ownership is 5 points low**: right up to 50, too high from 50 (owners never
+  sell up).
 
 ### Euro area: the HFCS tables
 
@@ -629,6 +613,16 @@ only as PDFs. `tools/hfcs_tables.py` compiles all four waves' tables into
 gross income, by 10-year age band of the reference person, plus each country's fieldwork
 dates. The build converts non-euro countries to their currency.
 
+Two countries' own surveys reach further back, and replace their HFCS rows in the same
+layout:
+
+- **Spain:** the Bank of Spain's Survey of Household Finances (EFF), every wave from
+  2002 to 2024. Its 2011-2020 waves are Spain's HFCS waves. The bank publishes them in
+  2024 euros; the build puts them back in each wave's money with Spain's CPI.
+- **Finland:** Statistics Finland's household wealth survey, 1987 to 2023 (ten waves).
+  Its youngest band is 16-34, used for 25-34. It publishes disposable income only, grossed
+  up with the model's Finnish tax curve at that year's tax level.
+
 `python -m econsim.backtest_eu` then starts a small synthetic population of couples in
 every country and wave, where the survey found households aged 30, 40 and 50:
 
@@ -636,8 +630,7 @@ every country and wave, where the survey found households aged 30, 40 and 50:
   age. Owners and renters come in the survey's proportion (more owners at higher incomes),
   owners with the median home value and debt. Financial assets are scaled so the
   population's median net wealth is the survey's.
-- **Buying.** Renters start trying to buy at the ages at which the same survey's older
-  households own more (start-wave data only); the rest rent for good.
+- **Buying.** Renters decide whether and when to buy, as in the household backtest (above).
 - **History.** The couples live through their country's history (`eu_history.csv`: the
   HICP and each budget line's index, average wages, house prices, rents, ECB rates on new
   mortgages, bond and money-market rates, deposit rates, unemployment, and European stock
@@ -647,29 +640,29 @@ every country and wave, where the survey found households aged 30, 40 and 50:
   wealth without occupational pensions (as the HFCS measures it).
 
 The same method, run on the SCF laid out as HFCS tables (`scf_tables.csv`), checks its own
-error, because the US household backtest gives the answer it should reproduce. At v0.6's
-spending defaults:
+error, because the US household backtest gives the answer it should reproduce:
 
-- Wealth: −0.42 (households: −0.36), with a mean absolute error of 0.66.
-- Ownership: −9.4 points (households: −0.8). Because the couples are built from medians,
-  young renters hold too little to buy on time, so the table method itself reads
-  ownership ~9 points low.
+- Wealth: +0.26 (households: −0.01), with a mean absolute error of 0.65.
+- Ownership: −8.4 points (households: −10.1). The table method reads US ownership about
+  as the household backtest does.
 
-Result for 22 countries, 315 cells (start waves 2010-2017, 3-11 years later):
+Result for 22 countries, 516 cells (start waves 1987-2019, 3-36 years later), at
+patience 0.96:
 
 | | Bias | Mean absolute error |
 |---|---|---|
-| Wealth (years of the cohort's median income) | +0.33 (v0.9: +0.39) | 0.89 (0.91) |
-| Home ownership (percentage points) | −3.9 (−3.3; within the method's own −9) | 5.8 (5.3) |
+| Wealth (years of the cohort's median income) | +0.12 (v0.9.6, 2010-2017 starts: +0.52) | 0.96 (0.99) |
+| Home ownership (percentage points) | −2.9 (−2.7) | 5.9 (5.0) |
 
-The error does not grow with the horizon. By country (mean error, in years of income):
+Ownership in v0.9.6 was set to the survey's own pattern by age; it now comes out of each
+renter's own decision. No country's ownership is off by more than 8.5 points (Germany −3,
+Italy −7, Greece −8, Croatia and Cyprus +7 to +8). By country (mean error, in years of income):
 
-- **Too much wealth:** Croatia (+2.0), Spain (+1.4: the 2012-14 house-price fall and young
-  Spaniards' weak incomes), Cyprus, Estonia, Portugal and Slovenia (+1.0).
-- **Too little:** Italy (−0.7) and Germany (−0.7). In Italy, young households' median
-  wealth triples between 30 and 40, from inheritances and family help the model does not
-  have.
-- Most others are within ±0.5.
+- **Too much wealth:** Croatia (+2.1), Cyprus (+1.7), Portugal (+1.2), Estonia (+1.0).
+- **Too little:** Finland (−0.8), Germany (−0.6) and Italy (−0.5). In Italy, young
+  households' median wealth triples between 30 and 40, from inheritances and family help
+  the model does not have.
+- Most others are within ±0.5, Spain (+0.5) among them across its 2008-2014 crash.
 
 ### Same model in every country
 
@@ -677,18 +670,16 @@ The error does not grow with the horizon. By country (mean error, in years of in
 |---|---|---|
 | Careers | Four situations, the same rules | US: CPS microdata; elsewhere national LFS shares, US pay ratios and moves |
 | Generation gaps | Today's brackets + the part of the gap that lasts | US: CPS ASEC, SCF; Europe: SES earnings (persistence from the US), LFS unemployment |
-| Spending | Survey basket raised to national accounts, × the country's level; the same income, housing, car and wealth responses | Each country's own surveys and accounts |
-| Spending level (shown as "spending surveys do not record") | Fitted so a population of couples (25-64, pay percentiles 25-75, with and without children) saves the national accounts' household net saving rate on planned spending. The rate is the OECD's, else Eurostat's gross rate less the median depreciation gap, and at least 0% (national accounts that show households dissaving mostly miss informal income) | US 1.32, Germany 1.19, Italy 1.19, Spain 1.01, UK 0.93. Hungary and Switzerland are at the 0.7 floor: their national rates include workplace pension saving that the model does not hold as accounts |
+| Spending | The life-cycle plan with one patience for every country; the basket it is spread over: the survey basket raised to national accounts | Each country's own pay, prices, taxes, pensions, rates, housing and risks |
 | Starting wealth by age | The median of households that age, owners and renters | US: SCF couples by degree; euro area: HFCS, all households by age; elsewhere enter yours |
-| Backtests | The same model and behaviour, started in past surveys | US: SCF households; euro area: HFCS tables (checked on the SCF) |
+| Backtests | The same model and behaviour, started in past surveys | US: SFCC 1962, SCF 1983-2025 households; Italy: SHIW 1989-2022 households; euro area: HFCS tables (checked on the SCF) |
 | Savings | Typical households' deposit and stock shares | ECB DWA (euro area), SCF (US); elsewhere the sector moved by the median gap |
 | Homes | Follow the price index and income, and the lending rules | Refinancing only where loans can be repaid without penalty (US, DK) |
 | Means-tested help | OECD tax-benefit curves outside the US | US: EITC, CTC, Medicaid / CHIP |
 
 `python -m econsim.calibrate` prints each country's population saving rate against its
-national accounts (`spending_level.csv`, refitted after every data build). The calibrated
-spending beyond the survey basket is shown as its own line, "spending surveys do not
-record": interest on consumer debt, gifts and transfers, giving, and irregular big costs.
+national accounts: a check, not a fit (nothing is fitted per country).
+`python -m econsim.estimate` estimates the patience on the backtests.
 
 ## Data
 
@@ -826,7 +817,22 @@ them.
   area (HFCS 2021, all households by age only); elsewhere, enter yours.
 - **Generation gaps for Europe** rest on four SES waves in 10-year bands, and borrow from
   the US how long gaps last.
-- **Singles.** The US backtest is on couples: singles are not tested.
+- **Singles** are simulated (one adult, with or without children, one car, a smaller
+  home) and in the backtests, but divorce, widowhood and new partnerships are not: a
+  household keeps its type.
+- **Home ownership** is 10 points low in the US backtest. The user cost of owning sits
+  above the rent of the same home almost every year since 1963, yet Americans bought
+  (above). It is 5 points low in Italy and 3 points low across the HFCS countries. No
+  owner sells up or moves in with family.
+- **Rents.** Italy (OMI registered new leases), Germany (Destatis microcensus, tenancies
+  under 4 years) and Spain (SERPAVI, tax returns) use what tenants pay. Many other
+  countries still use listing-portal asking rents (quality C in `params/housing.csv`).
+  Asking rents run above what tenants sign for and are weighted towards cities, so
+  renting looks dearer there than it is.
+- **Lending rules in the past.** Backtests use today's down payments, payment-to-income
+  limits and terms; only rates are historical (no sourced series of past rules was
+  found).
+- **Italy** saves too little in its backtest at any patience (above).
 - **Renting outside the US.** Every renting value is measured from published tables
   (OECD, Eurostat, national statistics) and checked on US microdata, not computed from
   each country's own microdata (available only to research institutions). The moves are
@@ -834,13 +840,11 @@ them.
   elsewhere it follows how often renters move. Child factors at 1.00 (Ireland, Poland,
   Portugal, Romania) mean the tables show no extra rent for families once income and
   reduced rents are allowed for, more likely a limit of the tables than of families.
-- **Young buyers.** Forward from today, couples who start with little saved rarely manage
-  a down payment. For example, two US graduates at 25 buy at 68 in the default plan, while
-  the US median first-time buyer is 40. This is today's prices and rates set against young
-  couples' saving: the housing squeeze people report. It is a prediction of a method
-  checked on history, not something tuned away. In the backtests, ownership comes out
-  right for couples who started from their real savings (US) or the survey's (euro area),
-  though couples who started young own 8 points too rarely.
+- **Young buyers.** Forward from today, two graduates at 25 buy at 35 in the US and
+  Germany. In Italy, the life-cycle plan saves almost nothing: pensions replace most of
+  pay, so a couple buys only at 69, and a single person never. This is the same gap as
+  Italy's backtest (too little saved at any patience), and a prediction, not something
+  tuned away.
 - **Regional job markets.** Labour-market rates are national: US states use the national
   rates (pay follows each state's full-time earnings).
 - **Field of study.** Pay by degree is a national average gap; field of study, which
@@ -849,11 +853,9 @@ them.
   (quality C). Edit `econsim/params/*.csv` if you know better values.
 - **No budget survey** here for Switzerland, Iceland and Liechtenstein: they use a
   neighbouring country's quantities at local prices, scaled to local incomes.
-- **Hungary and Switzerland** sit at the spending level's floor (0.7). Their national
-  saving rates include workplace pension saving the model does not hold as accounts.
-- **Family help and inheritances** are an input, not a forecast. In Southern Europe they
-  are how many young people buy: in the HFCS backtest, young Italians' wealth triples
-  between 30 and 40, and the model's does not.
+- **Family help and inheritances** are an input in forecasts, not predicted. Backtests
+  draw them at the US chances and amounts (SCF 2022) for every country. In Southern
+  Europe they are larger, and how many young people buy.
 - **Retirement.** There are no survivor pensions, and neither partner dies before the
   horizon. Pension-pot withdrawals are not taxed separately (the OECD net rates tax the
   mandatory pension only). Basic/minimum pensions for people with short careers are

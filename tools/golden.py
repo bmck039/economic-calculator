@@ -5,7 +5,7 @@
 
 A refactor that is meant to change nothing must pass `check` with no differences. The
 plans cover every country, US states, the career model, job loss, owners, US citizens
-abroad, the backtest's history path and the calibration. Results depend on the built data,
+abroad, the backtest's history path and the saving check. Results depend on the built data,
 so they are kept next to it (not in git); `save` again after a deliberate model change.
 """
 
@@ -47,8 +47,14 @@ def plans(store) -> dict[str, tuple[Plan, str | None]]:
         ),
         "one_earner": dict(earners=(Earner(30), Earner(30, works=False))),
         "job_loss": dict(job_loss=JobLoss(earner=0, age=36, months=12)),
-        "protect": dict(job_loss=JobLoss(earner=1, age=33, months=9), protect_savings=True),
+        "protect": dict(
+            job_loss=JobLoss(earner=1, age=33, months=9),
+            protect_savings=True,
+            consumption="budget",
+        ),
         "own_home": dict(earners=(Earner(45), Earner(45)), own_home=True),
+        "single": dict(single=True),
+        "budget": dict(consumption="budget"),
         "early_retire": dict(retirement_age=60, spend_down=False),
         "no_career": dict(career_model=False, job_market="now"),
         "outlooks": dict(
@@ -102,17 +108,17 @@ def run(store) -> dict[str, pd.DataFrame]:
     from econsim.backtest import Backtest
 
     backtest = Backtest(store)
-    simulated = backtest.run(60, workers=4)
+    simulated = backtest.run(60, waves=(1989, 2010), workers=4)
     results["backtest:sims"] = (
         simulated.sort_values(list(simulated.columns)).reset_index(drop=True),
         {},
     )
-    # the calibration population
+    # the saving check's population
     from econsim.calibrate import population_saving
 
     for iso3 in ("USA", "DEU", "ITA"):
         country_data = store.country(iso3)
-        result = population_saving(country_data, us if iso3 == "USA" else None, spending_fit=False)
+        result = population_saving(country_data, us if iso3 == "USA" else None)
         results[f"calibrate:{iso3}"] = (
             pd.DataFrame(result["cells"], columns=["age", "pct", "kids", "rate"]).astype(str),
             {"rate": result["rate"]},

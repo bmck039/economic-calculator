@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .model import TaxPoint
-from .params import parse_rate_brackets
+from .params import parse_rate_brackets, us_standard_deduction
 
 
 def local_rates(
@@ -89,8 +89,8 @@ class USParams:
             [(rate, threshold * price_factor) for rate, threshold in self.brackets_single],
             self.standard_deduction_mfj * price_factor,
             self.standard_deduction_single * price_factor,
-            self.ctc,
-            self.ctc_refundable,
+            self.ctc * price_factor,  # OBBBA: indexed after 2025
+            self.ctc_refundable * price_factor,
             self.feie * price_factor,
             self.housing_base * price_factor,
             self.housing_limit * price_factor,
@@ -288,7 +288,29 @@ def uk_sdlt_first_time(price: float) -> float:
 
 
 # ---------------------------------------------------------------- US residents
-SALT_CAP = 40_000.0  # 2025-2029 (OBBBA); phased down above USD 500k MAGI
+# State and local tax deduction cap (OBBBA s.70120): 40,000 in 2025, 40,400 in 2026, then
+# +1% a year to 2029; back to 10,000 from 2030 (as in 2018-2024; no cap before 2018). In
+# 2025-2029 it falls by 30% of income above 500,000 (2025; 505,000 in 2026, then +1% a
+# year), never below 10,000.
+SALT_CAP_BEFORE_2025 = 10_000.0
+SALT_CAP_2026 = 40_400.0
+SALT_PHASE_DOWN_FROM_2026 = 505_000.0
+SALT_PHASE_DOWN_RATE = 0.3
+SALT_CAP_GROWTH = 0.01
+
+
+def salt_cap(year: int, agi: float) -> float:
+    """The most state and local tax that can be deducted in a tax year (USD)."""
+    if year < 2018:
+        return float("inf")
+    if year <= 2024 or year >= 2030:
+        return SALT_CAP_BEFORE_2025
+    if year == 2025:
+        cap, phase_down_from = 40_000.0, 500_000.0
+    else:
+        growth = (1 + SALT_CAP_GROWTH) ** (year - 2026)
+        cap, phase_down_from = SALT_CAP_2026 * growth, SALT_PHASE_DOWN_FROM_2026 * growth
+    return max(cap - SALT_PHASE_DOWN_RATE * max(agi - phase_down_from, 0.0), SALT_CAP_BEFORE_2025)
 
 
 @dataclass
@@ -341,10 +363,15 @@ def us_resident_tax(
     state_rules: dict | None,
     mortgage_interest: float = 0.0,
     property_tax: float = 0.0,
+    year: int = 2026,
+    deduction_of_the_year: bool = False,
 ) -> USResidentTax:
     """Federal + state + local income tax and employee payroll taxes for a US-resident
     couple (USD/year). Itemises when mortgage interest + SALT beat the standard
-    deduction; child tax credit with the refundable part; earned income tax credit."""
+    deduction; child tax credit with the refundable part; earned income tax credit.
+    deduction_of_the_year (backtests, whose tax level is that year's): itemised
+    deductions count beyond that year's own standard deduction (much lower before 2018),
+    on top of today's."""
     wages = [max(wage, 0.0) for wage in wages]
     fica = sum(us_fica(wage, params) for wage in wages)
     payroll = sum(wages) * _number(state_rules.get("payroll_pct")) / 100 if state_rules else 0.0
@@ -362,13 +389,19 @@ def us_resident_tax(
         share = agi / max(sum(wages), 1e-9)
         state_tax = state_income_tax(agi, married, dependants, state_rules)
         local_tax = agi * local_rate
-        salt = min(state_tax + local_tax + property_tax * share, SALT_CAP)
+        salt = min(state_tax + local_tax + property_tax * share, salt_cap(year, agi))
         itemized = salt + mortgage_interest * share
         standard_deduction = (
             params.standard_deduction_mfj if married else params.standard_deduction_single
         )
         brackets = params.brackets_mfj if married else params.brackets_single
-        tax = bracket_tax(max(agi - max(standard_deduction, itemized), 0), brackets)
+        if deduction_of_the_year:
+            deduction = standard_deduction + max(
+                itemized - us_standard_deduction(year, married, agi), 0.0
+            )
+        else:
+            deduction = max(standard_deduction, itemized)
+        tax = bracket_tax(max(agi - deduction, 0), brackets)
         ctc = params.ctc * n_children
         phase = 400_000 if married else 200_000
         ctc = max(ctc - 0.05 * max(agi - phase, 0), 0)

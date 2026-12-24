@@ -33,6 +33,15 @@ US_HISTORY = {
     "deposit_savings": "SNDR",
     "wage": "AHETPI",
     "unemployment": "UNRATE",
+    # older series that carry the ones above further back (spliced in derive_us_history)
+    "wage_manufacturing": "AHEMAN",  # production workers in manufacturing, 1939-
+    "hpi_fhfa": "USSTHPI",  # FHFA all-transactions index, 1975-
+    "rent_unadjusted": "CUUR0000SEHA",  # CPI rent of primary residence, 1914-
+    # how heavily pay was taxed (derive_us_history: average rates, 1959-)
+    "federal_personal_taxes": "W055RC1",  # federal personal current taxes
+    "personal_income": "PI",
+    "social_insurance": "A061RC1",  # contributions for government social insurance
+    "wages_and_salaries": "A576RC1",
 }
 
 
@@ -53,6 +62,100 @@ def french_annual(fetcher: CachedFetcher, url: str, label: str) -> dict[int, tup
         if len(fields) >= 5 and fields[0].isdigit():
             out[int(fields[0])] = (float(fields[1]), float(fields[4]))
     return out
+
+
+# household sector (S14_S15) national accounts: taxes on income and social contributions
+# paid, and the compensation of employees received (derive_eu_history: their ratios)
+EU_TAX_ITEMS = {("PAID", "D5"): "income_taxes", ("PAID", "D61"): "social_contributions"}
+EU_PAY_ITEM = ("RECV", "D1")
+
+
+def tax_history_europe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    """Taxes on income and social contributions households paid, and the pay employees
+    received, year by year (Eurostat nasa_10_nf_tr, 1995-): how heavily pay was taxed in
+    the past, for backtests."""
+    from econdata.clients import EU_EUROSTAT_CODES, eurostat
+
+    table = eurostat(
+        fetcher,
+        "nasa_10_nf_tr",
+        {"unit": ["CP_MNAC"], "sector": ["S14_S15"]},
+        {"direct": ["PAID", "RECV"], "na_item": ["D5", "D61", "D1"]},
+        since=None,
+        countries=EU_EUROSTAT_CODES,
+    )
+    names = {**EU_TAX_ITEMS, EU_PAY_ITEM: "compensation_of_employees"}
+    table["statistic"] = [
+        names.get((direct, item)) for direct, item in zip(table["direct"], table["na_item"])
+    ]
+    table = table.dropna(subset=["statistic"])
+    return frame(
+        pd.DataFrame(
+            {
+                "iso3": table["iso3"],
+                "statistic": table["statistic"],
+                "period": table["time"],
+                "value": table["value"],
+                "series": "nasa_10_nf_tr",
+            }
+        ),
+        measure="tax_history_eu",
+        frequency="A",
+        unit="million national currency",
+        source="Eurostat national accounts (nasa_10_nf_tr)",
+    )
+
+
+US_HOUSEHOLDS = "TTLHH"  # FRED: total US households (Census CPS), thousands
+
+
+def private_households(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
+    """How many private households each country has, year by year (Eurostat
+    lfst_hhnhtych, thousands; US: Census CPS via FRED TTLHH): with population, persons per
+    household, so housing costs in the cost-of-living index move per home, not per person
+    (smaller households are not a higher price)."""
+    from econdata.clients import EU_EUROSTAT_CODES, eurostat, fred
+
+    table = eurostat(
+        fetcher,
+        "lfst_hhnhtych",
+        {"phhcomp": ["TOTAL"]},
+        {"n_child": ["TOTAL"], "agechild": ["TOTAL"]},
+        since=None,
+        countries=EU_EUROSTAT_CODES,
+    )
+    rows = pd.DataFrame(
+        {
+            "iso3": table["iso3"],
+            "period": table["time"],
+            "value": table["value"],
+            "series": "Eurostat lfst_hhnhtych",
+        }
+    )
+    try:
+        us = fred(fetcher, US_HOUSEHOLDS).dropna()
+        rows = pd.concat(
+            [
+                rows,
+                pd.DataFrame(
+                    {
+                        "iso3": "USA",
+                        "period": pd.to_datetime(us["date"]).dt.year.astype(str),
+                        "value": us["value"],
+                        "series": f"FRED {US_HOUSEHOLDS}",
+                    }
+                ),
+            ]
+        )
+    except FetchError as e:
+        log.warning("US households skipped: %s", str(e)[:120])
+    return frame(
+        rows.assign(statistic="households"),
+        measure="private_households",
+        frequency="A",
+        unit="thousand",
+        source="Eurostat LFS (lfst_hhnhtych); US Census CPS (FRED TTLHH)",
+    )
 
 
 def history_europe(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:

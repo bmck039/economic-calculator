@@ -626,14 +626,15 @@ def retirement_oecd(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """OECD Pensions at a Glance: the normal retirement age for someone who entered the
     labour market at 22 in the reference year (legislated increases, including links to
     life expectancy, applied), today's normal age, and life expectancy at 65 now and as
-    projected for 2065 (UN World Population Prospects)."""
+    projected for 2065 (UN World Population Prospects), and the average age at which
+    people actually left the labour market, year by year since 1970."""
     df = oecd(
         fetcher,
         "OECD.ELS.SPD,DSD_PAG@DF_PAG",
         PENSION_REPLACEMENT_DIMENSIONS,
         {
             "REF_AREA": [iso3 for iso3 in COUNTRIES if iso3 != "LIE"],
-            "MEASURE": ["FRPLF22", "CRPLF22", "LE"],
+            "MEASURE": ["FRPLF22", "CRPLF22", "LE", "ELMEA"],
         },
         None,
     )
@@ -642,6 +643,7 @@ def retirement_oecd(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
         "FRPLF22": "normal_age_future_entrant",
         "CRPLF22": "normal_age_current",
         "LE": "life_expectancy_at_65",
+        "ELMEA": "effective_exit_age",  # average age of leaving the labour market, by year
     }
     out = oecd_rows(
         df,

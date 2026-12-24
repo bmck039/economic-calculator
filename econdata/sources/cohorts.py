@@ -290,6 +290,7 @@ SCF_EDUCATION = {"all": None, "degree": (4, 4), "no_degree": (1, 3)}
 
 
 SCF_HALF_WINDOW = 3
+SCF_FIRST_AGE = 18  # heads of households kept in scf_households
 
 
 def cohort_us_scf(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
@@ -544,10 +545,13 @@ def scf_nominal(fetcher: CachedFetcher):
 
 
 def scf_households(fetcher: CachedFetcher) -> pd.DataFrame:
-    """scf_households.csv: every SCF couple (married or living together) with the head
-    aged 22-64, first implicate, every wave since 1989, in that year's dollars - the
-    starting points for backtesting the simulation against what the same birth years held
-    in later waves."""
+    """scf_households.csv: every SCF family (married or living together: married = 1;
+    single: 2), heads of every age, first implicate, every wave since 1989 - and the
+    Fed's earlier surveys (1962 SFCC, 1983 SCF: econdata.sources.past) - in that year's
+    dollars: the starting points for backtesting the simulation against what the same
+    birth years held in later waves."""
+    from econdata.sources.past import early_us_households
+
     out = []
     for year, households in scf_nominal(fetcher):
         household_id_column = (
@@ -556,17 +560,23 @@ def scf_households(fetcher: CachedFetcher) -> pd.DataFrame:
         households = (
             households.drop_duplicates(household_id_column) if household_id_column else households
         )  # first implicate
-        households = households[(households["MARRIED"] == 1) & households["AGE"].between(22, 64)]
+        households = households[households["AGE"] >= SCF_FIRST_AGE]
         keep = {
             column.lower(): households[column]
             for column in SCF_COLUMNS
-            if column in households and column not in ("YY1", "XX1", "Y1", "MARRIED")
+            if column in households and column not in ("YY1", "XX1", "Y1")
         }
         out.append(pd.DataFrame(keep).assign(year=year))
     if not out:
         raise FetchError("SCF: no waves")
     t = pd.concat(out, ignore_index=True)
     t["wgt"] = t["wgt"] * 5  # the first implicate alone carries a fifth
+    early = early_us_households(fetcher)
+    if not early.empty:
+        early = early[early["age"] >= SCF_FIRST_AGE]
+        t = pd.concat(
+            [early[[column for column in t.columns if column in early]], t], ignore_index=True
+        )
     return t
 
 

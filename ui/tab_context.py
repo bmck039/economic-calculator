@@ -353,14 +353,15 @@ def _real_wages(choices, places_iso3) -> None:
     st.caption(
         "MEAN wages per full-time equivalent. **Solid: deflated by the cost of living.** "
         "The costs people have little control over are counted at what households "
-        "actually spend on them per person: rent and owners' housing, water, energy, "
-        "health care and insurance (national accounts; US health care from the BLS "
+        "actually spend on them: rent and owners' housing, water and energy per household "
+        "(Eurostat / US Census household counts; per person where they are not published), "
+        "health care and insurance per person (national accounts; US health care from the BLS "
         "Consumer Expenditure Survey, because US national accounts count what Medicare and "
         "insurers pay). That includes being pushed up the quality ladder when cheaper homes "
         "disappear, which the CPI leaves out. Everything people can cut back on (food, "
         "clothing, transport, leisure, ...) keeps its price index. **Dotted: deflated by "
         "the CPI**, which prices the same basket at constant quality. Caveat: housing "
-        "spending per person also rises when people choose bigger homes, so the solid line "
+        "spending per household also rises when people choose bigger homes, so the solid line "
         "overstates the squeeze by however much of that was a choice. Years after the "
         "national accounts end move with the CPI. Wages: " + ", ".join(sorted(sources))
     )

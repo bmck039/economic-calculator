@@ -162,7 +162,9 @@ python -m tools.golden check && python -m tools.app_golden check && python -m to
 | `dsti` | debt-service-to-income limit (macroprudential lending rules) |
 | `dwa` | ECB Distributional Wealth Accounts |
 | `eag` | OECD Education at a Glance |
+| `edcl` | SCF education class (1 no high school ... 4 college degree) |
 | `ecb` | European Central Bank |
+| `eff` | Bank of Spain Survey of Household Finances (Encuesta Financiera de las Familias) |
 | `ehis` | European Health Interview Survey |
 | `eitc` | US earned income tax credit |
 | `eu` | European Union |
@@ -186,6 +188,7 @@ python -m tools.golden check && python -m tools.app_golden check && python -m to
 | `ilo` | International Labour Organization |
 | `imf` | International Monetary Fund |
 | `intl` | international (PPP) dollars |
+| `jst` | Jordà-Schularick-Taylor Macrohistory Database |
 | `isced` | International Standard Classification of Education |
 | `iso3`, `iso2` | three- and two-letter ISO 3166 country codes |
 | `iv` | instrumental variables (two-stage least squares) |
@@ -216,6 +219,9 @@ python -m tools.golden check && python -m tools.app_golden check && python -m to
 | `rmse` | root mean squared error |
 | `salt` | US state and local tax deduction |
 | `scf` | Federal Reserve Survey of Consumer Finances |
+| `sfcc` | Federal Reserve 1962-63 Survey of Financial Characteristics of Consumers |
+| `shiw` | Bank of Italy Survey on Household Income and Wealth |
+| `stata` | the Stata statistics package (its .dta files) |
 | `sdlt` | UK stamp duty land tax |
 | `sdmx` | Statistical Data and Metadata eXchange (an API format) |
 | `ses` | Eurostat Structure of Earnings Survey |

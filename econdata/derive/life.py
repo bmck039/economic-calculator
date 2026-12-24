@@ -863,6 +863,19 @@ def derive_pensions(long: pd.DataFrame, context: DeriveContext) -> pd.DataFrame:
                             "source": "OECD Pensions at a Glance (UN WPP)",
                         }
                     )
+        elif statistic == "effective_exit_age":  # every year (men and women averaged)
+            for year, year_rows in statistic_rows.groupby("year"):
+                if int(year) <= datetime.now().year:
+                    rows.append(
+                        {
+                            "iso3": iso3,
+                            "item": "exit_age",
+                            "value": round(float(year_rows["value"].mean()), 2),
+                            "year": int(year),
+                            "source": "OECD Pensions at a Glance: effective age of "
+                            "labour market exit",
+                        }
+                    )
         else:
             statistic_rows = statistic_rows[statistic_rows["year"] == statistic_rows["year"].max()]
             rows.append(

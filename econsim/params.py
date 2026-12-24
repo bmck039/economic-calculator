@@ -52,6 +52,21 @@ def us_states() -> pd.DataFrame:
 
 
 @lru_cache(maxsize=1)
+def _us_standard_deduction() -> pd.DataFrame:
+    return pd.read_csv(PARAMS_FOLDER / "us_standard_deduction.csv", comment="#").set_index("year")
+
+
+def us_standard_deduction(year: int, married: bool, income: float) -> float:
+    """The US federal standard deduction in a tax year (USD of that year); before 1970,
+    10% of income up to USD 1000."""
+    table = _us_standard_deduction()
+    if year < int(table.index.min()):
+        return min(0.1 * income, 1000.0)
+    year = min(year, int(table.index.max()))
+    return float(table.loc[year, "married" if married else "single"])
+
+
+@lru_cache(maxsize=1)
 def us_state_tax() -> pd.DataFrame:
     return pd.read_csv(PARAMS_FOLDER / "us_state_tax.csv", keep_default_na=False).set_index(
         "state"

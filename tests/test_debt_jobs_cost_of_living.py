@@ -206,6 +206,41 @@ def test_cost_of_living_counts_spending_per_person_not_population_growth():
     assert index.set_index("year").loc[2021, "inflation_pct"] == pytest.approx(0.0)
 
 
+def test_smaller_households_are_not_a_higher_price_of_housing():
+    """Housing spending per person rises 10% only because the same people now live in 10%
+    more (smaller) households: per home, nothing changed."""
+    spending = {
+        ("spending", "TOTAL", 2020): 1000.0,
+        ("spending", "TOTAL", 2021): 1030.0,
+        ("spending", "CP041", 2020): 300.0,
+        ("spending", "CP041", 2021): 330.0,
+        ("price_index", "TOTAL", 2020): 100.0,
+        ("price_index", "TOTAL", 2021): 100.0,
+        ("price_index", "CP041", 2020): 100.0,
+        ("price_index", "CP041", 2021): 100.0,
+    }
+    population = tidy(
+        "population",
+        [{"iso3": "DEU", "period": str(year), "value": 80.0} for year in (2020, 2021)],
+        statistic="persons",
+    )
+    households = tidy(
+        "private_households",
+        [
+            {"iso3": "DEU", "period": "2020", "value": 40.0},
+            {"iso3": "DEU", "period": "2021", "value": 44.0},
+        ],
+        statistic="households",
+    )
+    with_households = cost_of_living_index(
+        context_of(consumption(spending), population, households), "DEU"
+    ).set_index("year")
+    without = cost_of_living_index(context_of(consumption(spending), population), "DEU")
+    assert with_households.loc[2021, "inflation_pct"] == pytest.approx(0.0)
+    assert without.set_index("year").loc[2021, "inflation_pct"] == pytest.approx(3.0)
+    assert "per person" in without.set_index("year").loc[2021, "method"]
+
+
 def test_a_thin_us_degree_cell_takes_all_graduates_rate():
     job_finding = tidy(
         "job_finding",

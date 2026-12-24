@@ -3,8 +3,12 @@
 Europe's wealth survey (HFCS, waves 2010, 2014, 2017, 2021) publishes, per country and
 10-year age band of the household's reference person, median net wealth, the share owning
 their home, median home value (owners), financial assets and debt (holders), and gross
-income - but no household records. So each backtest cell starts a small synthetic
-population of couples where a survey found people of one age (30, 40 or 50) in one wave:
+income - but no household records. Two countries' own surveys reach further back and
+replace their HFCS rows, in the same layout: Spain's EFF (Bank of Spain, waves 2002-2024)
+and Finland's household wealth survey (Statistics Finland, 1987-2023; disposable income,
+grossed up with the model's tax curve at that year's tax level). So each backtest cell
+starts a small synthetic population of couples where a survey found people of one age
+(30, 40 or 50) in one wave:
 
   * five income levels (deciles 1, 3, 5, 7, 9 of a lognormal with sigma 0.6) around the
     median household income of that age;
@@ -13,12 +17,11 @@ population of couples where a survey found people of one age (30, 40 or 50) in o
     median debt (scaled by the share in debt), both rising with income^0.5; financial
     assets follow income and tenure (the survey's owner / renter ratio);
   * financial assets scaled so the population's median net wealth is the survey's;
-  * not every renter wants to buy, nor now: renters start trying to buy (then buy as soon
-    as they can afford it) at the ages at which the same survey's older households own
-    more - so many that the cohort would reach the ownership of that survey's 60-year-
-    olds - and the others rent for good (start-wave data only, nothing from the later
-    waves the cell is compared with); where savings alone cannot bring the median down
-    to the survey's, owners owe more (up to 125% of the home's value).
+  * renters decide for themselves whether and when to buy (econsim.tenure: once owning
+    costs less than renting the same home and the plan expects to live better for it,
+    and lenders and savings allow), in a year they move; where savings alone cannot
+    bring the median down to the survey's, owners owe more (up to 125% of the home's
+    value).
 
 Those couples then live through what actually happened in their country (econsim.history:
 prices, wages, home prices, rents, rates, returns, unemployment), earning what their
@@ -46,6 +49,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from .backtest import gross_from_net_table, past_tax_factors
 from .career import RANK_PERSISTENCE
 from .data import DataStore
 from .engine import simulate
@@ -61,12 +65,16 @@ CENTRES = {
     "75+": 80.0,
 }  # typical age of reference persons in each band
 START_AGES = (30, 40, 50)
+# countries' own surveys, in the HFCS layout, in place of their HFCS rows: Spain's EFF
+# (2002 on) and Finland's wealth survey (1987 on) - each country's HFCS waves are among
+# their waves
+NATIONAL_SURVEYS = ("eff_tables.csv", "finland_wealth_tables.csv")
 DECILE_NORMAL_SCORES = np.array([-1.2816, -0.5244, 0.0, 0.5244, 1.2816])  # deciles 1, 3, 5, 7, 9
 SIGMA = 0.6  # spread of household income within an age
+GOLDEN_RATIO_FRACTION = 0.618034  # spreads the renters' move phases evenly over 0-1
 OWN_SLOPE = 1.0  # logit of owning per log income
 SPLIT = 0.6
 MIN_YEARS_BETWEEN_WAVES = 2  # years between waves to compare
-BUY_STEPS = (2, 5, 9, 14, 20, 30)  # years ahead when renters may first try to buy
 
 
 def _weighted_median(x, weights) -> float:
@@ -130,7 +138,7 @@ class Tables:
             by_status.get(k)
             for k in ("Owners - outright", "Owners - with mortgage")
             if by_status.get(k) == by_status.get(k) and by_status.get(k) is not None
-        ]
+        ] or [by_status[k] for k in ("Owners -",) if by_status.get(k) == by_status.get(k)]
         renters = by_status.get("Renters / other")
         if not everyone or not owners or renters is None or renters != renters:
             return 1.3, 0.4
@@ -185,18 +193,6 @@ def population(tables: Tables, wave0: int, age0: float) -> Optional[pd.DataFrame
     debt = 0.0 if debt != debt or debt_share != debt_share else debt
     mortgage_factor = min(1.0, debt_share / own) if own > 0 else 0.0
     owner_ratio, renter_ratio = tables.tenure_ratio(wave0)
-    # renters who will buy, and when: the start wave's ownership by age (a0 -> 60) says
-    # how many more own at each later age; the rest rent for good
-    steps = [age0 + x for x in BUY_STEPS if age0 + x <= 60]
-    ownership_by_age = [own] + [
-        max(tables.at("B3", wave0, buy_age, log=False) / 100, 0) for buy_age in steps
-    ]
-    ownership_by_age = np.maximum.accumulate(np.nan_to_num(ownership_by_age, nan=own))
-    gains = np.diff(ownership_by_age) / (1 - own) if own < 1 else np.zeros(len(steps))
-    buy_plan = [
-        (int(round(buy_age)), share) for buy_age, share in zip(steps, gains) if share > 1e-6
-    ]
-    never = max(1 - sum(share for _, share in buy_plan), 0.0)
     income_levels = np.exp(SIGMA * DECILE_NORMAL_SCORES)
     # P(own | income): logistic in log income, averaging the survey's share
     lower, upper = -20.0, 20.0
@@ -206,11 +202,8 @@ def population(tables: Tables, wave0: int, age0: float) -> Optional[pd.DataFrame
         lower, upper = (intercept, upper) if own_chance.mean() < own else (lower, intercept)
     rows = []
     for income_level, own_level in zip(income_levels, own_chance):
-        kinds = (
-            [(True, int(round(age0)), own_level)]
-            + [(False, buy_age, (1 - own_level) * share) for buy_age, share in buy_plan]
-            + [(False, None, (1 - own_level) * never)]
-        )
+        # renters decide for themselves whether and when to buy (econsim.tenure)
+        kinds = [(True, int(round(age0)), own_level), (False, None, 1 - own_level)]
         for owner, buy_age, weight in kinds:
             if weight <= 1e-9:
                 continue
@@ -267,7 +260,6 @@ def population(tables: Tables, wave0: int, age0: float) -> Optional[pd.DataFrame
         nw=net_worth,
         inc=income,
         own=own,
-        never=never,
         start_nw_fit=median_net_worth(financial_scale, mortgage_scale),
     )
     return couples
@@ -357,13 +349,10 @@ def _one(job):
         start_year=job["y0"],
         horizon_age=age + job["years"] - 1,
         marriage_age=age,
-        buy_house_age=age
-        if job["own"]
-        else (
-            None
-            if job["buy_age"] != job["buy_age"] or job["buy_age"] is None
-            else int(job["buy_age"])
-        ),
+        buy_house_age=age,
+        home_buying="when_it_pays",
+        # the renters of a cell wait different times for their next move
+        renter_move_phase=(job["hh"] * GOLDEN_RATIO_FRACTION) % 1.0,
         own_home=job["own"],
         home_value_now=job["home"] if job["own"] else None,
         mortgage_now=job["mort"] if job["own"] else None,
@@ -487,10 +476,60 @@ def score(cells: pd.DataFrame) -> dict:
 
 
 def load_tables(store, us: bool = False) -> pd.DataFrame:
+    """The survey tables: the HFCS - with Spain's and Finland's own surveys (the EFF,
+    2002 on, whose 2011-2020 waves are Spain's HFCS waves; Statistics Finland's, 1987 on)
+    in place of their HFCS rows - or (us) the SCF in the same layout."""
     path = store.folder / ("scf_tables.csv" if us else "hfcs_tables.csv")
     if not path.exists() and not us:
         path = Path(__file__).resolve().parents[1] / "reference" / "hfcs_tables.csv"
-    return pd.read_csv(path)
+    tables = pd.read_csv(path)
+    if us:
+        return tables
+    for name in NATIONAL_SURVEYS:
+        national = store.folder / name
+        if national.exists():
+            survey = pd.read_csv(national)
+            tables = pd.concat(
+                [tables[~tables["iso3"].isin(set(survey["iso3"]))], survey], ignore_index=True
+            )
+    return with_gross_income(store, tables)
+
+
+def with_gross_income(store, tables: pd.DataFrame) -> pd.DataFrame:
+    """Gross household income (table I1) where a survey publishes only disposable
+    income (I1N): grossed up with the model's own tax curve for the country at the
+    income year's average wage (the data year's, moved by the wage index) and that
+    year's tax level, as the household backtest does Italy's net pay (econsim.backtest)."""
+    net = tables[tables["table"] == "I1N"]
+    if net.empty:
+        return tables
+    history = pd.read_csv(store.folder / "eu_history.csv")
+    reference = tables[(tables["table"] == "REF") & (tables["indicator"] == "income_year_mid")]
+    income_year = reference.set_index(["iso3", "wave"])["value"]
+    gross_rows = []
+    for iso3, rows in net.groupby("iso3"):
+        country_data = store.country(iso3)
+        wages = history[(history["iso3"] == iso3) & (history["series"] == "wage")]
+        wages = wages.set_index("year")["value"]
+        base_year = int(str(country_data.average_wage.year or country_data.data_year)[:4])
+        base_year = base_year if base_year in wages.index else int(wages.index.max())
+        for wave, wave_rows in rows.groupby("wave"):
+            year = int(income_year.get((iso3, wave), wave))
+            year = min(max(year, int(wages.index.min())), int(wages.index.max()))
+            average_wage = country_data.average_wage.value * wages[year] / wages[base_year]
+            to_gross = gross_from_net_table(
+                average_wage,
+                country_data,
+                past_tax_factors(history, iso3, year, country_data.data_year),
+            )
+            # a household's income split over two earners as the backtest's couples
+            thousand = 1000.0
+            net_income = wave_rows["value"].to_numpy(float) * thousand
+            gross = to_gross(net_income * SPLIT) + to_gross(net_income * (1 - SPLIT))
+            gross_rows.append(
+                wave_rows.assign(table="I1", indicator="income_median", value=gross / thousand)
+            )
+    return pd.concat([tables, *gross_rows], ignore_index=True)
 
 
 def main():

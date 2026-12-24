@@ -170,15 +170,19 @@ def price_paths(
         home_growth = home_trend / 100 if home_trend is not None and t <= 10 else real_home_growth
         rent_growth = rent_trend / 100 if rent_trend is not None and t <= 10 else real_home_growth
         if history is not None and t - 1 < history.n():
+            # a year the series does not reach: prices kept pace with that year's real
+            # wages (not today's trend: that would carry the present into the past)
+            wage_growth = history.wage_real[t - 1]
+            in_step_with_wages = wage_growth if wage_growth == wage_growth else 0.0
             home_growth = (
                 history.home_real[t - 1]
                 if history.home_real[t - 1] == history.home_real[t - 1]
-                else home_growth
+                else in_step_with_wages
             )
             rent_growth = (
                 history.rent_real[t - 1]
                 if history.rent_real[t - 1] == history.rent_real[t - 1]
-                else rent_growth
+                else in_step_with_wages
             )
         real_home_prices.append(real_home_prices[-1] * (1 + home_growth))
         real_rents.append(real_rents[-1] * (1 + rent_growth))
@@ -539,6 +543,9 @@ def mortgage_terms(
     return down_payment_min, term, rate, fixed_all
 
 
+LOW_SPENDING_SHARE = 0.8  # warn below this share of a typical household's spending
+
+
 def summarise(
     df: pd.DataFrame,
     plan: Plan,
@@ -549,7 +556,7 @@ def summarise(
     warnings: list[str],
 ) -> dict:
     """Retirement figures (start-year money) and the warnings that need the whole run."""
-    squeezed = df[df["spending_squeeze"] > 0]
+    squeezed = df[df["spending_squeeze"] > 0.005 * df["expenses_recurring"]]  # not rounding
     if not squeezed.empty:
         cut = squeezed["spending_squeeze"] / (
             squeezed["expenses_recurring"] + squeezed["spending_squeeze"]
@@ -560,6 +567,19 @@ def summarise(
             "out, clothes, furnishings - then, beyond a small overdraft, other "
             f"living costs) was cut by up to {cut.max():.0%} of the budget."
         )
+    if "spending_constrained" in df:
+        # the life-cycle plan: years it had nothing left to draw on and spent well below
+        # what a typical household with its income spends (living on what comes in is
+        # normal for the young: no warning)
+        relative = df["consumption"] / df["consumption_norm"].replace(0, float("nan"))
+        held = df[df["spending_constrained"].astype(bool) & (relative < LOW_SPENDING_SHARE)]
+        if not held.empty:
+            warnings.append(
+                f"Spending fell to as little as {relative[held.index].min():.0%} of a "
+                f"typical household's in {len(held)} year(s) (ages {int(held['age1'].min())}-"
+                f"{int(held['age1'].max())}): savings were used up and the regular bills "
+                "left little for day-to-day spending."
+            )
     if (df["liquid"] < 0).any():
         age = int(df.loc[df["liquid"] < 0, "age1"].iloc[0])
         low = df.loc[df["liquid"].idxmin()]

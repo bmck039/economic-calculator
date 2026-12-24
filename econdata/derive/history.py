@@ -32,17 +32,120 @@ def derive_part_time(long: pd.DataFrame, context: DeriveContext) -> pd.DataFrame
     ).reset_index(drop=True)
 
 
+def splice(recent: pd.Series, older: pd.Series) -> pd.Series:
+    """An index carried back before its first year by an older index's changes."""
+    recent, older = recent.dropna(), older.dropna()
+    if recent.empty:
+        return older
+    first = int(recent.index.min())
+    if first not in older.index or not older[first] > 0:
+        return recent
+    earlier = older[older.index < first] * recent[first] / older[first]
+    return pd.concat([earlier, recent]).sort_index()
+
+
+def prepend(recent: pd.Series, older: pd.Series) -> pd.Series:
+    """A rate carried back before its first year by an older series' values."""
+    recent, older = recent.dropna(), older.dropna()
+    if recent.empty:
+        return older
+    return pd.concat([older[older.index < recent.index.min()], recent]).sort_index()
+
+
+def macrohistory_series(long: pd.DataFrame, iso3: str) -> dict[str, pd.Series]:
+    """The Macrohistory Database's series for one country (statistic -> by year)."""
+    rows = long[(long["measure"] == "macrohistory") & (long["iso3"] == iso3)].dropna(
+        subset=["value", "year"]
+    )
+    return {
+        statistic: group.set_index(group["year"].astype(int))["value"].astype(float)
+        for statistic, group in rows.groupby("statistic")
+    }
+
+
+US_SPLICES = (  # series <- the older series that carries it back
+    ("wage", "wage_manufacturing", "AHEMAN (manufacturing production workers)"),
+    ("hpi", "hpi_fhfa", "FHFA all-transactions index"),
+    ("rent", "rent_unadjusted", "CPI rent, not seasonally adjusted"),
+    ("cpi:rent", "rent_unadjusted", "CPI rent, not seasonally adjusted"),
+)
+US_TAX_RATES = (  # how heavily pay was taxed: % (average over all households)
+    (
+        "income_tax_rate",
+        "federal_personal_taxes",
+        "personal_income",
+        "BEA via FRED: federal personal current taxes / personal income",
+    ),
+    (
+        "payroll_tax_rate",
+        "social_insurance",
+        "wages_and_salaries",
+        "BEA via FRED: contributions for government social insurance / wages and salaries",
+    ),
+)
+MORTGAGE_SPREAD_YEARS = (1972, 1990)  # years whose mortgage-over-10-year spread carries
+#                                       the mortgage rate back before 1971
+
+
 def derive_us_history(long: pd.DataFrame, context: DeriveContext) -> pd.DataFrame:
+    """us_history.csv: what US prices, rates, returns and wages did, year by year - each
+    series carried back with older ones where it starts late (FRED's older series, then
+    the Macrohistory Database), so backtests can start in the 1960s."""
     rows = long[long["measure"] == "history"].dropna(subset=["value", "year"])
-    return (
+    series = {
+        statistic: group.set_index(group["year"].astype(int))["value"].astype(float)
+        for statistic, group in rows.groupby("statistic")
+    }
+    sources = {
+        statistic: str(group["series"].iloc[0]) for statistic, group in rows.groupby("statistic")
+    }
+    older = macrohistory_series(long, "USA")
+    for name, helper, label in US_SPLICES:
+        if name in series and helper in series:
+            series[name] = splice(series[name], series[helper])
+            sources[name] += f"; earlier: {label}"
+    for name, statistic, function in (
+        ("hpi", "hpi", splice),
+        ("cpi", "cpi", splice),
+        ("y10", "y10", prepend),
+        ("unemployment", "unemployment", prepend),
+    ):
+        if name in series and statistic in older:
+            series[name] = function(series[name], older[statistic])
+            sources[name] += "; earlier: Macrohistory Database"
+    if "mortgage30" in series and "y10" in series:
+        mortgage_rates, yield_10_year = series["mortgage30"], series["y10"]
+        both = [
+            year
+            for year in range(MORTGAGE_SPREAD_YEARS[0], MORTGAGE_SPREAD_YEARS[1] + 1)
+            if year in mortgage_rates.index and year in yield_10_year.index
+        ]
+        if both:
+            spread = float(np.mean([mortgage_rates[y] - yield_10_year[y] for y in both]))
+            series["mortgage30"] = prepend(mortgage_rates, yield_10_year + spread)
+            sources["mortgage30"] += f"; earlier: 10-year yield + {spread:.2f} pp"
+    for name, numerator, denominator, label in US_TAX_RATES:
+        if numerator in series and denominator in series:
+            series[name] = (100 * series[numerator] / series[denominator]).dropna()
+            sources[name] = label
+    helpers = {helper for _, helper, _ in US_SPLICES} | {
+        part for _, numerator, denominator, _ in US_TAX_RATES for part in (numerator, denominator)
+    }
+    table = [
         pd.DataFrame(
             {
-                "series": rows["statistic"],
-                "year": rows["year"].astype(int),
-                "value": rows["value"],
-                "source": rows["series"],
+                "series": name,
+                "year": values.index,
+                "value": values.to_numpy(),
+                "source": sources[name],
             }
         )
+        for name, values in series.items()
+        if name not in helpers
+    ]
+    return (
+        pd.concat(table, ignore_index=True)
+        .dropna(subset=["value"])
         .sort_values(["series", "year"])
         .reset_index(drop=True)
     )
@@ -147,6 +250,7 @@ def derive_eu_history(long: pd.DataFrame, context: DeriveContext) -> pd.DataFram
                 out[key] = (annual, source)
         if "tbill3m" in out:
             out["tbill_return"] = out["tbill3m"]
+        _carry_back(out, macrohistory_series(long, iso3))
         # mortgage rates before the series starts (outside the euro: 2018-): the 10-year
         # yield plus the country's own median spread where both exist
         if "mortgage30" in out and "y10" in out:
@@ -183,6 +287,8 @@ def derive_eu_history(long: pd.DataFrame, context: DeriveContext) -> pd.DataFram
                     pd.Series(row),
                     "Kenneth French Europe market, in local currency (World Bank exchange rates)",
                 )
+        _carry_equity_back(out, macrohistory_series(long, iso3))
+        out.update(_tax_rates(complete, iso3))
         for key, (series, source) in out.items():
             rows += [
                 {
@@ -200,6 +306,75 @@ def derive_eu_history(long: pd.DataFrame, context: DeriveContext) -> pd.DataFram
         if rows
         else pd.DataFrame()
     )
+
+
+EU_INDEX_SPLICES = (("cpi", "cpi"), ("wage", "wage"), ("hpi", "hpi"))
+EU_RATE_PREPENDS = (
+    ("y10", "y10"),
+    ("tbill3m", "tbill3m"),
+    ("tbill_return", "tbill_return"),
+    ("unemployment", "unemployment"),
+)
+
+
+def _carry_back(out: dict, older: dict[str, pd.Series]) -> None:
+    """Carry a European country's series back with the Macrohistory Database (the
+    countries it covers): indices by their changes, rates as they were. Rents: its rent
+    index, else rental yield x home prices. Stock returns: its total returns before the
+    European market series starts (_carry_equity_back). Builder: changes `out`."""
+    if not older:
+        return
+    label = "; earlier: Macrohistory Database"
+    for name, statistic in EU_INDEX_SPLICES:
+        if statistic in older and name in out:
+            out[name] = (splice(out[name][0], older[statistic]), out[name][1] + label)
+    rents = older.get("rent", pd.Series(dtype=float))
+    if rents.empty and "rent_yield" in older and "hpi" in older:
+        rents = (older["rent_yield"] * older["hpi"]).dropna()
+    for name in ("rent", "cpi:rent"):
+        if name in out and not rents.empty:
+            out[name] = (splice(out[name][0], rents), out[name][1] + label)
+    for name, statistic in EU_RATE_PREPENDS:
+        if statistic in older:
+            recent, source = out.get(name, (pd.Series(dtype=float), "Macrohistory Database"))
+            out[name] = (prepend(recent, older[statistic]), source + label)
+
+
+def _tax_rates(complete: pd.DataFrame, iso3: str) -> dict:
+    """How heavily pay was taxed, year by year: households' taxes on income and social
+    contributions paid, % of the compensation of employees (Eurostat national accounts)."""
+    rows = complete[(complete["measure"] == "tax_history_eu") & (complete["iso3"] == iso3)]
+    by_statistic = {
+        statistic: group.groupby(group["year"].astype(int))["value"].sum()
+        for statistic, group in rows.groupby("statistic")
+    }
+    pay = by_statistic.get("compensation_of_employees")
+    if pay is None:
+        return {}
+    out = {}
+    for name, statistic in (
+        ("income_tax_rate", "income_taxes"),
+        ("payroll_tax_rate", "social_contributions"),
+    ):
+        if statistic in by_statistic:
+            rate = (100 * by_statistic[statistic] / pay).dropna()
+            if len(rate):
+                out[name] = (
+                    rate,
+                    f"Eurostat nasa_10_nf_tr: {statistic} / compensation of employees",
+                )
+    return out
+
+
+def _carry_equity_back(out: dict, older: dict[str, pd.Series]) -> None:
+    """Stock-market total returns before the European market series starts (Macrohistory
+    Database). Builder: changes `out`."""
+    if "equity_return" in older:
+        recent, source = out.get("equity_return", (pd.Series(dtype=float), ""))
+        out["equity_return"] = (
+            prepend(recent, older["equity_return"]),
+            (source + "; earlier: " if source else "") + "Macrohistory Database",
+        )
 
 
 def hfcs_tables(long: pd.DataFrame | None = None) -> pd.DataFrame:

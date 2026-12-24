@@ -83,13 +83,16 @@ def test_more_rent_less_wealth_and_more_pay_more_wealth(store):
             )
 
         # couples without children, who save (with children many live pay cheque to pay
-        # cheque, and then more rent means less spending, not less wealth)
+        # cheque, and then more rent means less spending, not less wealth); spending set
+        # by the budget (in the life-cycle plan, rent that stays higher in retirement is
+        # a reason to save MORE: below)
         custom_plan = base(
             iso3,
             buy_house_age=None,
             horizon_age=None,
             rent=country_data.rent.value,
             child_ages=(None, None),
+            consumption="budget",
         )
         higher_rent = replace(custom_plan, rent=country_data.rent.value * 1.3)
         # a couple living pay cheque to pay cheque cuts other spending instead: no richer
@@ -107,6 +110,30 @@ def test_more_rent_less_wealth_and_more_pay_more_wealth(store):
             ) < net_worth_at_end(saver), iso3
 
 
+def test_life_cycle_more_rent_less_spending_and_more_pay_more_wealth(store):
+    """The life-cycle plan: a higher rent for life is paid for with less spending in
+    every year; higher pay means more wealth."""
+    for iso3 in ("DEU", "USA", "ITA", "POL"):
+        country_data = store.country(iso3)
+        custom_plan = base(
+            iso3,
+            buy_house_age=None,
+            horizon_age=None,
+            rent=country_data.rent.value,
+            child_ages=(None, None),
+        )
+        higher_rent = replace(custom_plan, rent=country_data.rent.value * 1.3)
+        now, then = run(store, custom_plan).years, run(store, higher_rent).years
+        assert (then["consumption"] <= now["consumption"] + 1.0).all(), iso3
+        if "p75" in country_data.earnings:
+            rich = replace(custom_plan, earners=(Earner(23, "p75"), Earner(24, "p75")))
+            working = ~now["retired"].astype(bool)
+            assert (
+                run(store, rich).years.loc[working, "net_worth"].iloc[-1]
+                > now.loc[working, "net_worth"].iloc[-1]
+            ), iso3
+
+
 def test_purchase_event_matches_ownership(store):
     for iso3 in countries(store):
         result = run(store, base(iso3))
@@ -120,8 +147,9 @@ def test_purchase_event_matches_ownership(store):
 
 
 def test_saving_rate_does_not_trend_with_economic_growth_alone(store):
-    """With a flat career and no life events, faster economy-wide wage growth must not
-    raise the saving rate over time (spending norms rise with average incomes). Not the
+    """Spending set by the budget, a flat career and no life events: faster economy-wide
+    wage growth must not raise the saving rate over time (spending norms rise with
+    average incomes). Not the
     US: its brackets are indexed to prices, so real growth means bracket creep."""
     from econsim.engine import simulate
 
@@ -135,6 +163,7 @@ def test_saving_rate_does_not_trend_with_economic_growth_alone(store):
             buy_house_age=None,
             horizon_age=60,
             unemployment_risk=False,
+            consumption="budget",  # the life-cycle plan rightly borrows against growth
         )
         saving_change = {}
         for growth_pct in (0.0, 2.0):
@@ -190,3 +219,26 @@ def test_pension_only_keeps_savings_and_households_hold_deposits(store):
             ~years["retired"].astype(bool), "net_worth"
         ].iloc[-1]  # noqa
         assert net_worth_at_retirement(all_in.years) > net_worth_at_retirement(down.years), iso3
+
+
+def test_a_single_person_earns_alone_and_is_a_household_of_one(store):
+    custom_plan = base("DEU", buy_house_age=None, child_ages=(None, None))
+    couple = run(store, custom_plan).years
+    single = run(store, replace(custom_plan, single=True)).years
+    assert (single["household_size"].iloc[:3] == 1.0).all()
+    assert single["gross"].iloc[0] < 0.7 * couple["gross"].iloc[0]
+    assert single["consumption"].iloc[0] < couple["consumption"].iloc[0]
+
+
+def test_an_unforeseen_inheritance_is_kept_and_spent_over_time(store):
+    custom_plan = base("DEU", buy_house_age=None, child_ages=(None, None), horizon_age=70)
+    without = run(store, custom_plan).years.set_index("age1")
+    with_it = run(
+        store, replace(custom_plan, inheritances_received=((40, 100_000.0),))
+    ).years.set_index("age1")
+    assert with_it.loc[:39, "net_worth"].equals(without.loc[:39, "net_worth"])
+    assert with_it.loc[40, "net_worth"] > without.loc[40, "net_worth"] + 80_000
+    # spent over time: more spending in every later year, at most a third in one year
+    # (windfalls: 20-50% within the year, Fagereng, Holm & Natvik 2021)
+    later = with_it.loc[41:60, "consumption"] - without.loc[41:60, "consumption"]
+    assert (later > 0).all() and later.max() < 100_000 / 3

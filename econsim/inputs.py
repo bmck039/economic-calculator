@@ -231,13 +231,30 @@ def _price_outlook(plan: Plan, country_data: CountryData, out: dict) -> None:
 def _years_ahead(plan: Plan, country_data: CountryData, out: dict) -> None:
     """Retirement age and the horizon."""
     retirement_age = country_data.retirement_age
-    out["retirement_age"] = _pick(
-        plan.retirement_age,
+    default = (
         retirement_age
         if retirement_age is not None
-        else Sourced(67.0, "age", "assumption: no OECD data", None, True, "C"),
-        "age",
+        else Sourced(67.0, "age", "assumption: no OECD data", None, True, "C")
     )
+    exits, normal_now = country_data.exit_age, country_data.retirement_age_now
+    if retirement_age is not None and exits and normal_now:
+        # people leave work as far before the normal age as they do now (early
+        # retirement, disability, unemployment near the end of a career)
+        latest = max(exits)
+        gap = max(normal_now - exits[latest], 0.0)
+        default = Sourced(
+            round(retirement_age.value - gap, 1),
+            "age",
+            f"OECD Pensions at a Glance: the normal age for today's entrants "
+            f"({retirement_age.value:g}) less how far before the normal age people leave "
+            f"work now ({gap:.1f} years: average exit age {exits[latest]:.1f} in {latest}, "
+            f"normal age {normal_now:g})",
+            retirement_age.year,
+            False,
+            "B",
+            "men and women averaged",
+        )
+    out["retirement_age"] = _pick(plan.retirement_age, default, "age")
     out["horizon_age"] = _pick(plan.horizon_age, horizon_default(plan, country_data), "age")
 
 
@@ -755,11 +772,13 @@ def horizon_default(plan: Plan, country_data: CountryData) -> Sourced:
     """P1 age to plan to: the longer-living partner's projected age at death (women's
     life expectancy at 65 in the year each partner turns 65) + a last-survivor margin."""
     best, how = None, ""
-    for e in plan.earners:
+    adults = plan.earners[:1] if plan.single else plan.earners
+    margin = 0.0 if plan.single else LAST_SURVIVOR_YEARS
+    for e in adults:
         life_expectancy = life_expectancy_65(country_data, plan.start_year + 65 - e.age)
         if life_expectancy is None:
             continue
-        horizon = life_expectancy + LAST_SURVIVOR_YEARS + (plan.earners[0].age - e.age)
+        horizon = life_expectancy + margin + (plan.earners[0].age - e.age)
         if best is None or horizon > best:
             best = horizon
             how = (
@@ -776,6 +795,8 @@ def horizon_default(plan: Plan, country_data: CountryData) -> Sourced:
         None,
         True,
         "B",
-        f"{how}, + {LAST_SURVIVOR_YEARS:g} years because a couple"
+        how
+        if plan.single
+        else f"{how}, + {LAST_SURVIVOR_YEARS:g} years because a couple"
         " plans for the longer-living partner",
     )

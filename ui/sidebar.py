@@ -8,12 +8,16 @@ from types import SimpleNamespace
 import streamlit as st
 
 from econsim import params
+from econsim.assumptions import PATIENCE
 from econsim.inputs import horizon_default, resolve
 from econsim.model import EDUCATION, Earner, Plan
 from ui import settings
 from ui.common import DEGREE_SHORT, flag, source_label
 from ui.names import global_key, place_key
 from ui.settings import follow
+
+LIFE_CYCLE = "Planned over a lifetime"
+TYPICAL_BUDGET = "A typical household's budget"
 
 
 def render(store, countries: list[tuple[str, str]]) -> SimpleNamespace:
@@ -104,9 +108,19 @@ def _place(choices: SimpleNamespace) -> None:
 def _partners(choices: SimpleNamespace) -> None:
     """Ages, pay, degrees, jobs, careers, retirement and the horizon."""
     with st.sidebar.expander("👫 Partners & career", expanded=True):
+        choices.single = st.checkbox(
+            "One person living alone",
+            False,
+            key=global_key("living_alone"),
+            help="A single adult (with or without children): only partner 1 earns, one "
+            "car, a smaller home and the living costs of a one-adult household. "
+            "Partner 2's settings are then ignored.",
+        )
         left, right = st.columns(2)
         choices.age1 = left.number_input("Partner 1 age", 18, 70, 23, key=global_key("p1_age"))
-        choices.age2 = right.number_input("Partner 2 age", 18, 70, 24, key=global_key("p2_age"))
+        choices.age2 = right.number_input(
+            "Partner 2 age", 18, 70, 24, key=global_key("p2_age"), disabled=choices.single
+        )
         percentile_options = [
             percentile
             for percentile in ("p10", "p25", "median", "p75", "p90")
@@ -340,7 +354,9 @@ def _partners(choices: SimpleNamespace) -> None:
 def _family(choices: SimpleNamespace) -> None:
     """Marriage, children, parental leave, childcare."""
     with st.sidebar.expander("💍 Marriage & kids"):
-        choices.married = st.checkbox("Get married", True, key=global_key("get_married"))
+        choices.married = st.checkbox(
+            "Get married", True, key=global_key("get_married"), disabled=choices.single
+        )
         choices.marriage_age = st.number_input(
             "Marriage at P1 age",
             18,
@@ -733,8 +749,9 @@ def _emergencies(choices: SimpleNamespace) -> None:
             "Cut optional spending before using savings",
             False,
             key=global_key("cut_before_savings"),
-            help="In any working year when income doesn't cover the regular bills (a job loss, "
-            "a new baby, rent rising faster than pay), cut eating out, recreation, "
+            help="Only when spending follows a typical household's budget (Other costs & "
+            "options). In any working year when income doesn't cover the regular bills "
+            "(a job loss, a new baby, rent rising faster than pay), cut eating out, recreation, "
             "clothing, furnishings and similar - by up to half - before touching savings. "
             "Off: like most households, keep spending and use savings, and cut only once "
             "they run out (then borrow a little, then cut everything else).",
@@ -952,6 +969,34 @@ def _other_costs(choices: SimpleNamespace) -> None:
             disabled=choices.iso3 != "IRL",
             key=global_key("private_health"),
         )
+        choices.consumption = st.radio(
+            "How day-to-day spending is decided",
+            [LIFE_CYCLE, TYPICAL_BUDGET],
+            key=global_key("spending_decided"),
+            help="Planned over a lifetime: each year the household spends what is best "
+            "for it given its income, savings, what it expects to earn and pay later, "
+            "interest rates and the risk of losing income (a life-cycle consumption "
+            "plan; the same patience everywhere, estimated on historical backtests "
+            "in the US and Italy). Saving then differs between countries because their "
+            "pay, prices, pensions and rates differ - it is not tuned per country. "
+            "Typical budget: spend what a typical household with this income spends "
+            "(budget surveys), cutting only when money runs short.",
+        )
+        budget = choices.consumption == TYPICAL_BUDGET
+        choices.patience = st.slider(
+            "Patience (weight on next year vs this year)",
+            0.90,
+            1.0,
+            float(PATIENCE),
+            0.005,
+            format="%.3f",
+            disabled=budget,
+            key=global_key("patience"),
+            help="How much a year of spending later counts against one now, in the "
+            "lifetime plan. The default is the value at which real households, started "
+            "from past wealth surveys, end up with the wealth their generation really "
+            "had. Higher: save more.",
+        )
         choices.spending_elasticity = st.slider(
             "How much spending follows income (below a typical couple's)",
             0.0,
@@ -966,6 +1011,7 @@ def _other_costs(choices: SimpleNamespace) -> None:
             "including the spread within each generation; euro area: HFCS "
             "tables).",
             key=global_key("spending_elasticity"),
+            disabled=not budget,
         )
         choices.spending_elasticity_high = st.slider(
             "... and above a typical couple's income",
@@ -978,6 +1024,7 @@ def _other_costs(choices: SimpleNamespace) -> None:
             "incomes, the top third of earners in the backtest ended up "
             "with too little.",
             key=global_key("spending_elasticity_high"),
+            disabled=not budget,
         )
         choices.survey_correction_default = 1.0
         choices.survey_correction = st.slider(
@@ -987,15 +1034,15 @@ def _other_costs(choices: SimpleNamespace) -> None:
             choices.survey_correction_default,
             0.05,
             key=choices.place_key("survey_correction"),
+            disabled=not budget,
             help="Household budget surveys record less than national accounts "
             "(e.g. food ~65-80%, clothes, alcohol and eating out about half; "
             "Eurostat budget surveys vs national accounts, US Consumer "
             "Expenditure Survey vs BEA consumption). 1 = scale each category up "
             "to the national-accounts level; 0 = raw survey. Part of the gap is "
             "the very rich, non-profits and the informal economy, but the "
-            "default adds back all of it: with it, couples accumulate about what "
-            "they really did (backtests on the Fed's SCF and the ECB's HFCS) "
-            "and each country saves its national household saving rate.",
+            "default adds back all of it. Only when spending follows a typical "
+            "budget.",
         )
 
 

@@ -59,10 +59,13 @@ EDUCATION_FALLBACK = {
 }
 QUANTILES = (10, 25, 50, 75, 90)
 QUANTILE_OF_PERCENTILE = {"p10": 10, "p25": 25, "median": 50, "p75": 75, "p90": 90}
-# A pay level stated today says less about pay in 10 years: earnings ranks correlate ~0.6
-# over a decade in US Social Security data (Kopczuk, Saez & Song 2010) => the distance
-# from the median shrinks by 0.6 ** 0.1 per year
-RANK_PERSISTENCE = 0.6**0.1
+# A pay level stated today says less about pay in 10 years - but mostly because of new
+# shocks, not because the gap to the median closes: the persistent part of household
+# earnings has an autocorrelation of 0.95-0.99 a year (Storesletten, Telmer & Yaron 2004:
+# 0.95; Guvenen 2009: 0.99 with profiles shared; Floden & Linde 2001: 0.91-0.96). The
+# expected distance from the median shrinks by this much a year. (The ~0.6 decade rank
+# correlation of Kopczuk, Saez & Song 2010 mixes in the passing part and new shocks.)
+RANK_PERSISTENCE = 0.97
 TREND_YEARS = 5  # "keeps changing": how long the last year's change continues
 MIN_MATCHED_PEOPLE = 100  # matched people needed in a row of moves (else a broader group)
 # The CPS codes occupation afresh each year, so matched records show far more switching

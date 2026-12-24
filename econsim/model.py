@@ -112,6 +112,9 @@ class CountryData:
     # sitting tenant's rent falls behind the rent index each year (fraction)
     rent_elasticity: Optional[Sourced] = None
     renter_moves: float = 1.0
+    # rent of the home priced (home_price) vs the default rent's home: its size over the
+    # rent's 70 m2 where prices are per m2; else params/housing.csv's home_rent_ratio
+    home_rent_ratio: float = 1.0
     tenure_discount: float = TENURE_DISCOUNT
     tenure_discount_source: Optional[Sourced] = None
     youth_unemployment_pct: float = float("nan")  # % of labour force, 15-24
@@ -137,6 +140,9 @@ class CountryData:
     budget_coverage: dict = field(default_factory=dict)
     # ---- the years ahead (forward-looking) ------------------------------------------
     retirement_age: Optional[Sourced] = None  # normal age for today's entrants
+    retirement_age_now: Optional[float] = None  # normal age for today's retirees
+    exit_age: dict = field(default_factory=dict)  # year -> average age people actually
+    #                                               left the labour market (OECD)
     le65: dict = field(default_factory=dict)  # (sex, year) -> age reached at 65
     pension_nrr: dict = field(default_factory=dict)  # x average wage -> net repl. %
     rates: dict = field(default_factory=dict)  # rates.csv row (10y yield, ...)
@@ -199,6 +205,13 @@ class Plan:
     child_dependent_to: Optional[int] = None  # last age living at home (extra spending);
     #                                  None -> the country's average age of leaving home
     buy_house_age: Optional[int] = 35  # None -> rent forever
+    home_buying: str = "planned_age"  # "planned_age": from buy_house_age (as soon as the
+    #                                  lenders and savings allow) | "when_it_pays": once
+    #                                  owning costs less than renting the same home
+    #                                  (econsim.tenure) and lenders and savings allow -
+    #                                  in a year the household moves anyway
+    renter_move_phase: float = 0.5  # "when_it_pays": how far (0-1) into its wait for the
+    #                                  next move a renter starts (backtests spread them)
     home_price: Optional[float] = None
     down_payment_pct: Optional[float] = None
     transfer_tax_pct: Optional[float] = None
@@ -258,6 +271,8 @@ class Plan:
     inheritance: float = 0.0  # after inheritance tax (today's money)
     inheritance_age: Optional[int] = None  # P1 age; None -> when the parents (30 years
     #                                  older) reach today's life expectancy at 65
+    inheritances_received: tuple = ()  # (P1 age, amount in today's money) each, NOT
+    #                                  expected in the spending plan (backtests draw them)
     university_share: float = 0.0  # % of each child's university costs the parents pay
     university_years: int = 4
     university_from: int = 18  # child age at the start
@@ -328,5 +343,11 @@ class Plan:
     #                                  full-time earnings profile
     job_market: str = "now"  # "now": today's moves between situations continue |
     #                                  "trend": the last year's change continues 5 years
+    consumption: str = "life_cycle"  # "life_cycle": spend as a forward-looking household
+    #                                  would (econsim.consumption) | "budget": as peers with
+    #                                  this income spend (the survey basket), cut only when
+    #                                  money runs short
+    patience: Optional[float] = None  # beta of the life-cycle plan; None -> estimated
+    single: bool = False  # one adult (earner 1); earner 2 is ignored
     price_outlook: str = "trend"  # "trend": each cost's last-10-year price trend vs all
     #                                  prices continues 10 years; "flat": all with prices

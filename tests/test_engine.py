@@ -92,8 +92,8 @@ def plan(**options) -> Plan:
         real_wage_growth=1.0,
         return_nominal=5.0,
         us_citizens=False,
-        # mechanism tests: the calibrated behaviour held neutral (own tests below)
-        wealth_mpc=0.0,
+        # mechanism tests: spending follows the budget (the life-cycle plan: own tests)
+        consumption="budget",
         housing_elasticity=0.0,
         car_elasticity=0.0,
         budget_elasticity=0.8,
@@ -300,10 +300,10 @@ def test_protect_savings_cuts_extras_before_using_savings():
 
 
 def test_budget_constraint_off_shows_planned_spending():
-    """Calibration fits what households plan to spend: without the cuts, a household
-    that overspends runs into debt rather than having its spending cut."""
-    with_it = simulate(plan(spending_level=1.8), country()).years
-    off = simulate(plan(spending_level=1.8, budget_constraint=False), country()).years
+    """Without the cuts, a household that overspends its budget runs into debt rather
+    than having its spending cut."""
+    with_it = simulate(plan(budget_scale=1.8), country()).years
+    off = simulate(plan(budget_scale=1.8, budget_constraint=False), country()).years
     assert with_it["spending_squeeze"].sum() > 0
     assert off["spending_squeeze"].sum() == 0
     assert off["liquid"].min() < with_it["liquid"].min()

@@ -6,7 +6,9 @@ from __future__ import annotations
 from dataclasses import replace
 from types import SimpleNamespace
 
+from econsim.assumptions import PATIENCE
 from econsim.model import CountryData, Earner, JobLoss, Plan
+from ui.sidebar import TYPICAL_BUDGET
 
 
 def build_plan(
@@ -77,6 +79,9 @@ def build_plan(
         rate_outlook="market" if choices.rate_outlook == "Market outlook" else "history",
         spend_down=choices.spend_down,
         protect_savings=choices.protect_savings,
+        consumption="budget" if choices.consumption == TYPICAL_BUDGET else "life_cycle",
+        patience=float(choices.patience) if abs(choices.patience - PATIENCE) > 1e-9 else None,
+        single=bool(choices.single),
         family_gift=float(choices.family_gift) * ppp_factor,
         family_gift_age=int(choices.family_gift_age) or None,
         inheritance=float(choices.inheritance) * ppp_factor,

@@ -15,7 +15,7 @@ from typing import Optional
 import pandas as pd
 
 from . import params
-from .assumptions import RENT_CHILD_FACTOR
+from .assumptions import RENT_CHILD_FACTOR, RENT_HOME_SQUARE_METRES
 from .career import CareerData, from_country
 from .cohort import CohortData, fit_all
 from .model import CountryData, Sourced, TaxPoint
@@ -79,7 +79,6 @@ class DataStore:
         self.price_outlook = read_table("price_outlook")
         self.cohort = read_table("cohort")
         self.part_time = read_table("part_time")
-        self.spending_levels = read_table("spending_level")
         self.start_wealth = read_table("start_wealth")
         self._cohort_fits: dict = {}
         if not self.snapshot.empty:
@@ -322,6 +321,12 @@ class DataStore:
                     "family "
                     "flat)",
                 )
+                if rent is not None:  # new-lease rents are for RENT_HOME_SQUARE_METRES
+                    updates["home_rent_ratio"] = size.value / RENT_HOME_SQUARE_METRES
+        if "home_rent_ratio" not in updates:
+            rent_ratio = params.housing_item(iso3, "home_rent_ratio")
+            if rent_ratio is not None:
+                updates["home_rent_ratio"] = rent_ratio.value
         if home_price is not None:
             updates["home_price"] = self._index_level(iso3, "home_price", home_price)
         if lending:
@@ -608,7 +613,7 @@ class DataStore:
         source_iso3 = "CHE" if iso3 == "LIE" else iso3
         pension_rows = self._pension_rows(iso3)
         if not pension_rows.empty:
-            it = pension_rows.set_index("item")
+            it = pension_rows[pension_rows["item"] != "exit_age"].set_index("item")
             if "retirement_age" in it.index:
                 x = it.loc["retirement_age"]
                 now = (
@@ -629,6 +634,11 @@ class DataStore:
                     + "legislated increases (incl. links to life expectancy) applied; men "
                     "and women averaged" + ("; Swiss rules used" if iso3 == "LIE" else ""),
                 )
+            if "retirement_age_now" in it.index:
+                out["retirement_age_now"] = float(it.loc["retirement_age_now", "value"])
+            exits = pension_rows[pension_rows["item"] == "exit_age"]
+            out["exit_age"] = {int(row.year): float(row.value) for row in exits.itertuples()}
+            it = pension_rows[pension_rows["item"] != "exit_age"].set_index("item")
             life_expectancy = {}
             for item, value in it["value"].items():
                 if str(item).startswith("le65_"):
@@ -709,21 +719,6 @@ class DataStore:
                 for row in price_outlook.itertuples()
                 if str(row.item).startswith(("inflation_", "hci_", "cpi_"))
             }
-        if not self.spending_levels.empty:
-            rows = self.spending_levels[self.spending_levels["iso3"] == iso3]
-            if not rows.empty:
-                out["spending_level"] = Sourced(
-                    float(rows["spending_level"].iloc[0]),
-                    "x",
-                    str(rows["source"].iloc[0]),
-                    None,
-                    True,
-                    "B",
-                    f"the population then saves {rows['saving_model'].iloc[0]:.1f}% "
-                    f"(national accounts: {rows['saving_national'].iloc[0]:.1f}%)"
-                    if "saving_model" in rows and rows["saving_model"].notna().iloc[0]
-                    else "",
-                )
         cohort = self._cohort(iso3)
         if cohort is not None:
             out["cohort"] = cohort

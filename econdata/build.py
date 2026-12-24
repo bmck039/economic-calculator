@@ -175,7 +175,9 @@ from econdata.sources.consumption import (
     household_consumption_oecd,
     population_imf,
 )
+from econdata.sources.eff import eff_tables
 from econdata.sources.energy_health import energy_prices_eu, health_worldbank
+from econdata.sources.finland_wealth import finland_wealth_tables
 from econdata.sources.hiring import (
     job_finding_europe,
     job_finding_us_cps,
@@ -186,7 +188,12 @@ from econdata.sources.hiring import (
     vacancy_counts_uk,
     vacancy_counts_us,
 )
-from econdata.sources.history import history_europe, history_us
+from econdata.sources.history import (
+    history_europe,
+    history_us,
+    private_households,
+    tax_history_europe,
+)
 from econdata.sources.housing import (
     house_price_index_eu,
     house_prices_bis,
@@ -252,6 +259,7 @@ from econdata.sources.life import (
     retirement_oecd,
     university_cost_oecd,
 )
+from econdata.sources.past import macrohistory, scf_inheritances, shiw_households
 from econdata.sources.prices import price_levels_eurostat, price_levels_worldbank
 from econdata.sources.public_finance import public_finance_imf
 from econdata.sources.saving import household_assets_typical_ecb, saving_eurostat, saving_oecd
@@ -281,7 +289,6 @@ from econdata.sources.wellbeing import (
 )
 from econdata.tidy import TIDY_COLUMNS
 from econdata.version import DATA_VERSION
-from econsim.calibrate import write_levels
 
 log = logging.getLogger("econ")
 
@@ -327,6 +334,9 @@ MODULES: dict[str, list[tuple[str, Callable]]] = {
         ("ECB typical household portfolios", household_assets_typical_ecb),
         ("US history (prices, rates, returns)", history_us),
         ("European stock returns (history)", history_europe),
+        ("Macrohistory Database (JST)", macrohistory),
+        ("Eurostat household taxes (history)", tax_history_europe),
+        ("Private households (Eurostat, US Census)", private_households),
         ("LFS unemployment cohorts (EU)", cohort_eu_lfs),
         ("LFS part-time by age and education (EU)", part_time_europe),
         ("Eurostat JVS", vacancies_europe),
@@ -548,7 +558,6 @@ def main(argv: list[str] | None = None) -> int:
     stamp = args.out / ".data-version"
     stamp.unlink(missing_ok=True)  # an interrupted write leaves no stamp -> run.py rebuilds
     write_tables(args.out, long, references, derived, fetcher.log_rows, timings, args.derive_only)
-    calibrate_levels(args.out, status, timings)
 
     print_timings(timings, fetcher.log_rows, time.time() - derive_started)
     print_summary(status, fetcher.log_rows)
@@ -614,7 +623,8 @@ def assemble(frames: list[pd.DataFrame]) -> pd.DataFrame:
     """All sources' rows in one tidy table (covered countries and the euro area), with the
     earnings nowcast added."""
     long = pd.concat(frames, ignore_index=True)
-    long = long[long["iso3"].isin(COUNTRIES) | (long["iso3"] == "EMU")]
+    # the euro area: EMU aggregates; EA: European stock returns (history_europe)
+    long = long[long["iso3"].isin(COUNTRIES) | long["iso3"].isin(("EMU", "EA"))]
     long = pd.concat([long, derive_ses_nowcast(long)], ignore_index=True)
     long["estimated"] = long["estimated"].fillna(False).astype(bool)
     return long.reset_index(drop=True)
@@ -679,8 +689,18 @@ def derive_tables(
         ("scf_tables", lambda: scf_hfcs_tables(fetcher)),
         ("part_time", lambda: derive_part_time(long, context)),
         ("scf_households", lambda: scf_households(fetcher)),
+        ("shiw_households", lambda: shiw_households(fetcher)),
     ]
     derived = {name: timed(name, function) for name, function in steps}
+    derived["inheritances"] = timed(
+        "inheritances", lambda: scf_inheritances(fetcher, derived["us_history"])
+    )
+    derived["finland_wealth_tables"] = timed(
+        "finland_wealth_tables", lambda: finland_wealth_tables(fetcher)
+    )
+    derived["eff_tables"] = timed(
+        "eff_tables", lambda: eff_tables(fetcher, cpi_by_year(derived["eu_history"], "ESP"))
+    )
     derived["country_snapshot"] = timed(
         "country_snapshot",
         lambda: derive_snapshot(
@@ -692,6 +712,12 @@ def derive_tables(
         ),
     )
     return derived
+
+
+def cpi_by_year(history: pd.DataFrame, iso3: str) -> pd.Series:
+    """One country's CPI by year from eu_history."""
+    rows = history[(history["iso3"] == iso3) & (history["series"] == "cpi")]
+    return rows.set_index("year")["value"]
 
 
 def write_tables(
@@ -713,21 +739,6 @@ def write_tables(
             write(df, out / name)
     pd.DataFrame(log_rows).to_csv(out / "fetch_log.csv", index=False)
     timings.append(("write CSVs", time.time() - started))
-
-
-def calibrate_levels(out: Path, status: list[tuple], timings: list[tuple[str, float]]) -> None:
-    """Each country's spending level: the simulated population saves the national rate
-    (needs the tables just written; econsim.calibrate)."""
-    started = time.time()
-    try:
-        levels = write_levels(str(out))
-        status.append(("derived", "spending_level", "ok", len(levels), ""))
-    except Exception as e:  # noqa: BLE001 - the app falls back to level 1
-        status.append(
-            ("derived", "spending_level", "FAILED", 0, f"{type(e).__name__}: {str(e)[:200]}")
-        )
-        log.exception("spending level calibration failed")
-    timings.append(("spending levels", time.time() - started))
 
 
 def print_timings(timings: list[tuple[str, float]], log_rows: list[dict], total: float) -> None:

@@ -48,4 +48,13 @@ from __future__ import annotations
 #      unemployed person and jobs per 100 people who want one; job finding by age (and
 #      degree, US) in labour_market; cost_of_living.csv and cost-of-living real wages in
 #      real_wage_history (two new columns); Canada's vacancies from the monthly JVWS.
-DATA_VERSION = "19"
+#  20: backtests reach back: us_history and eu_history carried back with older series and
+#      the Macrohistory Database (JST R6); scf_households keeps singles and every age and
+#      adds the Fed's 1962 SFCC and 1983 SCF; shiw_households (Bank of Italy, 1989-2022);
+#      European stock returns kept (they were filtered out); spending_level is gone
+#      (spending follows a life-cycle plan, nothing is fitted per country); tax rates by
+#      year in the history tables; effective exit ages by year in pensions; inheritances
+#      (SCF 2022: chance by age and degree, amounts); private households per country, so
+#      the cost-of-living index moves the home's costs per household; Spain's EFF
+#      (2002-2024) and Finland's wealth survey (1987-2023) in the HFCS layout.
+DATA_VERSION = "20"
