@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from test_engine import US, country, plan  # synthetic country & plan helpers
 
 from econsim import params
 from econsim.engine import simulate
-from econsim.household import leave_schedule, pension_contribution
+from econsim.household import leave_schedule, mortgage_terms, pension_contribution
 from econsim.model import Earner, Plan
 from econsim.money import loan_for_payment
 from econsim.tax import household_income_tax, uk_sdlt_first_time, us_resident_tax, youth_tax_factor
@@ -118,6 +119,60 @@ def test_itemising_mortgage_interest_lowers_us_tax():
         [90000, 80000], True, 0, 0, US, state_rules, mortgage_interest=25000, property_tax=9000
     )
     assert after.federal < before.federal
+
+
+def test_past_us_tax_years_use_their_own_schedules():
+    # 1987 (married): 11% to 3,000, 15% to 28,000, 28% to 45,000, 35% beyond; 2 x 1,900
+    # exemptions; standard deduction 3,760 - 70,000 of wages leaves 62,440 taxable
+    tax = us_resident_tax([70000, 0], True, 0, 0, US, None, year=1987, rules_of_the_year=True)
+    expected = 0.11 * 3000 + 0.15 * 25000 + 0.28 * 17000 + 0.35 * 17440
+    assert tax.federal == pytest.approx(expected, rel=1e-6)
+    # 1980: the standard deduction is the schedule's 0% bracket, not taken twice
+    no_eitc = replace(US, eitc_scale=0.0)
+    for wages, due in ((5400, 0.0), (5500, 14.0)):  # 3,400 + 2 x 1,000 exemptions free
+        tax = us_resident_tax(
+            [wages, 0], True, 0, 0, no_eitc, None, year=1980, rules_of_the_year=True
+        )
+        assert tax.federal == pytest.approx(due, abs=1e-6)
+    # far heavier than today's schedule in that year's money suggests
+    then = us_resident_tax(
+        [14000, 8000], True, 2, 2, US.indexed(0.25), None, year=1980, rules_of_the_year=True
+    )
+    today = us_resident_tax([14000, 8000], True, 2, 2, US.indexed(0.25), None, year=1980)
+    assert then.federal > today.federal + 1000
+
+
+def test_past_lending_follows_its_years():
+    down_factor, term_factor, cap = params.lending_then("USA", 1963)
+    assert down_factor > 1.2 and term_factor < 0.8 and cap != cap  # more down, shorter
+    assert params.lending_then("USA", 2018)[:2] == (1.0, 1.0)  # the table's last year
+    assert params.lending_then("USA", 2024)[:2] == (1.0, 1.0)  # after it: today's
+    assert params.lending_then("ITA", 1991)[2] == 50  # credito fondiario before 1995
+    assert params.lending_then("ITA", 1995)[2] != params.lending_then("ITA", 1995)[2]
+
+
+def test_young_buyer_schemes_start_in_their_year():
+    """Italy's under-36 guarantee (100% of the price) began in 2021: an Italian couple of
+    30 buying in 2000 needed the general 20% down, one buying in 2022 nothing."""
+    from types import SimpleNamespace
+
+    rules = params.lending("ITA")
+    inputs = {"down_payment_pct": {"value": 20.0}}
+
+    def down_share(year: int, history_given: bool = True) -> float:
+        history = (
+            SimpleNamespace(year0=year, years=[year], mortgage_rate=[5.0])
+            if history_given
+            else None
+        )
+        terms = mortgage_terms(
+            rules, inputs, plan(), "ITA", 30, 0, 0.03, 0.03, history, False, 2e5, 1.0
+        )
+        return terms[0]
+
+    assert down_share(2022) == pytest.approx(0.0)
+    assert down_share(2000) >= 0.2 - 1e-9
+    assert down_share(2000, history_given=False) == pytest.approx(0.0)  # today's rules
 
 
 def test_uk_stamp_duty_first_time_buyer():

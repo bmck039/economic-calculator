@@ -30,8 +30,10 @@ had reached), with each couple's distance from the median fading as ranks do. Th
 compared with the SAME birth years in each later wave: median net wealth (in years of the
 cohort's median income) and the share owning. Never with another generation.
 
-Two simplifications - medians of all households (singles too) stand for couples, and
-households are rebuilt from medians - are checked by running the same method on the US
+Couples may part on the way (a death or a divorce, at their country's rates:
+econsim.partners), as the survey's households did. Two simplifications - medians of all
+households (singles too) stand for couples, and households are rebuilt from medians - are
+checked by running the same method on the US
 (scf_tables.csv: the SCF in the HFCS layout), where the household-level backtest
 (econsim.backtest) gives the answer the table method should reproduce.
 
@@ -49,12 +51,14 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from .backtest import gross_from_net_table, past_tax_factors
+from .backtest import _report_failed, gross_from_net_table, past_tax_factors
 from .career import RANK_PERSISTENCE
 from .data import DataStore
 from .engine import simulate
 from .history import from_table
+from .inheritance import average_wage, estate_scales, inheritances_drawn
 from .model import Earner, Plan
+from .partners import parting_drawn
 
 CENTRES = {
     "16-34": 29.0,
@@ -75,6 +79,7 @@ GOLDEN_RATIO_FRACTION = 0.618034  # spreads the renters' move phases evenly over
 OWN_SLOPE = 1.0  # logit of owning per log income
 SPLIT = 0.6
 MIN_YEARS_BETWEEN_WAVES = 2  # years between waves to compare
+INHERITANCE_DRAWS = 10  # lives drawn per synthetic couple (most inherit nothing)
 
 
 def _weighted_median(x, weights) -> float:
@@ -265,7 +270,68 @@ def population(tables: Tables, wave0: int, age0: float) -> Optional[pd.DataFrame
     return couples
 
 
-def cells_for(tables: Tables, data_year: int, plan_options: Optional[dict] = None) -> list[dict]:
+class Inheritances:
+    """Inheritances drawn for a country's synthetic couples (econsim.inheritance: the SCF's
+    chances and amounts, scaled to what the country's elderly hold), in the start year's
+    money: years of the average wage then, moved with real wages to the year received."""
+
+    def __init__(self, store, iso3: str, scale: float):
+        self.table = pd.read_csv(store.folder / "inheritances.csv")
+        history = pd.read_csv(
+            store.folder / ("us_history.csv" if iso3 == "USA" else "eu_history.csv")
+        )
+        if "iso3" in history:
+            history = history[history["iso3"] == iso3]
+        self.history, self.country_data, self.scale = history, store.country(iso3), scale
+        self.wage = history[history["series"] == "wage"].set_index("year")["value"]
+        self.cpi = history[history["series"] == "cpi"].set_index("year")["value"]
+        self.start_wages = {}  # year -> the average wage then
+
+    def real_wage_change(self, year0: int, year: int) -> float:
+        if not {year0, year} <= set(self.wage.index) & set(self.cpi.index):
+            return 1.0
+        return (self.wage[year] / self.wage[year0]) / (self.cpi[year] / self.cpi[year0])
+
+    def drawn(self, random, degree: int, age0: int, year0: int, years: int) -> tuple:
+        if year0 not in self.start_wages:
+            self.start_wages[year0] = average_wage(self.history, self.country_data, year0)
+        start_wage = self.start_wages[year0]
+        return tuple(
+            (age, years_of_wages * start_wage * self.real_wage_change(year0, year0 + age - age0))
+            for age, years_of_wages in inheritances_drawn(
+                random, self.table, degree, np.arange(age0 + 1, age0 + years), self.scale
+            )
+        )
+
+
+def inheritance_histories(
+    inheritances: Optional[Inheritances],
+    seed: tuple,
+    degree: int,
+    age0: int,
+    year0: int,
+    years: int,
+) -> list[tuple[tuple, float]]:
+    """INHERITANCE_DRAWS lives' inheritances for one couple, as (inheritances, share of the
+    draws): the draws without any merge into one."""
+    if inheritances is None:
+        return [((), 1.0)]
+    random = np.random.default_rng(list(seed))
+    lives = [
+        inheritances.drawn(random, degree, age0, year0, years) for _ in range(INHERITANCE_DRAWS)
+    ]
+    none = sum(1 for life in lives if not life) / INHERITANCE_DRAWS
+    return ([((), none)] if none else []) + [
+        (life, 1 / INHERITANCE_DRAWS) for life in lives if life
+    ]
+
+
+def cells_for(
+    tables: Tables,
+    data_year: int,
+    plan_options: Optional[dict] = None,
+    inheritances: Optional[Inheritances] = None,
+) -> list[dict]:
     jobs = []
     for wave0 in tables.waves:
         later = [
@@ -287,25 +353,32 @@ def cells_for(tables: Tables, data_year: int, plan_options: Optional[dict] = Non
                 continue
             for i, couple in enumerate(couples.itertuples(index=False)):
                 pay_path = path * np.exp(np.log(couple.k) * RANK_PERSISTENCE ** np.arange(years))
-                jobs.append(
-                    {
-                        "iso3": tables.iso3,
-                        "w0": wave0,
-                        "a0": age0,
-                        "y0": year0,
-                        "years": years,
-                        "hh": i,
-                        "w": couple.w,
-                        "own": couple.own,
-                        "buy_age": couple.buy_age,
-                        "home": couple.home,
-                        "mort": couple.mort,
-                        "fin": couple.fin,
-                        "pay": tuple(pay_path),
-                        "data_year": data_year,
-                        "kw": plan_options or {},
-                    }
-                )
+                # the better-paid stand for those with a degree (SCF chances by degree)
+                degree = int(couple.k > 1)
+                seed = (wave0, age0, i, sum(map(ord, tables.iso3)))
+                for received, share in inheritance_histories(
+                    inheritances, seed, degree, int(round(age0)), year0, years
+                ):
+                    jobs.append(
+                        {
+                            "iso3": tables.iso3,
+                            "w0": wave0,
+                            "a0": age0,
+                            "y0": year0,
+                            "years": years,
+                            "hh": i,
+                            "w": couple.w * share,
+                            "own": couple.own,
+                            "buy_age": couple.buy_age,
+                            "home": couple.home,
+                            "mort": couple.mort,
+                            "fin": couple.fin,
+                            "pay": tuple(pay_path),
+                            "inherited": received,
+                            "data_year": data_year,
+                            "kw": plan_options or {},
+                        }
+                    )
     return jobs
 
 
@@ -339,6 +412,14 @@ def _one(job):
             else from_table(_STORE._eu_history, job["y0"], country_data.data_year, iso3=iso3)
         )
     age = int(round(job["a0"]))
+    # a couple may part (a death or a divorce): drawn from the household's own seed
+    parting = parting_drawn(
+        np.random.default_rng((int(job["hh"]), int(job["y0"]), age)),
+        iso3,
+        job["y0"],
+        age,
+        job["years"],
+    )
     earners = [
         Earner(age, pay_path=tuple(pay * split for pay in job["pay"]))
         for split in (SPLIT, 1 - SPLIT)
@@ -353,6 +434,8 @@ def _one(job):
         home_buying="when_it_pays",
         # the renters of a cell wait different times for their next move
         renter_move_phase=(job["hh"] * GOLDEN_RATIO_FRACTION) % 1.0,
+        owner_exits=True,  # owners sell and rent as often as owners do
+        owner_exit_phase=(job["hh"] * GOLDEN_RATIO_FRACTION + 0.5) % 1.0,
         own_home=job["own"],
         home_value_now=job["home"] if job["own"] else None,
         mortgage_now=job["mort"] if job["own"] else None,
@@ -361,6 +444,17 @@ def _one(job):
         career_model=False,
         cohort_effects="off",
         typical_student_debt=False,
+        inheritances_received=job.get("inherited", ()),
+        **(
+            {
+                "partner_leaves_age": parting.age,
+                "partner_leaving": parting.leaving,
+                "partner_leaves_by": parting.by,
+                "divorce_keeps_home": parting.keeps_home,
+            }
+            if parting is not None
+            else {}
+        ),
         **({} if iso3 == "USA" else {"us_citizens": False}),
         **job.get("kw", {}),
     )
@@ -371,8 +465,8 @@ def _one(job):
             _STORE.us_params() if iso3 == "USA" else None,
             history=_STORE._histories[key],
         ).years
-    except Exception:  # noqa: BLE001 - a failed household is left out
-        return []
+    except Exception:  # noqa: BLE001 - a failed household is left out (and counted)
+        return None
     # HFCS net wealth leaves out occupational pensions; the SCF's includes retirement
     # accounts: the model's retirement account counts only in the US
     retirement = years["retirement_account"] if iso3 == "USA" else 0.0
@@ -399,16 +493,28 @@ def _one(job):
 
 
 def run(
-    store, tables: pd.DataFrame, countries, workers: int = 16, **plan_options
+    store,
+    tables: pd.DataFrame,
+    countries,
+    workers: int = 16,
+    inherit: bool = True,
+    **plan_options,
 ) -> tuple[pd.DataFrame, dict]:
     tables_by_country = {iso3: Tables(tables, iso3) for iso3 in countries}
     jobs = []
-    for iso3, country_tables in tables_by_country.items():
+    simulated = []
+    for iso3 in tables_by_country:
         try:
-            data_year = store.country(iso3).data_year
+            store.country(iso3)
+            simulated.append(iso3)
         except Exception:  # noqa: BLE001 - not a simulated country
             continue
-        jobs += cells_for(country_tables, data_year, plan_options)
+    scales = estate_scales(store, simulated) if inherit else {}
+    for iso3 in simulated:
+        inheritances = Inheritances(store, iso3, scales[iso3]) if inherit else None
+        jobs += cells_for(
+            tables_by_country[iso3], store.country(iso3).data_year, plan_options, inheritances
+        )
     if workers and workers > 1:
         with ProcessPoolExecutor(
             workers, initializer=_start_worker, initargs=(str(store.folder),)
@@ -417,7 +523,11 @@ def run(
     else:
         _start_worker(str(store.folder))
         results = [_one(j) for j in jobs]
-    return pd.DataFrame([row for result in results for row in result]), tables_by_country
+    _report_failed(results, "survey-table backtest")
+    return (
+        pd.DataFrame([row for result in results if result for row in result]),
+        tables_by_country,
+    )
 
 
 def compare(simulated: pd.DataFrame, tables_by_country: dict) -> pd.DataFrame:
@@ -538,11 +648,14 @@ def main():
     parser.add_argument("--us", action="store_true", help="the same method on the SCF tables")
     parser.add_argument("--out")
     parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--no-inheritances", action="store_true")
     args = parser.parse_args()
     store = DataStore()
     tables = load_tables(store, args.us)
     countries = ["USA"] if args.us else (args.countries or sorted(set(tables["iso3"]) - {"EA"}))
-    simulated, tables_by_country = run(store, tables, countries, args.workers)
+    simulated, tables_by_country = run(
+        store, tables, countries, args.workers, inherit=not args.no_inheritances
+    )
     cells = compare(simulated, tables_by_country)
     print(score(cells))
     pd.set_option("display.width", 200)

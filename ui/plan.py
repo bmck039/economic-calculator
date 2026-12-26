@@ -6,9 +6,9 @@ from __future__ import annotations
 from dataclasses import replace
 from types import SimpleNamespace
 
-from econsim.assumptions import PATIENCE
+from econsim.assumptions import OWNING_VALUE, OWNING_VALUE_CHILDREN, PATIENCE
 from econsim.model import CountryData, Earner, JobLoss, Plan
-from ui.sidebar import TYPICAL_BUDGET
+from ui.sidebar import BUY_WHEN_IT_PAYS, TYPICAL_BUDGET, buy_house_age
 
 
 def build_plan(
@@ -81,6 +81,12 @@ def build_plan(
         protect_savings=choices.protect_savings,
         consumption="budget" if choices.consumption == TYPICAL_BUDGET else "life_cycle",
         patience=float(choices.patience) if abs(choices.patience - PATIENCE) > 1e-9 else None,
+        owning_value=choices.owning_value / 100
+        if abs(choices.owning_value / 100 - OWNING_VALUE) > 1e-9
+        else None,
+        owning_value_children=choices.owning_value_children / 100
+        if abs(choices.owning_value_children / 100 - OWNING_VALUE_CHILDREN) > 1e-9
+        else None,
         single=bool(choices.single),
         family_gift=float(choices.family_gift) * ppp_factor,
         family_gift_age=int(choices.family_gift_age) or None,
@@ -103,7 +109,8 @@ def build_plan(
         ),
         childcare_from=choices.childcare_from,
         childcare_to=choices.childcare_to,
-        buy_house_age=int(choices.buy_age) if choices.tenure == "Buy a home" else None,
+        buy_house_age=buy_house_age(choices),
+        home_buying="when_it_pays" if choices.tenure == BUY_WHEN_IT_PAYS else "planned_age",
         max_payment_to_income=None
         if choices.use_lending_rules
         else float(choices.max_payment_pct),

@@ -6,8 +6,10 @@ the price, for a household that would buy this year:
     loan share x mortgage rate + own money's share x what that money earns instead
   + upkeep, property tax, insurance, mortgage insurance - mortgage-interest relief
   + the costs of moving owners face each year (buying and selling again, removals:
-    the chance an owner of that age moves x those costs)
-  + the costs of this purchase (taxes, fees, removals) spread over the years left
+    the chance an owner of that age moves x those costs), less the removals a renter of
+    that age pays as often as renters move
+  + the costs of this purchase (taxes, fees) spread over the years left - not its
+    removal: a renter buys in a year it moves anyway
   - the rise in the home's price the household expects (the last 10 years' trend, as it
     expects everything else: econsim.history.History.expected)
 
@@ -29,7 +31,8 @@ class OwningCosts:
 
     interest: float  # on the loan and on the household's own money tied up in the home
     running: float  # upkeep, property tax, insurance less mortgage-interest relief
-    moving: float  # the yearly chance of moving on x buying, selling and removal costs
+    moving: float  # an owner's yearly chance of moving on x buying, selling and removal
+    #               costs, less a renter's yearly chance of moving x removal costs
     purchase: float  # this purchase's own costs, spread over the years left
     expected_rise: float  # the price rise expected (a gain, subtracted)
 
@@ -58,19 +61,21 @@ def owning_costs(
     move_chance: float,
     years_left: float,
     expected_rise: float,
+    renter_move_chance: float = 0.0,
 ) -> OwningCosts:
     """All rates nominal and per year; shares of the price. buying_share: transfer taxes
     and fees of a purchase; moving_share: removals; move_chance: the yearly chance an
-    owner of this age moves to another home it buys."""
+    owner of this age moves to another home it buys; renter_move_chance: the yearly
+    chance a renter of this age moves (and pays removals)."""
     loan_share = min(max(loan_share, 0.0), 1.0)
-    one_purchase = buying_share + moving_share
     # this purchase's costs, paid now, recovered over the years left at what money earns
     # beyond the home's expected rise (the costs scale with the home's price)
     spread = capital_recovery(savings_return - expected_rise, years_left)
     return OwningCosts(
         interest=loan_share * mortgage_rate + (1 - loan_share) * savings_return,
         running=running_share,
-        moving=move_chance * (one_purchase + selling_share),
-        purchase=one_purchase * spread,
+        moving=move_chance * (buying_share + moving_share + selling_share)
+        - renter_move_chance * moving_share,
+        purchase=buying_share * spread,
         expected_rise=expected_rise,
     )

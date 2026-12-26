@@ -212,6 +212,20 @@ class Plan:
     #                                  in a year the household moves anyway
     renter_move_phase: float = 0.5  # "when_it_pays": how far (0-1) into its wait for the
     #                                  next move a renter starts (backtests spread them)
+    owner_exits: bool = False  # owners sell and rent as often as owners of their age do
+    #                                  (assumptions.OWNER_EXITS, less the divorces drawn on
+    #                                  their own; backtests) - not in a forecast for one
+    #                                  household
+    owner_exit_phase: float = 0.5  # how far (0-1) into its wait for that an owner starts
+    partner_leaves_age: Optional[int] = None  # P1's age the year a partner dies or the
+    #                                  couple divorces (backtests draw it); unforeseen: the
+    #                                  plan is redone then, for the one left
+    partner_leaving: int = 1  # which earner leaves (0 or 1)
+    partner_leaves_by: str = "death"  # "death" (survivor pension) or "divorce" (savings
+    #                                  and debts split in two)
+    divorce_keeps_home: bool = False  # after a divorce, the one followed keeps the home
+    #                                  (and its mortgage, buying out half the equity); else
+    #                                  it is sold
     home_price: Optional[float] = None
     down_payment_pct: Optional[float] = None
     transfer_tax_pct: Optional[float] = None
@@ -348,6 +362,10 @@ class Plan:
     #                                  this income spend (the survey basket), cut only when
     #                                  money runs short
     patience: Optional[float] = None  # beta of the life-cycle plan; None -> estimated
+    owning_value: Optional[float] = None  # what owning the home is worth beyond its money,
+    #                                  a share of its rent a year; None -> estimated
+    owning_value_children: Optional[float] = None  # on top while children live at home;
+    #                                  None -> estimated
     single: bool = False  # one adult (earner 1); earner 2 is ignored
     price_outlook: str = "trend"  # "trend": each cost's last-10-year price trend vs all
     #                                  prices continues 10 years; "flat": all with prices

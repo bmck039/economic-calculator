@@ -322,3 +322,33 @@ def test_table_backtest_europe_and_its_us_check(store):
     scores = BE.score(BE.compare(simulated, tables))
     assert scores["cells"] >= 20 and abs(scores["wealth_bias"]) < 1.0
     assert abs(scores["own_bias_pp"]) < 12
+
+
+def test_couples_have_the_children_their_cohort_had():
+    """Births are drawn so that a cohort's couples go from the share with children the
+    survey found at the start to the share it found later."""
+    import numpy as np
+    import pandas as pd
+
+    from econsim.backtest import CohortChildren
+
+    rows = []
+    for wave, share in ((2000, 0.2), (2010, 0.8)):
+        for k in range(200):
+            rows.append(
+                {
+                    "year": wave,
+                    "age": 30 + (wave - 2000),
+                    "edcl": 4,
+                    "type": "couple",
+                    "kids": 1 if k < share * 200 else 0,
+                    "wgt": 1.0,
+                }
+            )
+    cohort = CohortChildren(pd.DataFrame(rows))
+    random = np.random.default_rng(0)
+    draws = [cohort.births_drawn(random, "degree", 2000, 30, 0, 20) for _ in range(4000)]
+    by_2010 = np.mean([bool(births) and births[0] <= 40 for births in draws])
+    assert by_2010 == pytest.approx((0.8 - 0.2) / (1 - 0.2), abs=0.03)
+    assert all(age <= 45 for births in draws for age in births)
+    assert cohort.births_drawn(random, "degree", 2000, 30, 2, 20) == []  # two already

@@ -446,8 +446,15 @@ Renters move least in Slovakia, Czechia and Italy (0.15-0.20 × the US) and as o
 the US in the UK, Norway, Lithuania, Cyprus and Iceland. With each country's own values,
 the euro-area backtest is the same as with the US values everywhere (+0.33 / 0.89).
 
-The default rents are new leases already (US: ACS rents of recent movers; Europe: asking
-rents), so a household starts at today's market and then falls behind it while it stays.
+The default rents are new leases already, so a household starts at today's market and
+then falls behind it while it stays. They are what tenants agreed to pay where statistics
+publish it (the US: ACS rents of recent movers; Germany, Italy, Spain, Portugal, Ireland,
+Finland, France, Austria, the UK, Iceland, Sweden, Norway, Switzerland, Canada, Belgium
+from Flanders, Malta).
+National averages over all tenancies are raised to a new lease by the country's
+sitting-tenant discount. Elsewhere only listing portals publish rents. Their asking rents
+are scaled by 0.73, the ratio of agreed to asking rents where both are measured (Germany
+0.82, Spain 0.57, Italy 0.59, Switzerland 0.88, Canada 0.74, Belgium 0.82; same year).
 The rent shown is the expected one, averaged over the chance of moving each year, so it
 rises smoothly instead of at one guessed moving date.
 
@@ -537,8 +544,10 @@ accounts, home, mortgage and debts. It then lives through its country's history:
 - prices of each cost, wages, rents and home prices;
 - mortgage rates, market returns and deposit rates;
 - unemployment;
-- the tax burden of the time (income tax and contributions as a share of pay, scaled
-  against today's);
+- the tax of the time: in the US, each year's own federal income tax (brackets,
+  exemptions, standard deduction or zero bracket amount, child credit, EITC from 1975);
+  elsewhere, and for contributions, today's rules scaled by the average rate of the
+  time against today's;
 - the age people of its generation actually stopped working (OECD).
 
 It plans its spending only with what it could see at the time: the trends of the
@@ -549,24 +558,52 @@ at the chance and size the 2022 SCF reports for its age and degree. It is then c
 with the same birth years, degree and household type in every later wave: median wealth
 in years of the cohort's median wages, the spread, and the share owning their home.
 
-The one preference the model has, patience, is estimated here once for both countries
-(`python -m econsim.estimate`; 300 households per wave and type):
+The model has three preferences, estimated once for every country (`python -m
+econsim.estimate`; 300 households per wave and type): **patience**, what owning a home is
+**worth beyond the money** (a share of the home's rent a year: security of tenure, a
+payment that does not follow rents, control of the home) and how much **more it is worth
+while children live at home** (no forced moves, the same school, room of their own).
+Three sources count equally: the US and Italian household backtests and the euro-area
+tables (below). The loss adds, for each, the absolute errors of median wealth and of the
+share owning, and in the household backtests how much more households with children own
+than those without in the same cells (surveys: US +10.7 points, Italy +4.3), each
+divided by how much the survey cells themselves differ.
 
-| Patience | Loss | US wealth bias | US abs. error | Italy wealth bias | Italy abs. error | Ownership bias (US / Italy) |
+| Patience | Worth beyond the money | More with children | Loss | Wealth bias (US / Italy / tables) | Ownership bias (US / Italy / tables) | Children's ownership gap (US / Italy) |
 |---|---|---|---|---|---|---|
-| 0.95 | 1.966 | −0.33 | 2.14 | −1.35 | 1.79 | −11.0 / −6.1 pts |
-| **0.96** | **1.943** | **−0.01** | 2.20 | −1.16 | 1.68 | −10.1 / −5.4 pts |
-| 0.97 | 1.983 | +0.35 | 2.39 | −0.94 | 1.58 | −9.2 / −4.8 pts |
+| 0.96 | 0.05 | 1.4 | 1.388 | −0.08 / −0.55 / −0.14 | −8.1 / −5.1 / −6.7 pts | +12.3 / +4.0 |
+| **0.97** | **0.05** | **1.4** | **1.341** | **+0.29 / −0.30 / −0.03** | **−7.4 / −4.8 / −6.1 pts** | **+11.6 / +3.7** |
+| 0.98 | 0.05 | 1.4 | 1.338 | +0.68 / +0.01 / +0.11 | −6.9 / −4.6 / −5.6 pts | +11.4 / +3.0 |
+| 0.99 | 0.05 | 1.4 | 1.335 | +1.11 / +0.46 / +0.32 | −6.4 / −4.4 / −4.8 pts | +10.7 / +2.8 |
+| 0.96 | 0.65 | 0 | 1.714 | −0.05 / −0.55 / −0.15 | −5.6 / −4.8 / −7.3 pts | +0.3 / +1.0 |
+| 0.96 | none (before it was added) | none | — | −0.20 / −0.68 / −0.46 | −19.1 / −6.0 / −12.9 pts | — |
 
-Wealth is in years of the cohort's median wages. The loss is the mean of the two
-countries' absolute median-wealth errors. It is lowest at 0.96, which is also where US
-wealth is unbiased.
+Wealth is in years of the cohort's median wages. What the search found:
+
+- **Owning is worth more to families, little to others.** With one value for everyone
+  (0.65 of the rent fits best), families own no more often than others in the model,
+  against 11 points more in the US. With a part for children, the fit improves as the
+  general value falls, to about zero. At 0.05, the US gap is right.
+- **The part for children is large (1.4 of the rent a year) and still at the grid's
+  edge**, because ownership is still short overall and it is the cheapest way to raise
+  it. Traced, renter families do not lack reasons to buy: owning costs them about 0.6 of
+  renting the same home. They lack the money to buy. They must save the down payment
+  from a budget with childcare and a larger home in it, and early mortgage payments are
+  forced saving. Many buyers get help the model does not give: about a quarter of US
+  first-time buyers use a gift from family toward the down payment (NAR). The value for
+  children stands in for some of that help.
+- **Patience is 0.97.** The loss is flat (within sampling noise) from 0.97 to 0.99.
+  At 0.97, wealth is unbiased across the three sources together. Higher patience only
+  makes households buy a little more, while every source's wealth overshoots.
+  Ownership falls short for reasons patience should not stand in for.
 
 **Buying a home.** Renters decide for themselves whether and when to buy
-(`home_buying="when_it_pays"`; `econsim.tenure`). Owning must cost less a year than
-renting the same home. The cost of owning (the user cost) counts:
+(`home_buying="when_it_pays"`; `econsim.tenure`). Owning, less what owning is worth to the
+household beyond the money (above), must cost less a year than renting the same home.
+The cost of owning (the user cost) counts:
 
-- interest on the loan and on the household's own money tied up in the home;
+- interest on the loan and on the household's own money tied up in the home (after tax
+  and fees);
 - upkeep, property tax, insurance and mortgage insurance, less interest relief (in the
   US, the income tax that itemising saves, beyond that year's standard deduction);
 - the yearly chance that owners of that age move again, times the costs of selling,
@@ -575,34 +612,35 @@ renting the same home. The cost of owning (the user cost) counts:
 - less the rise in prices the household expects (the last ten years' trend, for ten
   years).
 
+The home is the one the household wants for the family it expects. Owners stay put as
+the family grows, so a buyer takes room for the most children it expects at home over
+its expected stay: US owners with one child have 5.8% more home than couples without
+at the same income, age and degree, 15.1% with two or more (Italy 6.9% and 9.7%;
+`tools/owner_child_factors.py`, SCF 1963-2025 and SHIW 1989-2022).
+
 The plan must also expect to live better buying in that year than in any other, or than
-renting for good. A home's value is drawn on in retirement. Lenders and savings must
-allow it. Households change tenure only in a year they move: renters' yearly chances of
-moving (CPS by age, scaled by each country's renter mobility) add up, and each whole move
-is a chance to buy. German, Italian and Dutch renters move a third as often as American
-ones, and buy that much more slowly.
+renting for good. It saves the down payment, taxes, fees and lenders' reserve by the
+end of the year before. Where lenders would not lend enough for the home it wants, it
+expects to settle for one 10-30% cheaper, as first-time buyers do. A home's value is
+drawn on in retirement. Purchases are weighed at any age: older buyers borrow on their
+pensions or pay from savings. Lenders and savings must allow it: minimum down payments
+are each country's legal or usual minimum (the US: FHA's 3.5%, with its 1.75% upfront
+premium), and special schemes for young buyers only from the year they began (Italy
+2021, Spain 2023, Portugal 2024).
+
+Households change tenure only in a year they move: renters' yearly chances of moving
+(CPS by age, scaled by each country's renter mobility) add up, and each whole move is a
+chance to buy. A renter that planned no purchase weighs buying again then, with what it
+can see that year: its rates, prices and trends, and its savings. German, Italian and
+Dutch renters move a third as often as American ones, and buy that much more slowly.
 
 What this shows:
 
-- **US wealth** comes out right on average across six decades of start years, with the
-  same patience for 1963 and 2022 households. The saving differences between eras come
-  from rates, taxes, prices and pay.
-- **Italy saves too little at any patience**, by about one year of wages. Something
-  specific to Italy is missing, not a different preference. The likely candidates:
-  - inherited homes: about a third of Italian owners' properties appear to have been
-    inherited or given in the SHIW, judging from its acquisition codes, which are
-    unconfirmed;
-  - inheritances in general: the US chances and amounts are used for Italy;
-  - pre-1995 credit rules.
-- **US ownership is 10 points low**, worst for households starting in 1983 and 1989,
-  when mortgage rates were 10-13%. The US user cost of owning computed from the data
-  (7-8% of the price a year) sits above the rent of the same home (5-7%) in almost
-  every year since 1963, so few renters buy. Americans bought anyway: the user cost
-  misses something US buyers value (the security of tenure, a hedge against rising
-  rents, the homes for sale not being for rent). Verbrugge (2008) finds the same gap
-  between user costs and rents. Nothing is tuned to close it.
-- **Italian ownership is 5 points low**: right up to 50, too high from 50 (owners never
-  sell up).
+- **Wealth** comes out right on average across six decades of US start years and three
+  of Italian ones, with the same preferences for 1963 and 2022 households. The saving
+  differences between eras come from rates, taxes, prices and pay.
+- **Ownership is about 7 points low in the US and 5 in Italy** (19 and 6 before the
+  value of owning). Families now own more than other households, as in the surveys.
 
 ### Euro area: the HFCS tables
 
@@ -642,27 +680,28 @@ every country and wave, where the survey found households aged 30, 40 and 50:
 The same method, run on the SCF laid out as HFCS tables (`scf_tables.csv`), checks its own
 error, because the US household backtest gives the answer it should reproduce:
 
-- Wealth: +0.26 (households: −0.01), with a mean absolute error of 0.65.
-- Ownership: −8.4 points (households: −10.1). The table method reads US ownership about
-  as the household backtest does.
+- Wealth: +0.11 (households: +0.29), with a mean absolute error of 0.81.
+- Ownership: −1.0 points (households: −7.4). The table method reads US ownership about
+  6 points higher than the household backtest does.
 
-Result for 22 countries, 516 cells (start waves 1987-2019, 3-36 years later), at
-patience 0.96:
+Result for 22 countries, 516 cells (start waves 1987-2019, 2-36 years later), at the
+estimated preferences:
 
 | | Bias | Mean absolute error |
 |---|---|---|
-| Wealth (years of the cohort's median income) | +0.12 (v0.9.6, 2010-2017 starts: +0.52) | 0.96 (0.99) |
-| Home ownership (percentage points) | −2.9 (−2.7) | 5.9 (5.0) |
+| Wealth (years of the cohort's median income) | −0.03 (without the value of owning: −0.46) | 0.92 (1.08) |
+| Home ownership (percentage points) | −6.1 (−12.9) | 10.4 (14.4) |
 
-Ownership in v0.9.6 was set to the survey's own pattern by age; it now comes out of each
-renter's own decision. No country's ownership is off by more than 8.5 points (Germany −3,
-Italy −7, Greece −8, Croatia and Cyprus +7 to +8). By country (mean error, in years of income):
+Ownership comes out of each renter's own decision. It is low nearly everywhere, less in
+the west and north than in the east and south (Luxembourg 0, Belgium, Germany and
+Croatia −2, France −4, Spain −6, Italy −9, Portugal −10, Greece and Estonia −14, Poland,
+Hungary and Lithuania −16 to −18), likely because there many more homes came from
+privatisation after 1990 or by inheritance than were bought. By country (mean error, in years of income):
 
-- **Too much wealth:** Croatia (+2.1), Cyprus (+1.7), Portugal (+1.2), Estonia (+1.0).
-- **Too little:** Finland (−0.8), Germany (−0.6) and Italy (−0.5). In Italy, young
-  households' median wealth triples between 30 and 40, from inheritances and family help
-  the model does not have.
-- Most others are within ±0.5, Spain (+0.5) among them across its 2008-2014 crash.
+- **Too much wealth:** Croatia (+2.1), the Netherlands (+0.8), France and Portugal
+  (+0.7), Estonia (+0.7), Slovenia (+0.7).
+- **Too little:** Finland (−0.9), Malta (−0.9), Italy (−0.3), Germany (−0.2).
+- Most others are within ±0.5, Spain (+0.35) among them across its 2008-2014 crash.
 
 ### Same model in every country
 
@@ -679,7 +718,8 @@ Italy −7, Greece −8, Croatia and Cyprus +7 to +8). By country (mean error, i
 
 `python -m econsim.calibrate` prints each country's population saving rate against its
 national accounts: a check, not a fit (nothing is fitted per country).
-`python -m econsim.estimate` estimates the patience on the backtests.
+`python -m econsim.estimate` estimates the three preferences (patience and what owning is
+worth, more with children) on the backtests.
 
 ## Data
 
@@ -805,8 +845,8 @@ them.
   the main parent).
 - **Europe's backtest** rests on the HFCS tables, not on households: all households
   (singles too) by 10-year age band, with the couples rebuilt from medians. On the US,
-  this method reproduces wealth as the household backtest does, but reads ownership ~9
-  points low. The UK, the Nordic countries outside the HFCS, Switzerland and Canada have no
+  this method reads wealth about 0.2 years of income lower than the household backtest
+  does, and ownership about 6 points higher. The UK, the Nordic countries outside the HFCS, Switzerland and Canada have no
   wealth backtest.
 - **Workplace pensions.** Defined-contribution pensions outside the US (UK auto-enrolment,
   NL, CH) are not separate accounts: the OECD replacement rate covers mandatory schemes
@@ -818,21 +858,27 @@ them.
 - **Generation gaps for Europe** rest on four SES waves in 10-year bands, and borrow from
   the US how long gaps last.
 - **Singles** are simulated (one adult, with or without children, one car, a smaller
-  home) and in the backtests, but divorce, widowhood and new partnerships are not: a
-  household keeps its type.
-- **Home ownership** is 10 points low in the US backtest. The user cost of owning sits
-  above the rent of the same home almost every year since 1963, yet Americans bought
-  (above). It is 5 points low in Italy and 3 points low across the HFCS countries. No
-  owner sells up or moves in with family.
-- **Rents.** Italy (OMI registered new leases), Germany (Destatis microcensus, tenancies
-  under 4 years) and Spain (SERPAVI, tax returns) use what tenants pay. Many other
-  countries still use listing-portal asking rents (quality C in `params/housing.csv`).
-  Asking rents run above what tenants sign for and are weighted towards cities, so
-  renting looks dearer there than it is.
-- **Lending rules in the past.** Backtests use today's down payments, payment-to-income
-  limits and terms; only rates are historical (no sourced series of past rules was
-  found).
-- **Italy** saves too little in its backtest at any patience (above).
+  home). In the backtests, couples may part (widowhood from the UN life tables, divorce
+  from each country's divorces per married couple), but singles never form couples.
+- **Home ownership** is about 7 points low in the US backtest and 5 in Italy, with the
+  value of owning estimated (above). What owning is worth to families comes out large
+  (1.4 times a year's rent, every year children live at home) because it also stands in for help the model does
+  not give buyers: family gifts toward the down payment (about a quarter of US first-time
+  buyers) are not modelled apart from inheritances drawn at random. One value serves
+  every country, whatever its tenant protection. Owners sell and rent at the measured
+  rates (FHFA, JCHS) and couples part, but no one moves in with family.
+- **Rents.** Seventeen countries use what tenants agreed to pay (official statistics).
+  Sixteen others publish no rent levels, only listing portals: their asking rents are
+  scaled by one ratio of agreed to asking rents (0.73), measured in six countries where
+  the ratio ranges from 0.57 to 0.88 (quality C in `params/housing.csv`).
+- **Lending rules in the past.** US backtests use each year's average loan-to-price
+  and term (FHFA MIRS, 1963-2018) and Italy's 50% loan-to-value cap before 1995.
+  Payment-to-income limits are today's, and other countries use today's rules, except
+  that schemes for young buyers apply from the year they began (Italy 2021, Spain 2023,
+  Portugal 2024, Estonia 2000, Latvia 2015; Cyprus's start year is not known: every
+  year).
+- **Italy** saves a little too little in its backtest, by about a third of a year's wages
+  (above).
 - **Renting outside the US.** Every renting value is measured from published tables
   (OECD, Eurostat, national statistics) and checked on US microdata, not computed from
   each country's own microdata (available only to research institutions). The moves are
@@ -840,11 +886,12 @@ them.
   elsewhere it follows how often renters move. Child factors at 1.00 (Ireland, Poland,
   Portugal, Romania) mean the tables show no extra rent for families once income and
   reduced rents are allowed for, more likely a limit of the tables than of families.
-- **Young buyers.** Forward from today, two graduates at 25 buy at 35 in the US and
-  Germany. In Italy, the life-cycle plan saves almost nothing: pensions replace most of
-  pay, so a couple buys only at 69, and a single person never. This is the same gap as
-  Italy's backtest (too little saved at any patience), and a prediction, not something
-  tuned away.
+- **Young buyers.** Forward from today, two graduates at 25 who have children at 32 and
+  34 buy at 35 in the US and Italy, 30 in Germany, 36 in France and 29 in the UK. Without
+  children, the same couple rents for good in the US, Germany and Spain (buys at 52 in
+  France, 47 in the UK): owning is worth little beyond the money to households without
+  children (as estimated), and on money alone buying rarely pays. This is a prediction,
+  not something tuned.
 - **Regional job markets.** Labour-market rates are national: US states use the national
   rates (pay follows each state's full-time earnings).
 - **Field of study.** Pay by degree is a national average gap; field of study, which
@@ -854,10 +901,13 @@ them.
 - **No budget survey** here for Switzerland, Iceland and Liechtenstein: they use a
   neighbouring country's quantities at local prices, scaled to local incomes.
 - **Family help and inheritances** are an input in forecasts, not predicted. Backtests
-  draw them at the US chances and amounts (SCF 2022) for every country. In Southern
-  Europe they are larger, and how many young people buy.
-- **Retirement.** There are no survivor pensions, and neither partner dies before the
-  horizon. Pension-pot withdrawals are not taxed separately (the OECD net rates tax the
+  draw them at the US chances (SCF 2022), with amounts scaled by what each country's
+  older households own (HFCS median net wealth at 75+, in years of the average wage,
+  against the US). Who inherits is the US pattern everywhere.
+- **Retirement.** In forecasts neither partner dies before the horizon; in backtests a
+  widow or widower draws a survivor pension (the US: the larger of the two; Italy 60%,
+  Germany 55%, France 54%, Spain 52%, Portugal 60% of the late partner's; elsewhere 50%,
+  unsourced), without income tests. Pension-pot withdrawals are not taxed separately (the OECD net rates tax the
   mandatory pension only). Basic/minimum pensions for people with short careers are
   covered only by the safety net.
 - **Savings.** The savings mix starts as typical households' (bottom 70% by wealth) and
@@ -867,8 +917,9 @@ them.
   75th percentile is about a year's wages short, and nearly two for couples with degrees.
   Inheritances, own businesses and returns above the market's are not modelled. Europe's
   backtest checks medians only, because the HFCS tables give no spread by age.
-- **Shocks.** Divorce, disability and health shocks are not modelled; use the job-loss
-  scenario for an income shock.
+- **Shocks.** In forecasts, divorce, disability and health shocks are not modelled; use
+  the job-loss scenario for an income shock. Backtests draw divorces: savings and debts
+  split in two, the home sold or (half the time) kept with half its equity paid out.
 - **Also not modelled:**
   - means-tested health subsidies (CH premium reductions, NL zorgtoeslag);
   - Hungarian Babaváró loans;

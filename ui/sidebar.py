@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import streamlit as st
 
 from econsim import params
-from econsim.assumptions import PATIENCE
+from econsim.assumptions import OWNING_VALUE, OWNING_VALUE_CHILDREN, PATIENCE
 from econsim.inputs import horizon_default, resolve
 from econsim.model import EDUCATION, Earner, Plan
 from ui import settings
@@ -17,6 +17,20 @@ from ui.names import global_key, place_key
 from ui.settings import follow
 
 LIFE_CYCLE = "Planned over a lifetime"
+BUY_WHEN_IT_PAYS = "Buy when it pays"  # the household decides (Plan.home_buying)
+BUY_AT_AGE = "Buy a home"  # from the age chosen
+
+
+def buy_house_age(choices: SimpleNamespace):
+    """The age the plan may buy from: the age chosen, today (deciding for itself) or
+    never (renting)."""
+    if choices.tenure == BUY_AT_AGE:
+        return int(choices.buy_age)
+    if choices.tenure == BUY_WHEN_IT_PAYS:
+        return int(choices.age1)
+    return None
+
+
 TYPICAL_BUDGET = "A typical household's budget"
 
 
@@ -499,7 +513,44 @@ def _housing(choices: SimpleNamespace) -> None:
     """Renting or buying, the home, the mortgage, lending rules, cars, lifestyle."""
     with st.sidebar.expander("🏡 Housing"):
         choices.tenure = st.radio(
-            "Tenure", ["Buy a home", "Rent forever"], horizontal=True, key=global_key("tenure")
+            "Tenure",
+            [BUY_WHEN_IT_PAYS, BUY_AT_AGE, "Rent forever"],
+            horizontal=True,
+            key=global_key("tenure"),
+            help="Buy when it pays: you rent until, in a year you move, owning would cost "
+            "less than renting the same home and your plan expects to live better for it "
+            "(and lenders and savings allow). Buy a home: as soon as you can from the age "
+            "you choose.",
+        )
+        choices.owning_value = st.slider(
+            "What owning is worth beyond the money (% of the rent)",
+            0,
+            100,
+            int(round(100 * OWNING_VALUE)),
+            5,
+            disabled=choices.tenure != BUY_WHEN_IT_PAYS,
+            key=global_key("owning_value"),
+            help="What owning your home is worth to you for itself - security of tenure, "
+            "a payment that does not follow rents, a home you control - as a share of "
+            "what renting it would cost a year. Buying when it pays counts it with the "
+            "money. The default is the value at which real households, started from past "
+            "wealth surveys, end up owning their homes as often as their generation "
+            "really did (the same for every country): small - what owning is worth "
+            "beyond the money is mostly a family matter (next). Higher: buy sooner.",
+        )
+        choices.owning_value_children = st.slider(
+            "...and more while children live at home (% of the rent)",
+            0,
+            200,
+            int(round(100 * OWNING_VALUE_CHILDREN)),
+            5,
+            disabled=choices.tenure != BUY_WHEN_IT_PAYS,
+            key=global_key("owning_value_children"),
+            help="What owning is worth on top while children live at home - stability "
+            "for them: no forced moves, the same school, room of their own. The default "
+            "is the value at which real households with children own as much more often "
+            "than those without as they really did, and their generation's ownership "
+            "comes closest (US about 11 points more, Italy about 4).",
         )
         choices.rent = st.number_input(
             f"Rent before buying ({choices.country_data.currency}/month, excl. utilities)",
@@ -519,7 +570,7 @@ def _housing(choices: SimpleNamespace) -> None:
             18,
             90,
             max(int(choices.age1), 30),
-            disabled=choices.tenure != "Buy a home",
+            disabled=choices.tenure != BUY_AT_AGE,
             key=follow(global_key("buy_age"), max(int(choices.age1), 30)),
         )
         price_inputs = resolve(
@@ -785,7 +836,7 @@ def _emergencies(choices: SimpleNamespace) -> None:
 def _wealth_now(choices: SimpleNamespace) -> None:
     """Savings, retirement accounts and a home already owned."""
     # defaults the engine would use for the primary country (rates, portfolio, loans)
-    buy_age = int(choices.buy_age) if choices.tenure == "Buy a home" else None
+    buy_age = buy_house_age(choices)
     earners = (
         Earner(
             int(choices.age1),
@@ -977,8 +1028,9 @@ def _other_costs(choices: SimpleNamespace) -> None:
             "for it given its income, savings, what it expects to earn and pay later, "
             "interest rates and the risk of losing income (a life-cycle consumption "
             "plan; the same patience everywhere, estimated on historical backtests "
-            "in the US and Italy). Saving then differs between countries because their "
-            "pay, prices, pensions and rates differ - it is not tuned per country. "
+            "in the US, Italy and the euro area). Saving then differs between countries "
+            "because their pay, prices, pensions and rates differ - it is not tuned per "
+            "country. "
             "Typical budget: spend what a typical household with this income spends "
             "(budget surveys), cutting only when money runs short.",
         )

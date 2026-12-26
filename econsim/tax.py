@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .model import TaxPoint
-from .params import parse_rate_brackets, us_standard_deduction
+from .params import parse_rate_brackets, us_federal_rules, us_standard_deduction
 
 
 def local_rates(
@@ -364,14 +364,15 @@ def us_resident_tax(
     mortgage_interest: float = 0.0,
     property_tax: float = 0.0,
     year: int = 2026,
-    deduction_of_the_year: bool = False,
+    rules_of_the_year: bool = False,
 ) -> USResidentTax:
     """Federal + state + local income tax and employee payroll taxes for a US-resident
     couple (USD/year). Itemises when mortgage interest + SALT beat the standard
     deduction; child tax credit with the refundable part; earned income tax credit.
-    deduction_of_the_year (backtests, whose tax level is that year's): itemised
-    deductions count beyond that year's own standard deduction (much lower before 2018),
-    on top of today's."""
+    rules_of_the_year (backtests): the federal tax of that year - its brackets, personal
+    exemptions, standard deduction and child tax credit (econsim.params.us_federal_rules)
+    - where the tables reach it; otherwise today's schedule, itemised deductions counting
+    beyond that year's own standard deduction. State and local taxes are today's."""
     wages = [max(wage, 0.0) for wage in wages]
     fica = sum(us_fica(wage, params) for wage in wages)
     payroll = sum(wages) * _number(state_rules.get("payroll_pct")) / 100 if state_rules else 0.0
@@ -391,28 +392,54 @@ def us_resident_tax(
         local_tax = agi * local_rate
         salt = min(state_tax + local_tax + property_tax * share, salt_cap(year, agi))
         itemized = salt + mortgage_interest * share
-        standard_deduction = (
-            params.standard_deduction_mfj if married else params.standard_deduction_single
-        )
-        brackets = params.brackets_mfj if married else params.brackets_single
-        if deduction_of_the_year:
-            deduction = standard_deduction + max(
-                itemized - us_standard_deduction(year, married, agi), 0.0
-            )
+        past = us_federal_rules(year, married) if rules_of_the_year else None
+        if past is not None:  # that year's own schedule, exemptions and child credit
+            standard_deduction = us_standard_deduction(year, married, agi)
+            people = (2 if married else 1) + dependants
+            if past.zero_bracket:  # the 0% bracket is the standard deduction
+                deduction = max(itemized - standard_deduction, 0.0)
+            else:
+                deduction = max(standard_deduction, itemized)
+            tax = bracket_tax(max(agi - deduction - people * past.exemption, 0), past.brackets)
+            ctc = past.child_credit * n_children
+            if year >= 2018:
+                phase = 400_000 if married else 200_000
+            else:
+                phase = 110_000 if married else 75_000
+            ctc = max(ctc - 0.05 * max(agi - phase, 0), 0)
+            credit_nonrefundable = min(ctc, tax)
+            # refundable from 2001 (EGTRRA: a share of earnings over a floor)
+            refund = 0.0
+            if year >= 2001:
+                refund = min(ctc - credit_nonrefundable, 0.15 * max(agi - 2500, 0))
         else:
-            deduction = max(standard_deduction, itemized)
-        tax = bracket_tax(max(agi - deduction, 0), brackets)
-        ctc = params.ctc * n_children
-        phase = 400_000 if married else 200_000
-        ctc = max(ctc - 0.05 * max(agi - phase, 0), 0)
-        credit_nonrefundable = min(ctc, tax)
-        refund = min(
-            params.ctc_refundable * n_children,
-            ctc - credit_nonrefundable,
-            max(0.15 * (agi - 2500), 0),
-        )
+            standard_deduction = (
+                params.standard_deduction_mfj if married else params.standard_deduction_single
+            )
+            brackets = params.brackets_mfj if married else params.brackets_single
+            if rules_of_the_year:
+                deduction = standard_deduction + max(
+                    itemized - us_standard_deduction(year, married, agi), 0.0
+                )
+            else:
+                deduction = max(standard_deduction, itemized)
+            tax = bracket_tax(max(agi - deduction, 0), brackets)
+            ctc = params.ctc * n_children
+            phase = 400_000 if married else 200_000
+            ctc = max(ctc - 0.05 * max(agi - phase, 0), 0)
+            credit_nonrefundable = min(ctc, tax)
+            refund = min(
+                params.ctc_refundable * n_children,
+                ctc - credit_nonrefundable,
+                max(0.15 * (agi - 2500), 0),
+            )
         federal += (
-            tax - credit_nonrefundable - refund - eitc(agi, dependants, married, params.eitc_scale)
+            tax
+            - credit_nonrefundable
+            - refund
+            # the EITC began in 1975 (later years: today's, at that year's prices)
+            - (0.0 if past is not None and year < 1975 else 1.0)
+            * eitc(agi, dependants, married, params.eitc_scale)
         )
         state += state_tax
         local += local_tax

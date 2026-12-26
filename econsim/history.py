@@ -9,7 +9,7 @@ model then predicts with what the same birth years held in later surveys.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 import numpy as np
@@ -109,6 +109,66 @@ class History:
             trailing_wage_real=self.trailing_wage_real,
             trailing_home_real=self.trailing_home_real,
             trailing_rent_real=self.trailing_rent_real,
+        )
+
+    def expected_in(self, t: int, n_years: int = 0) -> "History":
+        """What a household could expect in year0 + t: what happened until then, and from
+        then on what it could see that year (as `expected` at year0: the trends of the
+        TRAILING_YEARS before - the years before year0 as the history recorded them - and
+        that year's rates)."""
+        outlook = self.expected(n_years)
+        if t <= 0:
+            return outlook
+
+        def trend(values: list, before: float) -> float:
+            seen = [value for value in values[max(t - TRAILING_YEARS, 0) : t] if value == value]
+            years_before = max(TRAILING_YEARS - t, 0) if before == before else 0
+            if not seen and not years_before:
+                return float("nan")
+            return (sum(seen) + before * years_before) / (len(seen) + years_before)
+
+        def changes(name: str, value: float, for_a_while: bool = False) -> list:
+            happened = list(getattr(self, name)[:t])
+            ahead = len(getattr(outlook, name)) - len(happened)
+            if for_a_while:
+                return happened + [value if k < TRAILING_YEARS else 0.0 for k in range(ahead)]
+            return happened + [value] * ahead
+
+        def rates(name: str) -> list:
+            happened = list(getattr(self, name))
+            n = len(getattr(outlook, name))
+            if not happened:
+                return list(getattr(outlook, name))
+            now = happened[min(t, len(happened) - 1)]
+            return happened[: t + 1][:n] + [now] * max(n - t - 1, 0)
+
+        inflation = trend(self.inflation, self.trailing_inflation)
+        return replace(
+            outlook,
+            inflation=changes("inflation", inflation),
+            wage_real=changes("wage_real", trend(self.wage_real, self.trailing_wage_real)),
+            home_real=changes(
+                "home_real", trend(self.home_real, self.trailing_home_real), for_a_while=True
+            ),
+            rent_real=changes(
+                "rent_real", trend(self.rent_real, self.trailing_rent_real), for_a_while=True
+            ),
+            mortgage_rate=rates("mortgage_rate"),
+            equity=list(self.equity[:t]) + outlook.equity[t:],
+            bond=list(self.bond[:t]) + outlook.bond[t:],
+            cash=rates("cash"),
+            deposit=rates("deposit"),
+            unemployment_factor=rates("unemployment_factor"),
+            bond_yield=rates("bond_yield"),
+            income_tax_factor=rates("income_tax_factor"),
+            payroll_tax_factor=rates("payroll_tax_factor"),
+            relative_price={
+                key: values[: t + 1]
+                + [values[min(t, len(values) - 1)]]
+                * max(len(outlook.relative_price[key]) - t - 1, 0)
+                for key, values in self.relative_price.items()
+            },
+            trailing_inflation=inflation,
         )
 
     def at(self, name: str, t: int, default=None):

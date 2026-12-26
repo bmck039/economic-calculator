@@ -187,3 +187,69 @@ def student_debt(iso3: str) -> dict[str, dict]:
     exists; elsewhere tuition is low and debt mostly small or absent."""
     debts = _student_debt()
     return {row["education"]: row for row in debts[debts["iso3"] == iso3].to_dict("records")}
+
+
+@lru_cache(maxsize=1)
+def _lending_history() -> pd.DataFrame:
+    return pd.read_csv(PARAMS_FOLDER / "lending_history.csv")
+
+
+def lending_then(iso3: str, year: int) -> tuple[float, float, float]:
+    """How a past year's lending differed from today's rules (lending_history.csv): the
+    factor on today's minimum down payment (the average buyer's own share of the price
+    then over in the table's latest year), the factor on today's term (the average term
+    then over the latest), and a legal cap on the loan-to-value ratio (nan: none). Years
+    after a country's table and countries without one: today's rules (1, 1, nan)."""
+    table = _lending_history()
+    rows = table[table["iso3"] == iso3].set_index("year")
+    if year not in rows.index:
+        return 1.0, 1.0, float("nan")
+    row, latest = rows.loc[year], rows.dropna(subset=["loan_to_price"])
+    down_factor = term_factor = 1.0
+    if _number(row["loan_to_price"]) == _number(row["loan_to_price"]) and len(latest):
+        last = latest.iloc[-1]
+        down_factor = (100 - row["loan_to_price"]) / (100 - last["loan_to_price"])
+        term_factor = row["term"] / last["term"]
+    return float(down_factor), float(term_factor), _number(row["max_loan_to_value"])
+
+
+ZERO_BRACKET_YEARS = range(1977, 1987)  # schedules with the standard deduction built in
+
+
+@lru_cache(maxsize=1)
+def _us_federal_brackets() -> pd.DataFrame:
+    return pd.read_csv(PARAMS_FOLDER / "us_federal_brackets.csv", comment="#")
+
+
+@lru_cache(maxsize=1)
+def _us_exemptions() -> pd.DataFrame:
+    return pd.read_csv(PARAMS_FOLDER / "us_exemptions.csv", comment="#").set_index("year")
+
+
+@dataclass(frozen=True)
+class USFederalRules:
+    """A past tax year's federal income tax (nominal USD of that year)."""
+
+    brackets: list  # (rate as a fraction, taxable income over)
+    exemption: float  # per person
+    child_credit: float  # per child
+    zero_bracket: bool  # the schedule includes the standard deduction as a 0% bracket
+
+
+@lru_cache(maxsize=256)
+def us_federal_rules(year: int, married: bool) -> USFederalRules | None:
+    """The federal schedule of a past tax year (us_federal_brackets.csv, us_exemptions.csv);
+    None for a year without one."""
+    brackets = _us_federal_brackets()
+    rows = brackets[
+        (brackets["year"] == year) & (brackets["filing"] == ("married" if married else "single"))
+    ]
+    exemptions = _us_exemptions()
+    if rows.empty or year not in exemptions.index:
+        return None
+    return USFederalRules(
+        brackets=[(row.rate / 100, row.over) for row in rows.sort_values("over").itertuples()],
+        exemption=float(exemptions.loc[year, "exemption"]),
+        child_credit=float(exemptions.loc[year, "child_credit"]),
+        zero_bracket=year in ZERO_BRACKET_YEARS,
+    )

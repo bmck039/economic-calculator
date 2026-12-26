@@ -329,6 +329,13 @@ class DataStore:
                 updates["home_rent_ratio"] = rent_ratio.value
         if home_price is not None:
             updates["home_price"] = self._index_level(iso3, "home_price", home_price)
+        # where the rent of the very kind of home priced is measured (rent / value of the
+        # same homes), the rent of the home priced follows from it
+        rent_to_price = params.housing_item(iso3, "rent_to_price_same_home")
+        if rent_to_price is not None and rent is not None and updates.get("home_price"):
+            updates["home_rent_ratio"] = (
+                updates["home_price"].value * rent_to_price.value / 12 / rent.value
+            )
         if lending:
             source = str(lending.get("source", ""))
             quality = str(lending.get("quality", "B"))

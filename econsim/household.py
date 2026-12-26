@@ -33,6 +33,7 @@ from .money import (
     value_at_age,
     zero_if_missing,
 )
+from .params import lending_then
 from .tax import uk_sdlt_first_time
 
 
@@ -530,12 +531,27 @@ def mortgage_terms(
     if down_payment_given or not rules:
         down_payment_min = inputs["down_payment_pct"]["value"] / 100
     else:
-        down_payment_min = (rules["down_pct_young"] if young else rules["down_pct"]) / 100
+        # the young buyers' own share applies from the year its scheme began (blank: no
+        # start year known, so every year); a past year before it had the general rule
+        scheme_start = rules.get("young_down_from", float("nan"))
+        scheme_running = (
+            history is None or scheme_start != scheme_start or history.year0 + t >= scheme_start
+        )
+        down_share = rules["down_pct_young"] if young and scheme_running else rules["down_pct"]
+        down_payment_min = down_share / 100
     term = (rules.get("term_young") if young else rules.get("term")) if rules else None
     if plan.mortgage_years is not None:
         term = plan.mortgage_years
     elif term is None or term != term:
         term = 25
+    if history is not None and not down_payment_given and plan.mortgage_years is None:
+        # a past year's lending: buyers' own share and terms as they were then, and any
+        # legal cap on the loan
+        down_factor, term_factor, max_loan_to_value = lending_then(iso3, history.year0 + t)
+        down_payment_min = min(down_payment_min * down_factor, 1.0)
+        term = max(round(term * term_factor), 1)
+        if max_loan_to_value == max_loan_to_value:
+            down_payment_min = max(down_payment_min, 1 - max_loan_to_value / 100)
     rate = new_loan_rate(t, rate_now, rate_long_run, history)
     fixed_all = False
     if iso3 == "HUN" and price / price_level <= 100e6 and age1 < 99:  # Otthon Start

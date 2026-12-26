@@ -419,3 +419,162 @@ def test_renting_differs_by_country():
     fast = simulate(plan(rent=1000.0), replace(country_data, renter_moves=1.0)).years
     gap = lambda years: (years["rent_market"] - years["rent"]).iloc[5]  # noqa: E731
     assert gap(slow) != gap(fast)
+
+
+def test_what_owning_is_worth_makes_a_renter_buy():
+    """Where renting is cheap, a household that values only the money rents for good; one
+    that values owning for itself (Plan.owning_value, a share of the rent) buys, and no
+    later the more it values it."""
+
+    def bought_at(owning_value):
+        result = simulate(
+            plan(
+                home_buying="when_it_pays",
+                consumption="life_cycle",
+                owning_value=owning_value,
+                horizon_age=80,
+            ),
+            country(rent=sourced(700.0)),
+            None,
+        )
+        bought = [event["age"] for event in result.events if event["event"] == "House purchase"]
+        return bought[0] if bought else None
+
+    assert bought_at(0.0) is None
+    ages = [bought_at(value) for value in (0.25, 0.5, 1.0)]
+    assert None not in ages and ages == sorted(ages, reverse=True)
+
+
+def test_a_household_that_sold_plans_as_a_renter():
+    """One that owned from the start and sold weighs buying again as the renter it now is,
+    its home's equity in its savings (not as the owner it started as, whose outlook never
+    buys)."""
+    from econsim.engine import _Simulation
+
+    owner = plan(
+        own_home=True,
+        home_value_now=200000.0,
+        mortgage_now=50000.0,
+        starting_savings=10000.0,
+        home_buying="when_it_pays",
+    )
+    simulation = _Simulation(owner, country(), None, None)
+    assert simulation._as_it_stands(owner) is owner  # still owning
+    simulation.owned = False
+    renter = simulation._as_it_stands(owner)
+    assert renter.own_home is False and renter.home_value_now is None
+    assert renter.starting_savings == pytest.approx(10000.0 + 150000.0)
+
+
+def test_a_buyer_wants_room_for_the_children_it_expects():
+    """The home a buyer wants is bigger for the children it expects at home in the years
+    it expects to stay (owners do not move as the family grows), by the owners' measured
+    factor, and so is the rent of that home it is weighed against."""
+    from econsim.assumptions import OWNER_CHILD_FACTOR_ELSEWHERE
+
+    def first_year(child_ages):
+        return simulate(plan(child_ages=child_ages), country(), None).years.iloc[0]
+
+    with_two, without = first_year((30, 32)), first_year((None, None))
+    assert with_two["home_wanted"] / without["home_wanted"] == pytest.approx(
+        OWNER_CHILD_FACTOR_ELSEWHERE[1]
+    )
+    assert with_two["rent_same_home"] / without["rent_same_home"] == pytest.approx(
+        OWNER_CHILD_FACTOR_ELSEWHERE[1]
+    )
+    one = first_year((30, None))
+    assert one["home_wanted"] / without["home_wanted"] == pytest.approx(
+        OWNER_CHILD_FACTOR_ELSEWHERE[0]
+    )
+
+
+def test_owning_is_worth_more_to_a_family():
+    """What owning is worth while children live at home (Plan.owning_value_children)
+    makes a family buy where renting is cheap; a couple without children does not."""
+
+    def bought(child_ages):
+        result = simulate(
+            plan(
+                home_buying="when_it_pays",
+                consumption="life_cycle",
+                owning_value=0.0,
+                owning_value_children=0.5,
+                child_ages=child_ages,
+                horizon_age=80,
+            ),
+            country(rent=sourced(700.0)),
+            None,
+        )
+        return any(event["event"] == "House purchase" for event in result.events)
+
+    assert bought((30, 32)) and not bought((None, None))
+
+
+def test_a_buyer_has_saved_what_buying_costs_up_front():
+    """Buyers pay the down payment, taxes, fees and removal from savings made before the
+    year they buy (the plan saves for them by then), not from that year's pay."""
+    result = simulate(
+        plan(
+            home_buying="when_it_pays",
+            consumption="life_cycle",
+            owning_value=0.5,
+            horizon_age=80,
+        ),
+        country(),
+        None,
+    )
+    bought = [event["t"] for event in result.events if event["event"] == "House purchase"]
+    assert bought and bought[0] > 0
+    years, t = result.years, bought[0]
+    up_front = years.loc[t, "oneoff:house_purchase"] + years.loc[t, "oneoff:moving"]
+    assert up_front > 0 and years.loc[t - 1, "liquid"] >= up_front
+
+
+def test_the_outlook_settles_for_a_cheaper_home_as_buyers_do():
+    """Where the lenders' limits do not stretch to the planned home, the plan expects to buy
+    the cheaper home a buyer would settle for (STARTER_HOME_STEPS), not to rent for good."""
+
+    from econsim.engine import _Simulation
+
+    def outlook(payment_cap):
+        return _Simulation(
+            plan(
+                home_buying="when_it_pays",
+                consumption="life_cycle",
+                owning_value=0.5,
+                max_payment_to_income=payment_cap,
+            ),
+            country(),
+            None,
+            None,
+        )
+
+    roomy, tight = outlook(40.0), outlook(12.0)
+    assert roomy.expected_bought_t is not None and roomy.expected_settled == 1.0
+    assert tight.expected_bought_t is not None and tight.expected_settled < 1.0
+
+
+def test_a_retired_renter_can_buy_from_its_savings():
+    """Buying is weighed at any age: a retired renter with the savings for it buys (in a
+    year it moves), as older buyers do; without them it keeps renting."""
+
+    def bought_at(savings):
+        result = simulate(
+            plan(
+                earners=(Earner(66), Earner(66)),
+                retirement_age=65,
+                home_buying="when_it_pays",
+                consumption="life_cycle",
+                owning_value=0.5,
+                horizon_age=85,
+                starting_savings=savings,
+                own_home=False,
+            ),
+            country(rent=sourced(1400.0)),
+            None,
+        )
+        ages = [event["age"] for event in result.events if event["event"] == "House purchase"]
+        return ages[0] if ages else None
+
+    assert bought_at(50000.0) is None
+    assert bought_at(400000.0) is not None and bought_at(400000.0) > 66

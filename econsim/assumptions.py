@@ -10,20 +10,33 @@ from __future__ import annotations
 RISK_AVERSION = 2.0  # relative risk aversion rho (inverse of the intertemporal elasticity
 #                      of substitution, 0.5): Attanasio & Weber 1995, Gourinchas & Parker
 #                      2002 (0.5-1.4), the standard value in buffer-stock models
-PATIENCE = 0.96  # beta: weight on next year's wellbeing - the one preference estimated,
-#                 jointly on the household backtests (US SFCC/SCF 1963-2025, Italy SHIW
-#                 1989-2022; econsim.estimate, 300 households a wave, renters deciding
-#                 whether and when to buy): the loss (mean absolute median-wealth error,
-#                 years of wages) is 1.966 at 0.95, 1.943 at 0.96, 1.983 at 0.97; at 0.96
-#                 US wealth is unbiased (-0.01), Italy's 1.2 years low; home ownership
-#                 hardly moves with it (US -10, Italy -5 points at all three)
+# The three preferences, estimated jointly on the backtests (econsim.estimate: the US and
+# Italian household backtests and the euro-area HFCS tables, equally; 300 households a
+# wave; loss = absolute errors of median wealth and of the share owning, and of how much
+# more families with children own, each over the survey cells' own spread):
+#   patience 0.96 / 0.97 / 0.98 / 0.99: loss 1.388 / 1.341 / 1.338 / 1.335, wealth bias
+#   (years of wages; US, Italy, tables) -0.08 -0.55 -0.14 / +0.29 -0.30 -0.03 /
+#   +0.68 +0.01 +0.11 / +1.11 +0.46 +0.32 - the loss is flat (within sampling noise)
+#   from 0.97, where wealth is unbiased across the three; beyond it, more patient
+#   households only buy a little more (ownership is short for reasons patience should not
+#   stand in for: help with buying the model lacks) while every source's wealth overshoots
+#   the value of owning, at patience 0.96 and 0.8 for children: 0.35 / 0.2 / 0.05: loss
+#   1.523 / 1.469 / 1.424 - families' greater ownership is what it explains: at 0.05 the
+#   US gap between families and others is +10.2 points (survey +10.7)
+#   the part for children (value 0.05): 0.8 / 1.1 / 1.4: loss 1.424 / 1.404 / 1.388 (at
+#   the grid's edge; its fall there comes from ownership still short overall)
+PATIENCE = 0.97  # beta: weight on next year's wellbeing
+OWNING_VALUE = 0.05  # what owning its home is worth to a household beyond the money, as a
+#                     share of the home's rent a year (security of tenure, a payment that
+#                     does not follow rents, control of the home)
+OWNING_VALUE_CHILDREN = 1.4  # on top of it while children live at home (stability for
+#                              them: no forced moves, the same school, room of their own)
 PERMANENT_SHOCK_DEVIATION = 0.1  # sd of lasting yearly changes in a household's pay (log):
 #                            Carroll 1992, Blundell, Pistaferri & Preston 2008 (0.10-0.14)
 TRANSITORY_SHOCK_DEVIATION = 0.1  # sd of passing yearly changes (log), beyond unemployment:
 #                             Carroll 1992 (0.1); BPP's 0.17-0.2 includes measurement error
 SUBSISTENCE_SHARE = 0.1  # the least a household spends per equivalent adult, x its
 #                          expected income, whatever happens (beyond: borrowing or help)
-REPLAN_YEARS = 5  # households revise what they expect from interest rates this often
 PURCHASE_YEARS_TRIED = (0, 1, 2, 3, 4, 6, 8, 11, 15, 20)  # years after the earliest
 #                             at which the plan weighs buying (against renting for good)
 BUYER_RESERVE_MONTHS = 2.0  # spending kept back after buying a home (lenders' reserve
@@ -36,22 +49,20 @@ STARTER_HOME_STEPS = (1.0, 0.9, 0.8, 0.7)  # share of the planned home's price a
 # Calibrated in econsim.backtest (SCF couples 2004-2022 run through what happened, vs the
 # same birth years in later waves) and econsim.calibrate (national saving rates):
 SURVEY_CORRECTION = 1.0  # the survey basket raised to national-accounts totals
-WEALTH_MPC = 0.04  # share of free savings spent per year before retirement
-#                                   (not by renters saving for a home); Carroll, Otsuka &
-#                                   Slacalek 2011: 2-6 cents per dollar of wealth - the
-#                                   backtest cannot tell values apart (few couples hold
-#                                   much above the emergency fund)
 BUDGET_ELASTICITY_HIGH = 0.4  # spending vs income above the survey couple's (below:
-#                                   Plan.budget_elasticity, 1.0); both fitted on the US and
-#                                   euro-area backtests incl. the spread within cohorts
+#                                   Plan.budget_elasticity, 1.0): how the living budget is
+#                                   split (and, in the "budget" spending option, its size);
+#                                   with the life-cycle plan (the default) the total comes
+#                                   from the plan, so it moves no saving. Fitted when the
+#                                   budget set saving (US and euro-area backtests)
 PORTFOLIO_HALFWAY_WEALTH = 1.0  # free savings (years of income) at which a household's
 #                                   mix is halfway from typical households' (bottom 70%) to
 #                                   the whole household sector's (led by the wealthiest)
-WEALTH_MPC_DECLINE = 0.0  # share of savings spent x (1 + savings/income)^-this
 HOUSING_ELASTICITY = 0.75  # home price vs income relative to the survey couple (owners'
 #                                   permanent-income elasticity 0.5-0.7 in the literature,
 #                                   Mayo 1981; ~1 with education as the instrument, ACS)
-CAR_ELASTICITY = 0.25  # car costs vs the same
+CAR_ELASTICITY = 0.25  # car costs vs the same (unsourced; with the life-cycle plan only
+#                        the split of spending between cars and the rest)
 SCALE_BOUNDS = (0.25, 4.0)  # spending vs the survey couple's, at the extremes of income
 HOME_DRIFT = ((999, 0.0),)  # owned home vs the price index, by age: none - a repeat-
 #                                   sales index follows the same houses, so it already
@@ -62,7 +73,9 @@ HOME_DRIFT = ((999, 0.0),)  # owned home vs the price index, by age: none - a re
 # A household that would run out of money cuts discretionary spending (up to MAX_SQUEEZE
 # of it) before borrowing - liquidity constraints (Deaton 1991, Zeldes 1989); children's
 # costs count CHILD_DISCRETIONARY. Beyond BORROW_LIMIT, living costs are cut by up to
-# SUBSISTENCE_CUT.
+# SUBSISTENCE_CUT. The first cut is the "budget" spending option's only (the life-cycle
+# plan already spends within its means); MAX_SQUEEZE, CHILD_DISCRETIONARY and
+# SUBSISTENCE_CUT are unsourced rules of thumb.
 DISCRETIONARY = {
     "budget:recreation",
     "budget:restaurants_hotels",
@@ -73,8 +86,10 @@ DISCRETIONARY = {
 }
 MAX_SQUEEZE = 0.5
 CHILD_DISCRETIONARY = 0.4
-BORROW_LIMIT = 0.25  # unsecured debt a household can carry, x a year's net income
-#                      (budget spending: the overdraft before cuts)
+BORROW_LIMIT = 0.23  # unsecured debt a household can carry, x a year's net income: US
+#                      credit card limits USD 5.08tn (NY Fed Household Debt and Credit,
+#                      2024 Q4) over disposable income USD 21.9tn (BEA 2024); beyond it,
+#                      living costs are cut (Europe's card credit is smaller: an upper bound)
 PLAN_BORROW_LIMIT = 0.0  # the life-cycle plan does not count on unsecured borrowing (the
 #                      buffer-stock model's usual constraint: Deaton 1991, Carroll 1997);
 #                      a shortfall still runs into the overdraft above
@@ -147,14 +162,32 @@ RENTER_MOVES = (  # US: married renters who moved in the last year, by age (CPS 
 )
 RENT_BURDEN_MAX = 0.6  # rent above this share of net income (HUD's "severe" burden: half
 #                        of gross income) and a cheaper place is found: move
+OWNER_CHILD_FACTOR = {  # home value with 1 / 2+ children at home vs none, owners at the
+    #                    same income: married owners 25-55, log home value on log income,
+    #                    children, 10-year age bands and survey years (tools/
+    #                    owner_child_factors.py; bootstrap se 0.014-0.016)
+    "USA": (1.058, 1.151),  # SCF 1963-2025, 19,117 owners (income elasticity 0.73)
+    "ITA": (1.069, 1.097),  # SHIW 1989-2022, 28,328 owners (disposable income, 0.70)
+}
+OWNER_CHILD_FACTOR_ELSEWHERE = (1.063, 1.124)  # the mean of the two (the HFCS tables give
+#                                             home values by household size only, mixed
+#                                             with age: no measure at the same income)
 RENT_CHILD_FACTOR = (1.07, 1.16)  # US: new lease with 1 / 2+ children vs none, same income
 #                                   and area (ACS: +5-8% / +11-16%); each country's own
 #                                   (Eurostat tables, at the same income) in renting.csv
 
 # ---------------------------------------------------------------- homes and mortgages
 SWISS_STYLE_MORTGAGE = {"CHE", "LIE"}  # interest-only first mortgage, 2nd tranche amortised
-OWNER_MAINTENANCE_PCT = 0.7  # upkeep beyond the minor repairs already in the budget
-MOVING_PCT = 1.0  # removals + furnishing a bigger home, % of the price
+OWNER_MAINTENANCE_PCT = 0.76  # upkeep, % of the home's value a year: what keeps a home as
+#                               it is - US owners' routine maintenance ($105bn), necessary
+#                               replacements (roofs, systems, windows: $197bn) and disaster
+#                               repairs ($24bn) in 2023 (JCHS, Improving America's Housing
+#                               2025, from the AHS) over owner-occupied real estate ($42.9tn,
+#                               Fed Z.1 B.101, end-2023); remodels and additions are
+#                               upgrades, not upkeep
+MOVING_PCT = 0.7  # removals, % of the home's price: the average move cost USD 3,020 (This
+#                   Old House 2025 survey of 1,000 movers) over the median existing-home
+#                   price (NAR 2025, ~USD 414k); paid by owners and renters on each move
 RENT_HOME_SQUARE_METRES = 70  # size of the new-lease rents in params/housing.csv (rent_new_lease)
 OWNER_MOVES = (  # owners who move to another owned home each year, by age: people in owner-
     #             occupied homes who moved in the last year (US CPS ASEC 2019, table 6:
@@ -166,6 +199,17 @@ OWNER_MOVES = (  # owners who move to another owned home each year, by age: peop
     (65, 0.024),
     (75, 0.016),
     (999, 0.013),
+)
+OWNER_EXITS = (  # owners who sell and rent instead each year, by age (backtests: life's
+    #              upheavals - divorce, a job elsewhere, debts): under 50, first-time buyers
+    #              2003-2020 leaving homeownership, 3.8% a year (FHFA Working Paper 24-02,
+    #              Park, Liu, Avery & Costa 2024, National Mortgage Database: 15% within 5
+    #              years, a third within 10; median buyer about 30); 50 and over, a quarter
+    #              over 20 years (JCHS 2023 from the PSID, 1995-2015: 1.4%/yr); x the
+    #              country's renting.csv mover_scale. (AHS "previous home owned" rates, 12-14%
+    #              under 35, count young adults leaving their parents' home.)
+    (50, 0.038),
+    (999, 0.014),
 )
 SELLING_PCT = 3.0  # seller's agent fee, % of the price: the European average (EUI and
 #                    DNotI 2005, 3%; UNECE 2019 cost survey, 3.1% across 14 countries)
@@ -216,3 +260,35 @@ EXIT_DECISION_AGE = 60  # backtests: households leave work at the average exit a
 #                         year they turn this (OECD, by year)
 LAST_SURVIVOR_YEARS = 2.0  # a couple's second death comes ~2-4 years after the longer
 #                             single life expectancy (independent lives); 2 is conservative
+DIVORCE_BY_AGE_YEARS = (1990, 2023)  # the years of the two profiles below
+DIVORCE_BY_AGE = (  # how often couples of an age divorce, against all married couples:
+    #               (age limit, 1990, 2023) - divorces per 1,000 married people by age over
+    #               all ages, US (NCFMR FP-25-24: 1990 vital statistics 19.0 overall; 15-24
+    #               47.2, 25-34 33.3, 35-44 22.6, 45-54 13.1, 55-64 5.1, 65+ 1.8; 2023 ACS
+    #               13.7; 19.2, 18.7, 18.3, 16.7, 11.4, 6.1); linear between the years,
+    #               the nearest outside them; every country's own level (params/divorce.csv)
+    (25, 2.484, 1.401),
+    (35, 1.753, 1.365),
+    (45, 1.189, 1.336),
+    (55, 0.689, 1.219),
+    (65, 0.268, 0.832),
+    (999, 0.095, 0.445),
+)
+SURVIVOR_PENSION_SHARE = {  # a widow's or widower's pension: this share of the late
+    #                          partner's, on top of their own (income tests left out). The
+    #                          US: the larger of the two (Social Security survivor benefit,
+    #                          100% of the deceased's when larger; None here). Italy 60%
+    #                          (pensione di reversibilita, L. 335/1995), Germany 55% (grosse
+    #                          Witwenrente, SGB VI s. 67), France 54% (pension de reversion,
+    #                          regime general), Spain 52% (pension de viudedad), Portugal 60%
+    #                          (pensao de sobrevivencia)
+    "USA": None,
+    "ITA": 0.60,
+    "DEU": 0.55,
+    "FRA": 0.54,
+    "ESP": 0.52,
+    "PRT": 0.60,
+}
+SURVIVOR_PENSION_SHARE_ELSEWHERE = 0.5  # unsourced: about the countries above, a little
+#                                         less (several pay only with children or a low
+#                                         income, e.g. the Netherlands' ANW)

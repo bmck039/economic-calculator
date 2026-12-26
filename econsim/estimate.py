@@ -1,16 +1,40 @@
-"""Patience (assumptions.PATIENCE), estimated once for every country on the backtests.
+"""The preferences the model has, estimated once for every country on the backtests:
+patience (assumptions.PATIENCE) and what owning a home is worth beyond its money
+(assumptions.OWNING_VALUE, and its part while children live at home,
+OWNING_VALUE_CHILDREN).
 
-Saving is not tuned per country: it comes out of the life-cycle plan (econsim.consumption)
-given each household's own income, costs, rates and risks. The one preference that sets
-how much any household is willing to give up now for later - patience, the discount
-factor beta (risk aversion fixed at assumptions.RISK_AVERSION) - is chosen here: the
-value at which real households, started from past wealth surveys and run through what
-actually happened (econsim.backtest, variant "actual"), end up with the wealth the same
-birth cohorts reported in later waves. The loss is the mean over countries of the
-median-wealth error (years of the cohort's median wages, absolute, cells weighted by
-size); countries count equally, so the larger survey does not decide alone.
+Saving and buying are not tuned per country: they come out of the life-cycle plan
+(econsim.consumption) and the decision to buy (econsim.engine) given each household's own
+income, costs, rates, risks and children. What no price or rule gives is left:
 
-    python -m econsim.estimate [--data econ_data] [--grid 0.94 0.95 ...] [--sample 300]
+- patience, the discount factor beta (risk aversion fixed at assumptions.RISK_AVERSION):
+  how much a household gives up now for later; it sets how much is saved;
+- the value of owning: what owning its home is worth to a household beyond the money
+  (security of tenure, a payment that does not follow rents, control of the home), as a
+  share of the home's rent a year; it sets who buys;
+- and its part while children live at home (stability for them: no forced moves, the
+  same school); it sets how much more often families own.
+
+They are chosen together here: the values at which real households, started from past
+wealth surveys and run through what actually happened, end up with the wealth and the
+home ownership the same birth cohorts reported in later waves. Three sources count
+equally: the US and Italian household backtests (econsim.backtest, variant "actual") and
+the euro-area survey tables (econsim.backtest_eu, 22 countries). In each, the absolute
+errors of median wealth and of the share owning are divided by how much the survey's
+cells themselves differ (their standard deviation), so years of wages and percentage
+points weigh alike; in the household backtests, so is the error in how much more
+households with children at home own than those without, in the same cells (in the
+surveys, couples with children own about 8 points more in the US, 4 in Italy, at the same
+income, age and degree: tools/owner_child_factors.py). A source's loss is
+the sum, the loss the mean over sources.
+
+The search goes along one preference at a time (the value of owning, its part for
+children, patience, then the value of owning again if the others moved): a grid,
+stepping outward while the best point is on its edge, points halfway between the best
+point and its better neighbour, then the parabola through the best point and its
+neighbours.
+
+    python -m econsim.estimate [--data econ_data] [--sample 300] [--out results.csv]
 """
 
 from __future__ import annotations
@@ -20,98 +44,247 @@ import argparse
 import numpy as np
 import pandas as pd
 
-from .backtest import COUNTRIES, Backtest, score
+from . import backtest_eu
+from .assumptions import PATIENCE
+from .backtest import COUNTRIES, Backtest
 from .data import DataStore
 
-GRID = (0.94, 0.96, 0.98)
+PATIENCE_STEPS = (-0.01, 0.0, 0.01)
+OWNING_VALUE_GRID = (0.0, 0.2, 0.4, 0.6)
+OWNING_VALUE_CHILDREN_GRID = (0.0, 0.2, 0.4)
+BOUNDS = {
+    "patience": (0.9, 0.999),
+    "owning_value": (0.0, 1.5),
+    "owning_value_children": (0.0, 1.5),
+}
+DIGITS = {"patience": 4, "owning_value": 3, "owning_value_children": 3}
 MIN_MODEL = 25  # simulated households in a cell (the survey side keeps its 40)
+TABLES = "tables"  # the euro-area survey tables, as a source
 
 
-def evaluate(store: DataStore, patience: float, sample: int, workers: int, countries) -> dict:
-    """Backtest scores at one patience: per country and the loss."""
-    by_country = {}
+def source_loss(cells: pd.DataFrame, weights=None, family_cells=None) -> dict:
+    """A source's errors, each over how much the survey's cells differ: median wealth (in
+    years of the cohort's median income) and the share owning - and, given household
+    cells (family_cells), how much more those with children at home own than those
+    without, on average (its error over the same spread as owning's)."""
+    weights = np.ones(len(cells)) if weights is None else weights
+    wealth_spread = float(np.std(cells["wealth_survey"] / cells["income"]))
+    owning_spread = float(np.std(cells["own_survey"]))
+    wealth_error = float(np.average(cells["wealth_err"].abs(), weights=weights))
+    owning_error = float(np.average(cells["own_err"].abs(), weights=weights))
+    scores = {
+        "wealth_bias": float(np.average(cells["wealth_err"], weights=weights)),
+        "wealth_mae": wealth_error,
+        "own_bias_pp": float(100 * np.average(cells["own_err"], weights=weights)),
+        "own_mae_pp": 100 * owning_error,
+        "loss": wealth_error / wealth_spread + owning_error / owning_spread,
+    }
+    if family_cells is not None:
+        both = family_cells.dropna(subset=["own_gap_model", "own_gap_survey"])
+        if len(both):
+            family_weights = score_weights(both)
+            model_gap = float(np.average(both["own_gap_model"], weights=family_weights))
+            survey_gap = float(np.average(both["own_gap_survey"], weights=family_weights))
+            scores["children_gap_model_pp"] = 100 * model_gap
+            scores["children_gap_survey_pp"] = 100 * survey_gap
+            scores["loss"] += abs(model_gap - survey_gap) / owning_spread
+    return scores
+
+
+def evaluate(
+    store: DataStore,
+    preferences: dict,
+    sample: int,
+    workers: int,
+    countries=COUNTRIES,
+    tables: bool = True,
+) -> dict:
+    """Backtest scores at one set of preferences (Plan fields): per source and the
+    loss."""
+    by_source = {}
     for iso3 in countries:
         backtest = Backtest(store, iso3, "actual")
-        cells = backtest.compare(
-            backtest.run(sample, workers=workers, patience=patience), min_model=MIN_MODEL
+        cells = backtest.compare(backtest.run(sample, workers=workers, **preferences), MIN_MODEL)
+        everyone = cells[cells["type"] == "all"] if "all" in set(cells["type"]) else cells
+        by_source[iso3] = source_loss(everyone, score_weights(everyone), everyone)
+    if tables:
+        survey_tables = backtest_eu.load_tables(store)
+        countries_there = sorted(set(survey_tables["iso3"]) - {"EA"})
+        simulated, tables_by_country = backtest_eu.run(
+            store, survey_tables, countries_there, workers=workers, **preferences
         )
-        by_country[iso3] = score(
-            cells[cells["type"] == "all"] if "all" in set(cells["type"]) else cells
-        )
-    loss = float(np.mean([scores["wealth_mae"] for scores in by_country.values()]))
-    return {"patience": patience, "loss": loss, "by_country": by_country}
+        by_source[TABLES] = source_loss(backtest_eu.compare(simulated, tables_by_country))
+    loss = float(np.mean([scores["loss"] for scores in by_source.values()]))
+    return {**preferences, "loss": loss, "by_source": by_source}
+
+
+def score_weights(cells: pd.DataFrame) -> np.ndarray:
+    """Household-backtest cells weigh by the smaller side's size (as backtest.score)."""
+    return np.minimum(cells["n_model"], cells["n_survey"]).to_numpy()
 
 
 def report(result: dict) -> None:
     print(
-        f"patience {result['patience']:.4f}  loss {result['loss']:.3f}  "
+        "  ".join(f"{name} {result[name]:.4g}" for name in DIGITS)
+        + f"  loss {result['loss']:.3f}  "
         + "  ".join(
-            f"{iso3}: wealth bias {scores['wealth_bias']:+.2f} mae {scores['wealth_mae']:.2f} "
-            f"own bias {scores['own_bias_pp']:+.1f}pp"
-            for iso3, scores in result["by_country"].items()
+            f"{source}: wealth {scores['wealth_bias']:+.2f}/{scores['wealth_mae']:.2f} "
+            f"own {scores['own_bias_pp']:+.1f}/{scores['own_mae_pp']:.1f}pp"
+            + (
+                f" children gap {scores['children_gap_model_pp']:+.1f}"
+                f" vs {scores['children_gap_survey_pp']:+.1f}pp"
+                if "children_gap_model_pp" in scores
+                else ""
+            )
+            for source, scores in result["by_source"].items()
         ),
         flush=True,
     )
 
 
-def estimate(
-    store: DataStore,
-    grid=GRID,
-    sample: int = 600,
-    workers: int = 16,
-    countries=COUNTRIES,
-    refinements: int = 2,
-):
-    """The grid's scores, then `refinements` more points, each halfway between the best
-    point so far and its better neighbour; the best patience is the parabola through the
-    best point and its neighbours."""
-    results = {}
-
-    def run(patience: float) -> None:
-        patience = round(patience, 4)
-        if patience not in results:
-            results[patience] = evaluate(store, patience, sample, workers, countries)
-            report(results[patience])
-
-    for patience in grid:
-        run(patience)
+def _line_search(run, grid, refinements: int, bounds) -> float:
+    """Along one preference: the grid (stepping outward while the best point is on its
+    edge), `refinements` points each halfway between the best point so far and its better
+    neighbour, then the parabola's lowest point through the best point and its neighbours
+    (run too, if it is new)."""
+    for point in grid:
+        run(point)
+    step = grid[-1] - grid[-2]
+    while True:  # the best point on the grid's edge: step outward
+        points, losses = run.along()
+        k = int(np.argmin(losses))
+        outward = (
+            points[k] - step if k == 0 else points[k] + step if k == len(points) - 1 else None
+        )
+        if outward is None or not bounds[0] <= outward <= bounds[1]:
+            break
+        run(outward)
     for _ in range(refinements):
-        points = sorted(results)
-        best = min(points, key=lambda point: results[point]["loss"])
-        k = points.index(best)
-        neighbours = [points[j] for j in (k - 1, k + 1) if 0 <= j < len(points)]
-        better = min(neighbours, key=lambda point: results[point]["loss"])
-        run((best + better) / 2)
-    points = sorted(results)
-    losses = np.array([results[point]["loss"] for point in points])
-    k = int(losses.argmin())
-    patience = points[k]
+        points, losses = run.along()
+        k = int(np.argmin(losses))
+        neighbours = [j for j in (k - 1, k + 1) if 0 <= j < len(points)]
+        better = min(neighbours, key=lambda j: losses[j])
+        run((points[k] + points[better]) / 2)
+    points, losses = run.along()
+    k = int(np.argmin(losses))
+    best = points[k]
     if 0 < k < len(points) - 1:
-        x, y = np.array(points[k - 1 : k + 2]), losses[k - 1 : k + 2]
+        x, y = np.array(points[k - 1 : k + 2]), np.array(losses[k - 1 : k + 2])
         curvature, slope, _ = np.polyfit(x, y, 2)
         if curvature > 0:
-            patience = float(np.clip(-slope / (2 * curvature), x[0], x[-1]))
-    return patience, [results[point] for point in points]
+            vertex = float(np.clip(-slope / (2 * curvature), *bounds))
+            run(vertex)
+            points, losses = run.along()
+            best = points[int(np.argmin(losses))]
+    return best
+
+
+def estimate(
+    store: DataStore,
+    sample: int = 300,
+    workers: int = 16,
+    countries=COUNTRIES,
+    tables: bool = True,
+    patience: float = PATIENCE,
+    owning_value_grid=OWNING_VALUE_GRID,
+    owning_value_children_grid=OWNING_VALUE_CHILDREN_GRID,
+    refinements: int = 1,
+):
+    """The best preferences, and every set's scores. Along one preference at a time: the
+    value of owning, its part for children, patience - then the value of owning again,
+    near where it was, if the others moved it from where it was found."""
+    results: dict = {}
+    best = {
+        "patience": patience,
+        "owning_value": owning_value_grid[0],
+        "owning_value_children": owning_value_children_grid[0],
+    }
+
+    def evaluated(preferences: dict) -> dict:
+        key = tuple(round(preferences[name], DIGITS[name]) for name in DIGITS)
+        if key not in results:
+            results[key] = evaluate(
+                store, dict(zip(DIGITS, key)), sample, workers, countries, tables
+            )
+            report(results[key])
+        return results[key]
+
+    class Along:
+        """Runs along one preference with the others held where they are best."""
+
+        def __init__(self, name: str):
+            self.name, self.held, self.points = name, dict(best), set()
+
+        def at(self, point):
+            return {**self.held, self.name: point}
+
+        def __call__(self, point):
+            point = round(point, DIGITS[self.name])
+            self.points.add(point)
+            evaluated(self.at(point))
+
+        def along(self):
+            points = sorted(self.points)
+            return points, [evaluated(self.at(point))["loss"] for point in points]
+
+    def search(name, grid, refinements_here):
+        best[name] = _line_search(Along(name), grid, refinements_here, BOUNDS[name])
+
+    search("owning_value", owning_value_grid, refinements)
+    first_value = best["owning_value"]
+    search("owning_value_children", owning_value_children_grid, 0)
+    search("patience", [patience + step for step in PATIENCE_STEPS], 0)
+    if (best["patience"], best["owning_value_children"]) != (patience, 0.0):
+        step = (owning_value_grid[1] - owning_value_grid[0]) / 2
+        search(
+            "owning_value",
+            [max(first_value - step, 0.0), first_value, first_value + step],
+            0,
+        )
+    winner = min(results, key=lambda key: results[key]["loss"])
+    return dict(zip(DIGITS, winner)), [results[key] for key in sorted(results)]
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", default=None)
-    parser.add_argument("--grid", nargs="*", type=float, default=list(GRID))
-    parser.add_argument("--sample", type=int, default=600)
+    parser.add_argument("--sample", type=int, default=300)
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--countries", nargs="*", default=list(COUNTRIES))
+    parser.add_argument("--no-tables", action="store_true", help="household backtests only")
+    parser.add_argument("--patience", type=float, default=PATIENCE, help="where to start")
+    parser.add_argument("--owning-values", nargs="*", type=float, default=list(OWNING_VALUE_GRID))
+    parser.add_argument(
+        "--owning-values-children",
+        nargs="*",
+        type=float,
+        default=list(OWNING_VALUE_CHILDREN_GRID),
+    )
     parser.add_argument("--out")
     args = parser.parse_args()
     store = DataStore(args.data) if args.data else DataStore()
-    patience, results = estimate(store, args.grid, args.sample, args.workers, args.countries)
-    print(f"best patience: {patience:.4f}")
+    best, results = estimate(
+        store,
+        args.sample,
+        args.workers,
+        args.countries,
+        not args.no_tables,
+        args.patience,
+        args.owning_values,
+        args.owning_values_children,
+    )
+    print("best: " + ", ".join(f"{name} {value:.4g}" for name, value in best.items()))
     if args.out:
         pd.DataFrame(
             [
-                {"patience": result["patience"], "loss": result["loss"], "country": iso3, **scores}
+                {
+                    **{name: result[name] for name in DIGITS},
+                    "loss": result["loss"],
+                    "source": source,
+                    **scores,
+                }
                 for result in results
-                for iso3, scores in result["by_country"].items()
+                for source, scores in result["by_source"].items()
             ]
         ).to_csv(args.out, index=False)
 

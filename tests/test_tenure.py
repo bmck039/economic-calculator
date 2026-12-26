@@ -51,3 +51,13 @@ def test_short_stays_and_frequent_moves_make_owning_dearer():
 def test_the_loan_share_stays_between_none_and_all():
     assert costs(loan_share=1.7).interest == pytest.approx(0.04)
     assert costs(loan_share=-0.5).interest == pytest.approx(0.03)
+
+
+def test_renters_moves_cost_removals_too():
+    # a renter who moves often pays removals an owner saves; a purchase in a year the
+    # renter moves anyway adds no removal of its own
+    assert costs(renter_move_chance=0.3).total < costs(renter_move_chance=0.0).total
+    assert costs(renter_move_chance=0.3).moving == pytest.approx(
+        0.05 * (0.05 + 0.01 + 0.03) - 0.3 * 0.01
+    )
+    assert costs(moving_share=0.0).purchase == pytest.approx(costs().purchase)
