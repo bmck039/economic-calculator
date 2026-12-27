@@ -280,6 +280,8 @@ SCF_COLUMNS = [
     "EDN_INST",
     "INCOME",
     "WAGEINC",
+    "BUSSEFARMINC",  # business, self-employment and farm income (pay of the self-employed)
+    "TRANSFOTHINC",  # unemployment, welfare, disability and other transfers
     "EQUITY",
     "DEBT",
     "HDEBT",
@@ -518,6 +520,8 @@ SCF_DOLLARS = [
     "EDN_INST",
     "INCOME",
     "WAGEINC",
+    "BUSSEFARMINC",
+    "TRANSFOTHINC",
     "EQUITY",
     "DEBT",
     "HDEBT",

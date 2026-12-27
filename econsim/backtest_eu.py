@@ -43,6 +43,7 @@ checked by running the same method on the US
 from __future__ import annotations
 
 import argparse
+import itertools
 import warnings
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -51,10 +52,11 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from .backtest import _report_failed, gross_from_net_table, past_tax_factors
+from .assumptions import DOWN_PAYMENT_HELP_CHANCE, DOWN_PAYMENT_HELP_SHARE
+from .backtest import _FORKING, _report_failed, gross_from_net_table, past_tax_factors
 from .career import RANK_PERSISTENCE
 from .data import DataStore
-from .engine import simulate
+from .engine import simulate_columns
 from .history import from_table
 from .inheritance import average_wage, estate_scales, inheritances_drawn
 from .model import Earner, Plan
@@ -121,19 +123,32 @@ class Tables:
             for wave, rows in financial.groupby("wave")
         }
         self.waves = sorted(wave for wave in self.fieldwork if ("A3", wave) in self.age)
+        self._points_by_table: dict = {}  # (table, wave, log) -> _points
 
     def at(self, table: str, wave: int, age: float, log: bool = True) -> float:
-        rows = self.age.get((table, wave))
-        if rows is None:
+        points = self._points(table, wave, log)
+        if points is None:
             return float("nan")
-        rows = rows.dropna(subset=["value"])
-        rows = rows[rows["value"] > 0] if log else rows
-        if len(rows) < 2:
-            return float("nan")
-        x, y = rows["c"].to_numpy(float), rows["value"].to_numpy(float)
+        x, y = points
         if log:
-            return float(np.exp(np.interp(age, x, np.log(y))))
+            return float(np.exp(np.interp(age, x, y)))
         return float(np.interp(age, x, y))
+
+    def _points(self, table: str, wave: int, log: bool):
+        """A table's values by age centre (logs: of those above 0), as arrays; None with
+        fewer than two. Worked out once each: the comparison asks thousands of times."""
+        key = (table, wave, log)
+        if key not in self._points_by_table:
+            rows = self.age.get((table, wave))
+            points = None
+            if rows is not None:
+                rows = rows.dropna(subset=["value"])
+                rows = rows[rows["value"] > 0] if log else rows
+                if len(rows) >= 2:
+                    x, y = rows["c"].to_numpy(float), rows["value"].to_numpy(float)
+                    points = (x, np.log(y) if log else y)
+            self._points_by_table[key] = points
+        return self._points_by_table[key]
 
     def tenure_ratio(self, wave: int) -> tuple[float, float]:
         """Financial assets of owners and of renters vs all households (holders)."""
@@ -286,11 +301,14 @@ class Inheritances:
         self.wage = history[history["series"] == "wage"].set_index("year")["value"]
         self.cpi = history[history["series"] == "cpi"].set_index("year")["value"]
         self.start_wages = {}  # year -> the average wage then
+        self._wages, self._prices = self.wage.to_dict(), self.cpi.to_dict()
+        self._years_with_both = set(self.wage.index) & set(self.cpi.index)
 
     def real_wage_change(self, year0: int, year: int) -> float:
-        if not {year0, year} <= set(self.wage.index) & set(self.cpi.index):
+        if not {year0, year} <= self._years_with_both:
             return 1.0
-        return (self.wage[year] / self.wage[year0]) / (self.cpi[year] / self.cpi[year0])
+        wages, prices = self._wages, self._prices
+        return (wages[year] / wages[year0]) / (prices[year] / prices[year0])
 
     def drawn(self, random, degree: int, age0: int, year0: int, years: int) -> tuple:
         if year0 not in self.start_wages:
@@ -356,8 +374,20 @@ def cells_for(
                 # the better-paid stand for those with a degree (SCF chances by degree)
                 degree = int(couple.k > 1)
                 seed = (wave0, age0, i, sum(map(ord, tables.iso3)))
-                for received, share in inheritance_histories(
-                    inheritances, seed, degree, int(round(age0)), year0, years
+                # family helps with a first home for a share of renters (as US first-time
+                # buyers): each renter couple stands for both, in proportion
+                scale = inheritances.scale if inheritances is not None else 1.0
+                helped = min(DOWN_PAYMENT_HELP_SHARE * scale, 1.0)
+                helps = (
+                    ((0.0, 1.0),)
+                    if couple.own
+                    else ((0.0, 1 - DOWN_PAYMENT_HELP_CHANCE), (helped, DOWN_PAYMENT_HELP_CHANCE))
+                )
+                for (received, share), (help_share, help_weight) in itertools.product(
+                    inheritance_histories(
+                        inheritances, seed, degree, int(round(age0)), year0, years
+                    ),
+                    helps,
                 ):
                     jobs.append(
                         {
@@ -367,7 +397,8 @@ def cells_for(
                             "y0": year0,
                             "years": years,
                             "hh": i,
-                            "w": couple.w * share,
+                            "w": couple.w * share * help_weight,
+                            "help": help_share,
                             "own": couple.own,
                             "buy_age": couple.buy_age,
                             "home": couple.home,
@@ -384,33 +415,67 @@ def cells_for(
 
 # ------------------------------------------------------------ simulation (workers)
 _STORE = None
+# the columns of a run's years the comparison reads
+_COLUMNS_READ = (
+    "owned",
+    "liquid",
+    "retirement_account",
+    "home_value",
+    "mortgage_balance",
+    "student_loan_balance",
+)
+
+
+# The store the workers use, its countries and histories built once in the parent and
+# shared with the workers it forks (a country takes seconds to build)
+_PREPARED: dict = {}
+
+
+def _prepared_store(data_folder: str, store: Optional[DataStore] = None) -> DataStore:
+    if data_folder not in _PREPARED:
+        prepared = store if store is not None else DataStore(data_folder)
+        prepared._countries, prepared._histories = {}, {}
+        prepared._eu_history = (
+            pd.read_csv(Path(data_folder) / "eu_history.csv")
+            if (Path(data_folder) / "eu_history.csv").exists()
+            else pd.DataFrame()
+        )
+        prepared._us_history = pd.read_csv(Path(data_folder) / "us_history.csv")
+        _PREPARED[data_folder] = prepared
+    return _PREPARED[data_folder]
+
+
+def _prepare(store: DataStore, jobs: list) -> None:
+    """Every country and start year's history the jobs need, built before the workers
+    start."""
+    prepared = _prepared_store(str(store.folder), store)
+    for iso3, start_year in sorted({(job["iso3"], job["y0"]) for job in jobs}):
+        _country_and_history(prepared, iso3, start_year)
+
+
+def _country_and_history(prepared: DataStore, iso3: str, start_year: int):
+    if iso3 not in prepared._countries:
+        prepared._countries[iso3] = prepared.country(iso3)
+    country_data = prepared._countries[iso3]
+    key = (iso3, start_year)
+    if key not in prepared._histories:
+        prepared._histories[key] = (
+            from_table(prepared._us_history, start_year, country_data.data_year)
+            if iso3 == "USA"
+            else from_table(prepared._eu_history, start_year, country_data.data_year, iso3=iso3)
+        )
+    return country_data, prepared._histories[key]
 
 
 def _start_worker(data_folder):
     global _STORE
     warnings.simplefilter("ignore")
-    _STORE = DataStore(data_folder)
-    _STORE._countries, _STORE._histories = {}, {}
-    _STORE._eu_history = (
-        pd.read_csv(Path(data_folder) / "eu_history.csv")
-        if (Path(data_folder) / "eu_history.csv").exists()
-        else pd.DataFrame()
-    )
-    _STORE._us_history = pd.read_csv(Path(data_folder) / "us_history.csv")
+    _STORE = _prepared_store(data_folder)  # forked from the parent: already built
 
 
 def _one(job):
     iso3 = job["iso3"]
-    if iso3 not in _STORE._countries:
-        _STORE._countries[iso3] = _STORE.country(iso3)
-    country_data = _STORE._countries[iso3]
-    key = (iso3, job["y0"])
-    if key not in _STORE._histories:
-        _STORE._histories[key] = (
-            from_table(_STORE._us_history, job["y0"], country_data.data_year)
-            if iso3 == "USA"
-            else from_table(_STORE._eu_history, job["y0"], country_data.data_year, iso3=iso3)
-        )
+    country_data, history = _country_and_history(_STORE, iso3, job["y0"])
     age = int(round(job["a0"]))
     # a couple may part (a death or a divorce): drawn from the household's own seed
     parting = parting_drawn(
@@ -445,6 +510,7 @@ def _one(job):
         cohort_effects="off",
         typical_student_debt=False,
         inheritances_received=job.get("inherited", ()),
+        down_payment_help=job.get("help", 0.0),
         **(
             {
                 "partner_leaves_age": parting.age,
@@ -459,12 +525,13 @@ def _one(job):
         **job.get("kw", {}),
     )
     try:
-        years = simulate(
+        years = simulate_columns(
             plan,
             country_data,
+            _COLUMNS_READ,
             _STORE.us_params() if iso3 == "USA" else None,
-            history=_STORE._histories[key],
-        ).years
+            history=history,
+        )
     except Exception:  # noqa: BLE001 - a failed household is left out (and counted)
         return None
     # HFCS net wealth leaves out occupational pensions; the SCF's includes retirement
@@ -475,7 +542,7 @@ def _one(job):
         + retirement
         + years["home_value"]
         - years["mortgage_balance"]
-        - years.get("student_loan_balance", 0.0)
+        - years["student_loan_balance"]
     )
     return [
         {
@@ -492,6 +559,34 @@ def _one(job):
     ]
 
 
+# (data folder, id of the tables, countries, inherit) -> (the tables, tables by country,
+# cells): built once, an estimation runs the same cells at every set of preferences
+_CELLS: dict = {}
+
+
+def _cells(store, tables: pd.DataFrame, countries: tuple, inherit: bool) -> tuple[dict, list]:
+    """Each country's tables and the couples started from them (without plan options)."""
+    key = (str(store.folder), id(tables), countries, inherit)
+    if key not in _CELLS or _CELLS[key][0] is not tables:
+        tables_by_country = {iso3: Tables(tables, iso3) for iso3 in countries}
+        jobs = []
+        simulated = []
+        for iso3 in tables_by_country:
+            try:
+                store.country(iso3)
+                simulated.append(iso3)
+            except Exception:  # noqa: BLE001 - not a simulated country
+                continue
+        scales = estate_scales(store, simulated) if inherit else {}
+        for iso3 in simulated:
+            inheritances = Inheritances(store, iso3, scales[iso3]) if inherit else None
+            jobs += cells_for(
+                tables_by_country[iso3], store.country(iso3).data_year, None, inheritances
+            )
+        _CELLS[key] = (tables, tables_by_country, jobs)
+    return _CELLS[key][1], _CELLS[key][2]
+
+
 def run(
     store,
     tables: pd.DataFrame,
@@ -500,26 +595,21 @@ def run(
     inherit: bool = True,
     **plan_options,
 ) -> tuple[pd.DataFrame, dict]:
-    tables_by_country = {iso3: Tables(tables, iso3) for iso3 in countries}
-    jobs = []
-    simulated = []
-    for iso3 in tables_by_country:
-        try:
-            store.country(iso3)
-            simulated.append(iso3)
-        except Exception:  # noqa: BLE001 - not a simulated country
-            continue
-    scales = estate_scales(store, simulated) if inherit else {}
-    for iso3 in simulated:
-        inheritances = Inheritances(store, iso3, scales[iso3]) if inherit else None
-        jobs += cells_for(
-            tables_by_country[iso3], store.country(iso3).data_year, plan_options, inheritances
-        )
+    tables_by_country, jobs = _cells(store, tables, tuple(countries), inherit)
+    jobs = [{**job, "kw": plan_options} for job in jobs]
+    _prepare(store, jobs)
     if workers and workers > 1:
         with ProcessPoolExecutor(
-            workers, initializer=_start_worker, initargs=(str(store.folder),)
+            workers,
+            mp_context=_FORKING,
+            initializer=_start_worker,
+            initargs=(str(store.folder),),
         ) as pool:
-            results = list(pool.map(_one, jobs, chunksize=4))
+            # the longest runs first (fewer idle workers at the end), results in job order
+            order = sorted(range(len(jobs)), key=lambda i: -jobs[i]["years"])
+            results = [None] * len(jobs)
+            for i, result in zip(order, pool.map(_one, [jobs[i] for i in order], chunksize=4)):
+                results[i] = result
     else:
         _start_worker(str(store.folder))
         results = [_one(j) for j in jobs]
@@ -532,17 +622,18 @@ def run(
 
 def compare(simulated: pd.DataFrame, tables_by_country: dict) -> pd.DataFrame:
     rows_out = []
-    for (iso3, wave0, age0), rows in simulated.groupby(["iso3", "w0", "a0"]):
+    for (iso3, wave0, age0), frame in simulated.groupby(["iso3", "w0", "a0"]):
         tables = tables_by_country[iso3]
         fieldwork0 = tables.fieldwork[wave0]
-        start_rows = rows[rows["t"] == 0]
+        rows = {column: frame[column].to_numpy() for column in ("t", "nw", "w", "owned")}
+        start_rows = _in_year(rows, 0)
         for wave1 in tables.waves:
             if wave1 <= wave0 or tables.fieldwork[wave1] - fieldwork0 < MIN_YEARS_BETWEEN_WAVES:
                 continue
             years_on = tables.fieldwork[wave1] - fieldwork0
             t = int(np.floor(years_on + 0.5))
-            model_rows = rows[rows["t"] == t]
-            if len(model_rows) < 4:
+            model_rows = _in_year(rows, t)
+            if len(model_rows["w"]) < 4:
                 continue
             age = age0 + years_on
             net_worth_survey = tables.at("A3", wave1, age) * 1000
@@ -572,6 +663,12 @@ def compare(simulated: pd.DataFrame, tables_by_country: dict) -> pd.DataFrame:
         cells["wealth_err"] = (cells["wealth_model"] - cells["wealth_survey"]) / cells["income"]
         cells["own_err"] = cells["own_model"] - cells["own_survey"]
     return cells
+
+
+def _in_year(rows: dict, t: int) -> dict:
+    """A cell's simulated couples in year t of their run (arrays by column)."""
+    inside = rows["t"] == t
+    return {column: values[inside] for column, values in rows.items()}
 
 
 def score(cells: pd.DataFrame) -> dict:

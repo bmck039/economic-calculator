@@ -13,24 +13,24 @@ RISK_AVERSION = 2.0  # relative risk aversion rho (inverse of the intertemporal 
 # The three preferences, estimated jointly on the backtests (econsim.estimate: the US and
 # Italian household backtests and the euro-area HFCS tables, equally; 300 households a
 # wave; loss = absolute errors of median wealth and of the share owning, and of how much
-# more families with children own, each over the survey cells' own spread):
-#   patience 0.96 / 0.97 / 0.98 / 0.99: loss 1.388 / 1.341 / 1.338 / 1.335, wealth bias
-#   (years of wages; US, Italy, tables) -0.08 -0.55 -0.14 / +0.29 -0.30 -0.03 /
-#   +0.68 +0.01 +0.11 / +1.11 +0.46 +0.32 - the loss is flat (within sampling noise)
-#   from 0.97, where wealth is unbiased across the three; beyond it, more patient
-#   households only buy a little more (ownership is short for reasons patience should not
-#   stand in for: help with buying the model lacks) while every source's wealth overshoots
-#   the value of owning, at patience 0.96 and 0.8 for children: 0.35 / 0.2 / 0.05: loss
-#   1.523 / 1.469 / 1.424 - families' greater ownership is what it explains: at 0.05 the
-#   US gap between families and others is +10.2 points (survey +10.7)
-#   the part for children (value 0.05): 0.8 / 1.1 / 1.4: loss 1.424 / 1.404 / 1.388 (at
-#   the grid's edge; its fall there comes from ownership still short overall)
-PATIENCE = 0.97  # beta: weight on next year's wellbeing
-OWNING_VALUE = 0.05  # what owning its home is worth to a household beyond the money, as a
+# more families with children own, each over the survey cells' own spread), from the best
+# point of a coarse grid of the two values of owning:
+#   values of owning (general, children) at patience 0.97: 0, 0 / 0, 0.75 / 0, 1.5 /
+#   0.75, 0.75 / 1.5, 0 / 1.5, 1.5: loss 1.811 / 1.342 / 1.320 / 1.550 / 1.602 / 1.570 -
+#   a general value raises ownership but not families' more than others' (US gap +0.7
+#   points at 1.5, 0; survey +10.7); the part for children does both
+#   patience 0.9717 / 0.9762 / 0.9817 (0, 1.18): loss 1.287 / 1.278 / 1.292, wealth bias
+#   (years of wages; US, Italy, tables) +1.00 -0.26 +0.04 / +1.22 -0.10 +0.10 /
+#   +1.51 +0.12 +0.20 - flat from 0.974 to 0.979; the US overshoots wherever Italy and
+#   the tables are right
+#   the part for children at 0.9762: 1.086 / 1.18 / 1.274: loss 1.288 / 1.278 / 1.286
+#   (families own 10.9 points more than others in the US, survey 10.7; Italy 4.2 / 4.3)
+PATIENCE = 0.976  # beta: weight on next year's wellbeing
+OWNING_VALUE = 0.0  # what owning its home is worth to a household beyond the money, as a
 #                     share of the home's rent a year (security of tenure, a payment that
 #                     does not follow rents, control of the home)
-OWNING_VALUE_CHILDREN = 1.4  # on top of it while children live at home (stability for
-#                              them: no forced moves, the same school, room of their own)
+OWNING_VALUE_CHILDREN = 1.18  # on top of it while children live at home (stability for
+#                               them: no forced moves, the same school, room of their own)
 PERMANENT_SHOCK_DEVIATION = 0.1  # sd of lasting yearly changes in a household's pay (log):
 #                            Carroll 1992, Blundell, Pistaferri & Preston 2008 (0.10-0.14)
 TRANSITORY_SHOCK_DEVIATION = 0.1  # sd of passing yearly changes (log), beyond unemployment:
@@ -172,6 +172,13 @@ OWNER_CHILD_FACTOR = {  # home value with 1 / 2+ children at home vs none, owner
 OWNER_CHILD_FACTOR_ELSEWHERE = (1.063, 1.124)  # the mean of the two (the HFCS tables give
 #                                             home values by household size only, mixed
 #                                             with age: no measure at the same income)
+DOWN_PAYMENT_HELP_CHANCE = 0.22  # share of first-time buyers whose family helps with the
+#                                  down payment (NAR Profile of Home Buyers and Sellers
+#                                  2025: a gift or loan from relatives or friends, 22%;
+#                                  Engelhardt & Mayer 1998: about a fifth, 1988-1993)
+DOWN_PAYMENT_HELP_SHARE = 0.5  # of what buying costs up front, where family helps
+#                                (Engelhardt & Mayer 1998: over half the down payment);
+#                                elsewhere x what older households own there vs the US
 RENT_CHILD_FACTOR = (1.07, 1.16)  # US: new lease with 1 / 2+ children vs none, same income
 #                                   and area (ACS: +5-8% / +11-16%); each country's own
 #                                   (Eurostat tables, at the same income) in renting.csv

@@ -47,6 +47,7 @@ def _divorces() -> dict:
     }
 
 
+@lru_cache(maxsize=None)  # drawn for every couple and year: the same few thousand values
 def death_chance(iso3: str, sex: str, year: int, age: int) -> float:
     """The chance of dying within the year at this age (0 where the tables have no data)."""
     tables = _mortality().get((iso3, sex))
@@ -58,6 +59,7 @@ def death_chance(iso3: str, sex: str, year: int, age: int) -> float:
     return float(1 - np.exp(-death_rate))
 
 
+@lru_cache(maxsize=None)
 def divorce_chance(iso3: str, year: int, age: int) -> float:
     """The chance a married couple divorces within the year (heads of this age; the
     nearest year with data; 0 for a country without)."""

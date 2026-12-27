@@ -28,18 +28,26 @@ surveys, couples with children own about 8 points more in the US, 4 in Italy, at
 income, age and degree: tools/owner_child_factors.py). A source's loss is
 the sum, the loss the mean over sources.
 
-The search goes along one preference at a time (the value of owning, its part for
-children, patience, then the value of owning again if the others moved): a grid,
-stepping outward while the best point is on its edge, points halfway between the best
-point and its better neighbour, then the parabola through the best point and its
-neighbours.
+The value of owning and its part for children stand in for each other: where one is
+high, the other has little left to explain. Searched one at a time from zero, the search
+stopped where the general value did all the work (loss 1.57, families owning 2 points
+more than others against 11 in the US surveys), far from the better fit where the part
+for children does (1.35). So the search starts at the best point of a coarse grid of
+both. From there it goes along one preference at a time (the value of owning, its part
+for children, patience, then round again with half the steps): a few points around the
+best, stepping outward while the best point is on the edge, points halfway between the
+best point and its better neighbour, then the parabola through the three points nearest
+the best.
 
     python -m econsim.estimate [--data econ_data] [--sample 300] [--out results.csv]
+        [--evaluations evaluations.jsonl]   # resume a search stopped part way
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -49,9 +57,10 @@ from .assumptions import PATIENCE
 from .backtest import COUNTRIES, Backtest
 from .data import DataStore
 
+EXTRA_PASSES = 3  # rounds near the best point after the first, at most
 PATIENCE_STEPS = (-0.01, 0.0, 0.01)
-OWNING_VALUE_GRID = (0.0, 0.2, 0.4, 0.6)
-OWNING_VALUE_CHILDREN_GRID = (0.0, 0.2, 0.4)
+OWNING_VALUE_GRID = (0.0, 0.75, 1.5)  # the coarse grid it starts from: its bounds and middle
+OWNING_VALUE_CHILDREN_GRID = (0.0, 0.75, 1.5)
 BOUNDS = {
     "patience": (0.9, 0.999),
     "owning_value": (0.0, 1.5),
@@ -91,6 +100,10 @@ def source_loss(cells: pd.DataFrame, weights=None, family_cells=None) -> dict:
     return scores
 
 
+_BACKTESTS: dict = {}  # (data folder, country) -> its Backtest, kept between evaluations
+_SURVEY_TABLES: dict = {}  # data folder -> the euro-area tables (backtest_eu.load_tables)
+
+
 def evaluate(
     store: DataStore,
     preferences: dict,
@@ -103,12 +116,17 @@ def evaluate(
     loss."""
     by_source = {}
     for iso3 in countries:
-        backtest = Backtest(store, iso3, "actual")
+        key = (str(store.folder), iso3)
+        if key not in _BACKTESTS:  # built once: the same households at every evaluation
+            _BACKTESTS[key] = Backtest(store, iso3, "actual")
+        backtest = _BACKTESTS[key]
         cells = backtest.compare(backtest.run(sample, workers=workers, **preferences), MIN_MODEL)
         everyone = cells[cells["type"] == "all"] if "all" in set(cells["type"]) else cells
         by_source[iso3] = source_loss(everyone, score_weights(everyone), everyone)
     if tables:
-        survey_tables = backtest_eu.load_tables(store)
+        if store.folder not in _SURVEY_TABLES:  # the same object each time: its cells are kept
+            _SURVEY_TABLES[store.folder] = backtest_eu.load_tables(store)
+        survey_tables = _SURVEY_TABLES[store.folder]
         countries_there = sorted(set(survey_tables["iso3"]) - {"EA"})
         simulated, tables_by_country = backtest_eu.run(
             store, survey_tables, countries_there, workers=workers, **preferences
@@ -145,12 +163,13 @@ def report(result: dict) -> None:
 def _line_search(run, grid, refinements: int, bounds) -> float:
     """Along one preference: the grid (stepping outward while the best point is on its
     edge), `refinements` points each halfway between the best point so far and its better
-    neighbour, then the parabola's lowest point through the best point and its neighbours
+    neighbour, then the parabola's lowest point through the three points nearest the best
     (run too, if it is new)."""
+    grid = sorted(set(grid))  # a point at a bound comes once
     for point in grid:
         run(point)
-    step = grid[-1] - grid[-2]
-    while True:  # the best point on the grid's edge: step outward
+    step = grid[-1] - grid[-2] if len(grid) > 1 else 0.0
+    while step > 0:  # the best point on the grid's edge: step outward
         points, losses = run.along()
         k = int(np.argmin(losses))
         outward = (
@@ -168,8 +187,9 @@ def _line_search(run, grid, refinements: int, bounds) -> float:
     points, losses = run.along()
     k = int(np.argmin(losses))
     best = points[k]
-    if 0 < k < len(points) - 1:
-        x, y = np.array(points[k - 1 : k + 2]), np.array(losses[k - 1 : k + 2])
+    if len(points) >= 3:  # the three points nearest the best (it on the edge at a bound)
+        first = min(max(k - 1, 0), len(points) - 3)
+        x, y = np.array(points[first : first + 3]), np.array(losses[first : first + 3])
         curvature, slope, _ = np.polyfit(x, y, 2)
         if curvature > 0:
             vertex = float(np.clip(-slope / (2 * curvature), *bounds))
@@ -189,11 +209,21 @@ def estimate(
     owning_value_grid=OWNING_VALUE_GRID,
     owning_value_children_grid=OWNING_VALUE_CHILDREN_GRID,
     refinements: int = 1,
+    evaluations: Path | None = None,
 ):
-    """The best preferences, and every set's scores. Along one preference at a time: the
-    value of owning, its part for children, patience - then the value of owning again,
-    near where it was, if the others moved it from where it was found."""
+    """The best preferences, and every set's scores. From the best point of the grid of
+    both values of owning (at the starting patience), along one preference at a time: the
+    value of owning, its part for children, patience - then round again near where each
+    now is, with half the steps, until none moves. evaluations: a
+    file of evaluations (one JSON line each), reused where they are there and added to as
+    they are made - the runs are deterministic, so a search stopped part way goes on where
+    it was (the file must come from the same code, data and sample)."""
     results: dict = {}
+    if evaluations is not None and Path(evaluations).exists():
+        for line in Path(evaluations).read_text().splitlines():
+            if line.strip():
+                saved = json.loads(line)
+                results[tuple(saved["key"])] = saved["result"]
     best = {
         "patience": patience,
         "owning_value": owning_value_grid[0],
@@ -206,6 +236,10 @@ def estimate(
             results[key] = evaluate(
                 store, dict(zip(DIGITS, key)), sample, workers, countries, tables
             )
+            if evaluations is not None:
+                with open(evaluations, "a") as file:
+                    file.write(json.dumps({"key": key, "result": results[key]}, default=float))
+                    file.write("\n")
             report(results[key])
         return results[key]
 
@@ -230,17 +264,43 @@ def estimate(
     def search(name, grid, refinements_here):
         best[name] = _line_search(Along(name), grid, refinements_here, BOUNDS[name])
 
-    search("owning_value", owning_value_grid, refinements)
-    first_value = best["owning_value"]
-    search("owning_value_children", owning_value_children_grid, 0)
+    def around(name, step):
+        low, high = BOUNDS[name]
+        return [max(best[name] - step, low), best[name], min(best[name] + step, high)]
+
+    # the two values of owning stand in for each other (module docstring): start where
+    # the coarse grid of both fits best
+    start = min(
+        (
+            evaluated({**best, "owning_value": value, "owning_value_children": children})
+            for value in owning_value_grid
+            for children in owning_value_children_grid
+        ),
+        key=lambda result: result["loss"],
+    )
+    best["owning_value"] = start["owning_value"]
+    best["owning_value_children"] = start["owning_value_children"]
+    steps = {
+        "owning_value": (owning_value_grid[1] - owning_value_grid[0]) / 2,
+        "owning_value_children": (owning_value_children_grid[1] - owning_value_children_grid[0])
+        / 2,
+    }
+    search("owning_value", around("owning_value", steps["owning_value"]), refinements)
+    search(
+        "owning_value_children", around("owning_value_children", steps["owning_value_children"]), 0
+    )
     search("patience", [patience + step for step in PATIENCE_STEPS], 0)
-    if (best["patience"], best["owning_value_children"]) != (patience, 0.0):
-        step = (owning_value_grid[1] - owning_value_grid[0]) / 2
-        search(
-            "owning_value",
-            [max(first_value - step, 0.0), first_value, first_value + step],
-            0,
-        )
+    # the preferences trade off against each other: go round again near where each now
+    # is, with half the steps each time, until none moves
+    steps = {name: step / 2 for name, step in steps.items()}
+    steps["patience"] = PATIENCE_STEPS[-1] / 2
+    for _ in range(EXTRA_PASSES):
+        before = dict(best)
+        for name, step in steps.items():
+            search(name, around(name, step), 0)
+        steps = {name: step / 2 for name, step in steps.items()}
+        if all(abs(best[name] - before[name]) < 10 ** -DIGITS[name] for name in best):
+            break
     winner = min(results, key=lambda key: results[key]["loss"])
     return dict(zip(DIGITS, winner)), [results[key] for key in sorted(results)]
 
@@ -261,6 +321,11 @@ def main():
         default=list(OWNING_VALUE_CHILDREN_GRID),
     )
     parser.add_argument("--out")
+    parser.add_argument(
+        "--evaluations",
+        type=Path,
+        help="file of evaluations: reused where there, added to (to resume a search)",
+    )
     args = parser.parse_args()
     store = DataStore(args.data) if args.data else DataStore()
     best, results = estimate(
@@ -272,6 +337,7 @@ def main():
         args.patience,
         args.owning_values,
         args.owning_values_children,
+        evaluations=args.evaluations,
     )
     print("best: " + ", ".join(f"{name} {value:.4g}" for name, value in best.items()))
     if args.out:

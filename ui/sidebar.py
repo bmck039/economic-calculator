@@ -552,6 +552,19 @@ def _housing(choices: SimpleNamespace) -> None:
             "than those without as they really did, and their generation's ownership "
             "comes closest (US about 11 points more, Italy about 4).",
         )
+        choices.down_payment_help = st.slider(
+            "Family pays of the first home's up-front costs (%)",
+            0,
+            100,
+            0,
+            5,
+            disabled=choices.tenure not in (BUY_WHEN_IT_PAYS, BUY_AT_AGE),
+            key=global_key("down_payment_help"),
+            help="The share of the down payment, taxes and fees of your first home that "
+            "family pays when you buy. About a fifth of US first-time buyers get such "
+            "help, on average about half of the down payment (NAR 2025; Engelhardt & "
+            "Mayer 1998); the backtests draw it at that chance.",
+        )
         choices.rent = st.number_input(
             f"Rent before buying ({choices.country_data.currency}/month, excl. utilities)",
             0.0,

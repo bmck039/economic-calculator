@@ -56,14 +56,24 @@ def _us_standard_deduction() -> pd.DataFrame:
     return pd.read_csv(PARAMS_FOLDER / "us_standard_deduction.csv", comment="#").set_index("year")
 
 
+@lru_cache(maxsize=4096)
+def _standard_deduction_from_table(year: int, married: bool) -> float:
+    table = _us_standard_deduction()
+    year = min(year, int(table.index.max()))
+    return float(table.loc[year, "married" if married else "single"])
+
+
 def us_standard_deduction(year: int, married: bool, income: float) -> float:
     """The US federal standard deduction in a tax year (USD of that year); before 1970,
     10% of income up to USD 1000."""
-    table = _us_standard_deduction()
-    if year < int(table.index.min()):
+    if year < _first_standard_deduction_year():
         return min(0.1 * income, 1000.0)
-    year = min(year, int(table.index.max()))
-    return float(table.loc[year, "married" if married else "single"])
+    return _standard_deduction_from_table(year, married)
+
+
+@lru_cache(maxsize=1)
+def _first_standard_deduction_year() -> int:
+    return int(_us_standard_deduction().index.min())
 
 
 @lru_cache(maxsize=1)
@@ -194,6 +204,7 @@ def _lending_history() -> pd.DataFrame:
     return pd.read_csv(PARAMS_FOLDER / "lending_history.csv")
 
 
+@lru_cache(maxsize=None)  # called for every purchase weighed: once per country and year
 def lending_then(iso3: str, year: int) -> tuple[float, float, float]:
     """How a past year's lending differed from today's rules (lending_history.csv): the
     factor on today's minimum down payment (the average buyer's own share of the price

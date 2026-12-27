@@ -366,6 +366,8 @@ class Plan:
     #                                  a share of its rent a year; None -> estimated
     owning_value_children: Optional[float] = None  # on top while children live at home;
     #                                  None -> estimated
+    down_payment_help: float = 0.0  # share of the first home's up-front costs (down
+    #                                  payment, taxes, fees) family pays when it is bought
     single: bool = False  # one adult (earner 1); earner 2 is ignored
     price_outlook: str = "trend"  # "trend": each cost's last-10-year price trend vs all
     #                                  prices continues 10 years; "flat": all with prices

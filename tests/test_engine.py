@@ -554,6 +554,46 @@ def test_the_outlook_settles_for_a_cheaper_home_as_buyers_do():
     assert tight.expected_bought_t is not None and tight.expected_settled < 1.0
 
 
+def test_family_help_with_the_first_home():
+    """Family paying part of the first home's up-front costs (Plan.down_payment_help)
+    lowers what the household pays and lets it buy no later."""
+
+    def first_purchase(help_share):
+        result = simulate(
+            plan(
+                home_buying="when_it_pays",
+                consumption="life_cycle",
+                owning_value=0.5,
+                horizon_age=80,
+                down_payment_help=help_share,
+            ),
+            country(),
+            None,
+        )
+        events = [event for event in result.events if event["event"] == "House purchase"]
+        helped = [event for event in result.events if "Family help" in event["event"]]
+        t = events[0]["t"]
+        return events[0]["age"], result.years.loc[t, "oneoff:house_purchase"], len(helped)
+
+    age_alone, paid_alone, helped_alone = first_purchase(0.0)
+    age_helped, paid_helped, helped = first_purchase(0.5)
+    assert helped_alone == 0 and helped == 1
+    assert age_helped <= age_alone and paid_helped < 0.75 * paid_alone
+
+
+def test_help_is_drawn_at_its_chance():
+    import numpy as np
+
+    from econsim.assumptions import DOWN_PAYMENT_HELP_CHANCE, DOWN_PAYMENT_HELP_SHARE
+    from econsim.inheritance import down_payment_help_drawn
+
+    random = np.random.default_rng(0)
+    shares = np.array([down_payment_help_drawn(random, 1.0) for _ in range(4000)])
+    assert set(np.unique(shares)) == {0.0, DOWN_PAYMENT_HELP_SHARE}
+    assert abs((shares > 0).mean() - DOWN_PAYMENT_HELP_CHANCE) < 0.02
+    assert down_payment_help_drawn(np.random.default_rng(1), 5.0) in (0.0, 1.0)  # at most all
+
+
 def test_a_retired_renter_can_buy_from_its_savings():
     """Buying is weighed at any age: a retired renter with the savings for it buys (in a
     year it moves), as older buyers do; without them it keeps renting."""
@@ -578,3 +618,50 @@ def test_a_retired_renter_can_buy_from_its_savings():
 
     assert bought_at(50000.0) is None
     assert bought_at(400000.0) is not None and bought_at(400000.0) > 66
+
+
+def test_a_few_columns_are_the_full_runs():
+    from econsim.engine import simulate_columns
+
+    store = DataStore()
+    if store.earnings_profiles.empty:
+        pytest.skip("needs the built data")
+    plan = Plan(
+        "ITA",
+        (Earner(30), Earner(30)),
+        consumption="life_cycle",
+        home_buying="when_it_pays",
+    )
+    columns = ("year", "owned", "liquid", "home_value", "mortgage_balance")
+    full = simulate(plan, store.country("ITA")).years
+    some = simulate_columns(plan, store.country("ITA"), columns)
+    assert list(some.columns) == list(columns)
+    for column in columns:  # the same run, to the last bit
+        assert (some[column].to_numpy() == full[column].to_numpy()).all(), column
+
+
+def test_forecast_renters_weigh_buying_again_when_they_move(monkeypatch):
+    """As in the backtests, a renter that planned no purchase weighs buying again in the
+    years it moves, from where it then stands."""
+    from econsim import engine
+
+    store = DataStore()
+    if store.earnings_profiles.empty:
+        pytest.skip("needs the built data")
+    weighed = []
+    original = engine._Simulation._buying_weighed_again
+
+    def weighing(self, t):
+        weighed.append(t)
+        return original(self, t)
+
+    monkeypatch.setattr(engine._Simulation, "_buying_weighed_again", weighing)
+    plan = Plan(
+        "DEU",
+        (Earner(25, education="bachelor"), Earner(25, education="bachelor")),
+        consumption="life_cycle",
+        home_buying="when_it_pays",
+        child_ages=(None, None),
+    )
+    simulate(plan, store.country("DEU"))
+    assert weighed

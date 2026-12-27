@@ -33,8 +33,8 @@ def _fake_evaluate(best, calls):
 
 
 @pytest.mark.parametrize(
-    "best_owning_value, best_children", [(0.35, 0.15), (0.9, 0.55)]
-)  # inside the grids, beyond them
+    "best_owning_value, best_children", [(0.35, 0.15), (0.9, 0.55), (0.05, 1.5)]
+)  # between the grid's points, near them, on a bound
 def test_search_finds_every_preference(monkeypatch, best_owning_value, best_children):
     best = {
         "patience": 0.968,
@@ -48,7 +48,40 @@ def test_search_finds_every_preference(monkeypatch, best_owning_value, best_chil
     assert found["owning_value_children"] == pytest.approx(best_children, abs=0.03)
     assert found["patience"] == pytest.approx(0.968, abs=0.003)
     assert len(calls) == len(set(calls)) == len(results)  # no set run twice
-    assert len(calls) <= 20
+    assert len(calls) <= 40  # the coarse grid, the first pass and the rounds near the best
+
+
+def test_the_search_finds_the_better_of_two_valleys(monkeypatch):
+    """The two values of owning stand in for each other: a valley where the general value
+    does the work (from zero, the first one a search along one value at a time comes to)
+    and a deeper one where the part for children does. The search ends in the deeper."""
+    calls = []
+
+    def evaluate(store, preferences, sample, workers, countries, tables):
+        calls.append(tuple(preferences.values()))
+        value, children = preferences["owning_value"], preferences["owning_value_children"]
+        shallow = 0.5 + (value - 1.3) ** 2 + 0.2 * children**2
+        deep = (value - 0.05) ** 2 + (children - 1.4) ** 2
+        loss = 300 * (preferences["patience"] - 0.97) ** 2 + min(shallow, deep)
+        return {**preferences, "loss": loss, "by_source": {}}
+
+    monkeypatch.setattr(estimate, "evaluate", evaluate)
+    found, _ = estimate.estimate(None, patience=0.97)
+    assert found["owning_value"] == pytest.approx(0.05, abs=0.03)
+    assert found["owning_value_children"] == pytest.approx(1.4, abs=0.03)
+
+
+def test_a_stopped_search_goes_on_where_it_was(monkeypatch, tmp_path):
+    best = {"patience": 0.968, "owning_value": 0.35, "owning_value_children": 0.15}
+    evaluations = tmp_path / "evaluations.jsonl"
+    first_calls, again_calls = [], []
+    monkeypatch.setattr(estimate, "evaluate", _fake_evaluate(best, first_calls))
+    found, results = estimate.estimate(None, patience=0.96, evaluations=evaluations)
+    monkeypatch.setattr(estimate, "evaluate", _fake_evaluate(best, again_calls))
+    found_again, results_again = estimate.estimate(None, patience=0.96, evaluations=evaluations)
+    assert again_calls == []  # every evaluation read back, none run again
+    assert found_again == found
+    assert [result["loss"] for result in results_again] == [result["loss"] for result in results]
 
 
 def _cells():

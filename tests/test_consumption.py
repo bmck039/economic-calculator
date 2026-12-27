@@ -51,3 +51,21 @@ def test_more_income_risk_means_more_saving():
 def test_the_last_year_spends_everything():
     policy = solve(outlook(), 0.96)
     assert policy.consumption(59, 3.0) == pytest.approx(3.0, rel=1e-3)
+
+
+def test_compiled_steps_match_the_plain_ones():
+    """Where numba is installed the backward steps are compiled: the plan is the same as
+    numpy's (to rounding)."""
+    from econsim import consumption
+
+    if consumption._backward_compiled is None:
+        pytest.skip("numba is not installed")
+    situation = outlook(unemployment_chance=np.where(np.arange(60) < 35, 0.08, 0.0))
+    situation.borrow_limit[10] = -1.5  # a down payment saved by then
+    compiled = solve(situation, 0.97)
+    income = np.maximum(situation.income, 1e-9 + 0.05 * np.max(situation.income))
+    growth = np.append(income[1:] / income[:-1], 1.0)
+    plain = consumption._backward(situation, 0.97, growth, situation.committed / income)
+    for t in range(60):
+        assert np.allclose(compiled.cash_points[t], plain.cash_points[t], rtol=1e-12)
+        assert np.allclose(compiled.consumption_points[t], plain.consumption_points[t], rtol=1e-12)

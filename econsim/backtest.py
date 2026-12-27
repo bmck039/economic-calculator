@@ -31,8 +31,11 @@ household's pay at the start, as the app does - a test of the earnings model as 
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import warnings
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
+from functools import partial
 from typing import Optional
 
 import numpy as np
@@ -41,9 +44,9 @@ import pandas as pd
 from .assumptions import PERMANENT_SHOCK_DEVIATION, TRANSITORY_SHOCK_DEVIATION
 from .career import RANK_PERSISTENCE
 from .data import DataStore
-from .engine import simulate
+from .engine import simulate_columns
 from .history import _relative_rates, from_table
-from .inheritance import estate_scales, inheritances_drawn
+from .inheritance import down_payment_help_drawn, estate_scales, inheritances_drawn
 from .model import Earner, Plan
 from .partners import parting_drawn
 from .tax import local_rates
@@ -111,7 +114,11 @@ def us_households(store: DataStore) -> pd.DataFrame:
             "type": scf["married"].map(TYPE_OF_MARRIED).fillna("single"),
             "edcl": scf["edcl"].fillna(2).astype(int),
             "kids": scf["kids"].fillna(0).astype(int),
-            "wages": scf["wageinc"].clip(lower=0),
+            # pay: wages and the self-employed's business and farm income
+            "wages": (
+                scf["wageinc"].clip(lower=0)
+                + scf.get("bussefarminc", pd.Series(0.0, index=scf.index)).fillna(0).clip(lower=0)
+            ),
             "savings": (scf["fin"] - scf["retqliq"]).clip(lower=0),
             "retirement": scf["retqliq"].clip(lower=0),
             "home": scf["houses"].clip(lower=0),
@@ -408,6 +415,8 @@ def luck(
 class Backtest:
     def __init__(self, store: DataStore, iso3: str = "USA", variant: str = "actual"):
         self.store, self.iso3, self.variant = store, iso3, variant
+        self._drawn_jobs: dict = {}  # (sample, waves) -> the households' jobs (_jobs)
+        self._survey_split = None  # the survey's cells (_survey_cells)
         self.country_data = store.country(iso3)
         self.households = HOUSEHOLDS[iso3](store)
         self.waves = sorted(self.households["year"].unique())
@@ -512,6 +521,8 @@ class Backtest:
             births += self.cohort_children.births_drawn(random, group, wave, age, kids, n_years)
         births = sorted(births)[:2] + [None] * (2 - min(len(births), 2))
         own = bool(household.owner) and float(household.home) > 0
+        # family's help with a first home (owners have had their first)
+        help_share = down_payment_help_drawn(random, self.estate_scale)
         actual = self.variant != "model"
         # a couple may part: a death or a divorce, unforeseen (earner 0 the man)
         parting = parting_drawn(random, self.iso3, start_year, age, n_years) if couple else None
@@ -548,6 +559,7 @@ class Backtest:
             typical_student_debt=False,
             price_outlook="cpi",
             inheritances_received=inheritances,
+            down_payment_help=0.0 if own else help_share,
             # renters decide whether and when to buy, in a year they move (their wait for
             # the next move drawn); owners sell and rent as often as owners do
             **{
@@ -581,44 +593,75 @@ class Backtest:
         self, sample: Optional[int] = 400, waves=None, workers: int = 16, **plan_options
     ) -> pd.DataFrame:
         """One row per household x later wave: its wealth and home in the model."""
-        jobs = []
-        for wave in waves or self.waves:
-            if wave >= self.last or wave not in self.waves:
-                continue
-            random = np.random.default_rng(int(wave))
-            for household in self.start_households(wave, sample, seed=int(wave)).itertuples(
-                index=False
-            ):
-                plan, _ = self.plan_for(household, int(wave), random, **plan_options)
-                jobs.append(
-                    (
-                        plan,
-                        int(wave),
-                        int(household.age),
-                        DEGREE_GROUP_OF_EDCL[int(household.edcl)],
-                        household.type,
-                        float(household.wgt),
-                        [int(later) for later in self.waves if later > wave],
-                    )
-                )
+        # the draws do not depend on the plan options: the workers set them on the plans
+        jobs = self._jobs(sample, tuple(waves or self.waves))
+        simulate_household = partial(_one, plan_options=plan_options)
         initargs = (str(self.store.folder), self.iso3)
+        _prepared(self.store, self.iso3, sorted({job[1] for job in jobs}))
         if workers and workers > 1:
             with ProcessPoolExecutor(
-                workers, initializer=_start_worker, initargs=initargs
+                workers,
+                mp_context=_FORKING,
+                initializer=_start_worker,
+                initargs=initargs,
             ) as pool:
-                results = list(pool.map(_one, jobs, chunksize=8))
+                results = list(pool.map(simulate_household, jobs, chunksize=8))
         else:
             _start_worker(*initargs)
-            results = [_one(job) for job in jobs]
+            results = [simulate_household(job) for job in jobs]
         _report_failed(results, f"{self.iso3} backtest")
         return pd.DataFrame([row for result in results if result for row in result])
+
+    def _jobs(self, sample: Optional[int], waves: tuple) -> list:
+        """The households drawn from each start wave and their plans (without the
+        caller's plan options), drawn once per sample size and waves: an estimation runs
+        the same households at every set of preferences."""
+        key = (sample, waves)
+        if key not in self._drawn_jobs:
+            jobs = []
+            for wave in waves:
+                if wave >= self.last or wave not in self.waves:
+                    continue
+                random = np.random.default_rng(int(wave))
+                for household in self.start_households(wave, sample, seed=int(wave)).itertuples(
+                    index=False
+                ):
+                    plan, _ = self.plan_for(household, int(wave), random)
+                    jobs.append(
+                        (
+                            plan,
+                            int(wave),
+                            int(household.age),
+                            DEGREE_GROUP_OF_EDCL[int(household.edcl)],
+                            household.type,
+                            float(household.wgt),
+                            [int(later) for later in self.waves if later > wave],
+                        )
+                    )
+            self._drawn_jobs[key] = jobs
+        return self._drawn_jobs[key]
+
+    def _survey_cells(self) -> tuple[dict, dict]:
+        """The survey's households by wave, degree group and type, and by wave and degree
+        group (each in the survey's own order, as arrays of the columns compare reads),
+        split once: compare looks up thousands of cells."""
+        if self._survey_split is None:
+            survey = self.households.copy()
+            survey["birth"] = survey["year"] - survey["age"]
+            survey["group"] = survey["edcl"].map(DEGREE_GROUP_OF_EDCL)
+            self._survey_split = tuple(
+                {
+                    key: _arrays(rows, SURVEY_COLUMNS)
+                    for key, rows in survey.groupby(keys, sort=False)
+                }
+                for keys in (["year", "group", "type"], ["year", "group"])
+            )
+        return self._survey_split
 
     def compare(self, simulated: pd.DataFrame, min_model: int = MIN_CELL) -> pd.DataFrame:
         """Cells: start wave x later wave x 5-year birth cohort x degree group x household
         type (the type then, in the survey and the model; "all": both)."""
-        survey = self.households.copy()
-        survey["birth"] = survey["year"] - survey["age"]
-        survey["group"] = survey["edcl"].map(DEGREE_GROUP_OF_EDCL)
+        survey_by_type, survey_by_group = self._survey_cells()
         simulated = simulated.copy()
         simulated["birth"] = simulated["wave"] - simulated["age0"]
         both = simulated.assign(type="all")
@@ -626,22 +669,26 @@ class Backtest:
         for (start_wave, wave, group, kind), rows in pd.concat([simulated, both]).groupby(
             ["wave", "year", "group", "type"]
         ):
+            model = _arrays(rows, MODEL_COLUMNS)
+            surveyed = (
+                survey_by_group.get((wave, group))
+                if kind == "all"
+                else survey_by_type.get((wave, group, kind))
+            )
             for birth_from in range(
-                int(rows["birth"].min()) // 5 * 5, int(rows["birth"].max()) + 1, 5
+                int(model["birth"].min()) // 5 * 5, int(model["birth"].max()) + 1, 5
             ):
-                model_cell = rows[rows["birth"].between(birth_from, birth_from + 4)]
-                survey_cell = survey[
-                    (survey["year"] == wave)
-                    & (survey["group"] == group)
-                    & survey["birth"].between(birth_from, birth_from + 4)
-                ]
-                if kind != "all":
-                    survey_cell = survey_cell[survey_cell["type"] == kind]
-                if len(model_cell) < min_model or len(survey_cell) < MIN_CELL:
+                model_cell = _born_in(model, birth_from)
+                survey_cell = _born_in(surveyed, birth_from) if surveyed is not None else None
+                if (
+                    len(model_cell["wgt"]) < min_model
+                    or survey_cell is None
+                    or len(survey_cell["wgt"]) < MIN_CELL
+                ):
                     continue
                 working = survey_cell["wages"] > 0
                 income = _weighted_median(
-                    survey_cell.loc[working, "wages"], survey_cell.loc[working, "wgt"]
+                    survey_cell["wages"][working], survey_cell["wgt"][working]
                 )
                 model_weights, survey_weights = model_cell["wgt"], survey_cell["wgt"]
                 row = {
@@ -654,8 +701,8 @@ class Backtest:
                     "birth": birth_from,
                     "age": wave - birth_from - 2,
                     "income": income,
-                    "n_model": len(model_cell),
-                    "n_survey": len(survey_cell),
+                    "n_model": len(model_weights),
+                    "n_survey": len(survey_weights),
                     "own_model": float(np.average(model_cell["owned"], weights=model_weights)),
                     "own_survey": float(np.average(survey_cell["owner"], weights=survey_weights)),
                     "wage_model": _weighted_median(model_cell["wage"], model_weights),
@@ -689,22 +736,52 @@ class Backtest:
 _WORKER: dict = {}
 
 
+# What the workers need, built once in the parent and shared with the workers it forks
+# (a country takes seconds to build; the estimation runs the backtests many times)
+_PREPARED: dict = {}
+# fork where the system has it (workers then share what the parent built), else the default
+_FORKING = (
+    multiprocessing.get_context("fork")
+    if "fork" in multiprocessing.get_all_start_methods()
+    else None
+)
+
+
+def _prepared(store: DataStore, iso3: str, waves) -> dict:
+    """The workers' country, history table and each start wave's history, built once."""
+    key = (str(store.folder), iso3)
+    if key not in _PREPARED:
+        table = (
+            pd.read_csv(store.folder / "us_history.csv")
+            if iso3 == "USA"
+            else pd.read_csv(store.folder / "eu_history.csv")
+        )
+        _PREPARED[key] = dict(
+            store=store,
+            country=store.country(iso3),
+            us=store.us_params() if iso3 == "USA" else None,
+            table=table,
+            iso3=iso3,
+            histories={},
+        )
+    prepared = _PREPARED[key]
+    for wave in waves:
+        if wave not in prepared["histories"]:
+            prepared["histories"][wave] = from_table(
+                prepared["table"],
+                wave,
+                prepared["country"].data_year,
+                iso3=None if iso3 == "USA" else iso3,
+            )
+    return prepared
+
+
 def _start_worker(data_folder: str, iso3: str) -> None:
     warnings.simplefilter("ignore")
-    store = DataStore(data_folder)
-    table = (
-        pd.read_csv(store.folder / "us_history.csv")
-        if iso3 == "USA"
-        else pd.read_csv(store.folder / "eu_history.csv")
-    )
-    _WORKER.update(
-        store=store,
-        country=store.country(iso3),
-        us=store.us_params() if iso3 == "USA" else None,
-        table=table,
-        iso3=iso3,
-        histories={},
-    )
+    prepared = _PREPARED.get((data_folder, iso3))  # forked from the parent: shared
+    if prepared is None:  # started afresh (no fork): built here
+        prepared = _prepared(DataStore(data_folder), iso3, [])
+    _WORKER.update(prepared)
 
 
 def _report_failed(results: list, what: str) -> None:
@@ -714,24 +791,41 @@ def _report_failed(results: list, what: str) -> None:
         warnings.warn(f"{what}: {failed} of {len(results)} households failed and are left out")
 
 
-def _owning_by_children(model_cell: pd.DataFrame, survey_cell: pd.DataFrame) -> dict:
+def _owning_by_children(model_cell: dict, survey_cell: dict) -> dict:
     """How many more of a cell's households with children at home own than of those
     without, in the model and in the survey (nan where either side has fewer than
-    MIN_SIDE of either)."""
+    MIN_SIDE of either). Cells: arrays by column (_arrays)."""
     gaps = {}
-    for side, cell, children, owned in (
-        ("model", model_cell, model_cell["children"], model_cell["owned"]),
-        ("survey", survey_cell, survey_cell["kids"] >= 1, survey_cell["owner"]),
+    for side, children, owned, weights in (
+        ("model", model_cell["children"], model_cell["owned"], model_cell["wgt"]),
+        ("survey", survey_cell["kids"] >= 1, survey_cell["owner"], survey_cell["wgt"]),
     ):
-        with_children, without = cell[children.to_numpy()], cell[~children.to_numpy()]
-        if min(len(with_children), len(without)) < MIN_SIDE:
+        children = children.astype(bool)
+        if min(int(children.sum()), int((~children).sum())) < MIN_SIDE:
             gaps[f"own_gap_{side}"] = float("nan")
             continue
         gaps[f"own_gap_{side}"] = float(
-            np.average(owned[children.to_numpy()], weights=with_children["wgt"])
-            - np.average(owned[~children.to_numpy()], weights=without["wgt"])
+            np.average(owned[children], weights=weights[children])
+            - np.average(owned[~children], weights=weights[~children])
         )
     return gaps
+
+
+# the columns compare reads, of the model's households and the survey's
+MODEL_COLUMNS = ("birth", "owned", "wage", "wealth", "wgt", "children")
+SURVEY_COLUMNS = ("birth", "wages", "wgt", "owner", "wealth", "kids")
+
+
+def _arrays(rows: pd.DataFrame, columns: tuple[str, ...]) -> dict:
+    """These columns of the rows, as arrays (in the rows' order)."""
+    return {column: rows[column].to_numpy() for column in columns}
+
+
+def _born_in(cell: dict, birth_from: int) -> dict:
+    """The households of a cell born in the five years from birth_from."""
+    births = cell["birth"]
+    inside = (births >= birth_from) & (births <= birth_from + 4)
+    return {column: values[inside] for column, values in cell.items()}
 
 
 def _standing_for(drawn: pd.DataFrame, whole: pd.DataFrame) -> pd.DataFrame:
@@ -739,8 +833,25 @@ def _standing_for(drawn: pd.DataFrame, whole: pd.DataFrame) -> pd.DataFrame:
     return drawn.assign(wgt=drawn["wgt"] * whole["wgt"].sum() / drawn["wgt"].sum())
 
 
-def _one(job) -> list[dict]:
+# the columns of a run's years the backtest reads
+_COLUMNS_READ = (
+    "year",
+    "married",
+    "owned",
+    "children_at_home",
+    "gross",
+    "liquid",
+    "retirement_account",
+    "home_value",
+    "mortgage_balance",
+    "student_loan_balance",
+)
+
+
+def _one(job, plan_options: dict | None = None) -> list[dict]:
     plan, wave, age0, group, kind, weight, later_waves = job
+    if plan_options:
+        plan = replace(plan, **plan_options)
     country_data = _WORKER["country"]
     histories = _WORKER["histories"]
     if wave not in histories:
@@ -751,10 +862,11 @@ def _one(job) -> list[dict]:
             iso3=None if _WORKER["iso3"] == "USA" else _WORKER["iso3"],
         )
     try:
-        result = simulate(plan, country_data, _WORKER["us"], history=histories[wave])
+        years = simulate_columns(
+            plan, country_data, _COLUMNS_READ, _WORKER["us"], history=histories[wave]
+        ).set_index("year")
     except Exception:  # noqa: BLE001 - a failed household is reported as missing
         return None
-    years = result.years.set_index("year")
     out = []
     for survey_wave in later_waves:
         # wealth at the time of the survey (fieldwork in the survey year): the end of

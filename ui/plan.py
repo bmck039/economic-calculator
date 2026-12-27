@@ -88,6 +88,7 @@ def build_plan(
         if abs(choices.owning_value_children / 100 - OWNING_VALUE_CHILDREN) > 1e-9
         else None,
         single=bool(choices.single),
+        down_payment_help=choices.down_payment_help / 100,
         family_gift=float(choices.family_gift) * ppp_factor,
         family_gift_age=int(choices.family_gift_age) or None,
         inheritance=float(choices.inheritance) * ppp_factor,

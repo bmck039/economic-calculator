@@ -65,3 +65,25 @@ def test_a_divorce_splits_the_wealth_and_a_death_leaves_the_home():
     assert 0.3 < wealth(divorced, 45) / wealth(together, 45) < 0.55
     assert widowed.set_index("age1").loc[46]["owned"]
     assert widowed.set_index("age1").loc[46]["gross2"] == 0.0
+
+
+def test_keeping_the_home_borrows_what_savings_cannot_pay():
+    """The partner who keeps the home pays the other's half of the equity from savings,
+    and borrows the rest on the home: savings are not run down by the USD 150,000 owed
+    (half the savings, 10,000, pays part; one income's first year may still dip)."""
+    couple = plan(
+        earners=(Earner(40), Earner(40)),
+        marriage_age=30,
+        horizon_age=50,
+        own_home=True,
+        home_value_now=400_000.0,
+        mortgage_now=100_000.0,
+        starting_savings=20_000.0,
+        partner_leaves_age=45,
+        partner_leaves_by="divorce",
+        divorce_keeps_home=True,
+    )
+    years = simulate(couple, country(), None).years.set_index("age1")
+    assert years.loc[45, "owned"]
+    assert years.loc[45, "mortgage_balance"] > years.loc[44, "mortgage_balance"] + 50_000
+    assert years.loc[45, "liquid"] > -60_000.0

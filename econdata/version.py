@@ -57,4 +57,6 @@ from __future__ import annotations
 #      (SCF 2022: chance by age and degree, amounts); private households per country, so
 #      the cost-of-living index moves the home's costs per household; Spain's EFF
 #      (2002-2024) and Finland's wealth survey (1987-2023) in the HFCS layout.
-DATA_VERSION = "20"
+#  21: scf_households adds business and farm income (the self-employed's pay) and other
+#      transfers.
+DATA_VERSION = "21"

@@ -130,6 +130,24 @@ def simulate(
     return _Simulation(plan, country_data, us, history).run()
 
 
+def simulate_columns(
+    plan: Plan,
+    country_data: CountryData,
+    columns: tuple[str, ...],
+    us: USParams | None = None,
+    history=None,
+) -> pd.DataFrame:
+    """The same run as simulate, but only these columns of its years (missing values 0,
+    as in Result.years), without the rest of the table, the summary or the household's
+    own cost index: for the backtests, which read a few columns of many runs."""
+    simulation = _Simulation(plan, country_data, us, history)
+    simulation.cost_index_wanted = False
+    rows = simulation.run_years()
+    return pd.DataFrame({column: [row.get(column) for row in rows] for column in columns}).fillna(
+        0.0
+    )
+
+
 # what a household spends on everyday living (the life-cycle plan sets their total;
 # econsim.consumption) - everything else is committed: housing, health, care, loans, taxes
 CONSUMPTION_LINES = {"children", "cars", "public_transport"}
@@ -146,8 +164,14 @@ def survivor_pension(iso3: str, own: float, late_partners: float) -> float:
     return own + share * late_partners
 
 
+_IS_CONSUMPTION: dict[str, bool] = {}  # line -> is_consumption, as lines come
+
+
 def is_consumption(line: str) -> bool:
-    return line.startswith("budget:") or line in CONSUMPTION_LINES
+    known = _IS_CONSUMPTION.get(line)
+    if known is None:
+        known = _IS_CONSUMPTION[line] = line.startswith("budget:") or line in CONSUMPTION_LINES
+    return known
 
 
 class _Year:
@@ -182,6 +206,9 @@ class _Simulation:
         for both)."""
         self.plan, self.country_data, self.us, self.history = plan, country_data, us, history
         self.expecting = expecting
+        # the rows keep what the own cost index needs (_result): not in an outlook's run
+        self.cost_index_wanted = not expecting
+        self._taxes_worked_out: dict = {}  # what taxes depends on -> its result
         self.actual_price_level = None  # the outlook run: the real run's price levels
         inputs = self.inputs = resolve(plan, country_data)
         self.inflation = inputs["inflation"]["value"] / 100
@@ -382,7 +409,11 @@ class _Simulation:
             else None
         )
         expectation = _Simulation(
-            replace(plan, horizon_age=plan_end),
+            replace(
+                plan,
+                horizon_age=plan_end,
+                down_payment_help=0.0 if self.helped_to_buy else plan.down_payment_help,
+            ),
             self.country_data,
             self.us,
             expected_history,
@@ -495,11 +526,21 @@ class _Simulation:
 
     def _children_at_home(self, t: int) -> int:
         """Children living at home in year t, as planned (born, and not yet left)."""
-        return sum(
-            1
-            for birth_t in self.birth_t
-            if birth_t is not None and 0 <= t - birth_t <= self.dependent_to_age
-        )
+        known = self._children_by_year.get(t)
+        if known is None:  # the births are set up front: counted once a year
+            known = self._children_by_year[t] = sum(
+                1
+                for birth_t in self.birth_t
+                if birth_t is not None and 0 <= t - birth_t <= self.dependent_to_age
+            )
+        return known
+
+    def _down_payment_help(self, up_front: float) -> float:
+        """What family pays of a first home's up-front costs (Plan.down_payment_help):
+        once."""
+        if self.helped_to_buy:
+            return 0.0
+        return min(max(self.plan.down_payment_help, 0.0), 1.0) * up_front
 
     def _years_staying(self, age: int) -> int:
         """The years an owner of this age expects to stay in a home it buys: 1 / its
@@ -511,13 +552,26 @@ class _Simulation:
         same income): for the most children it expects at home in the years it expects to
         stay (assumptions.OWNER_CHILD_FACTOR) - an owner, unlike a renter, does not move
         as the family grows."""
-        children = max(
-            self._children_at_home(later) for later in range(t, t + self._years_staying(age))
-        )
+        children = self._most_children_staying(t, age)
         if not children:
             return 1.0
         factors = OWNER_CHILD_FACTOR.get(self.country_data.iso3, OWNER_CHILD_FACTOR_ELSEWHERE)
         return factors[min(children, 2) - 1]
+
+    def _most_children_staying(self, t: int, age: int) -> int:
+        """The most children at home in any of the years an owner of this age expects to
+        stay, from year t (counted once for each year and age)."""
+        key = (t, age)
+        known = self._most_children_by_year.get(key)
+        if known is None:
+            # no child is at home after the last one has left: the stay is counted to then
+            births = [birth_t for birth_t in self.birth_t if birth_t is not None]
+            all_left = max(births) + self.dependent_to_age + 1 if births else t
+            end = min(t + self._years_staying(age), all_left)
+            known = self._most_children_by_year[key] = max(
+                (self._children_at_home(later) for later in range(t, end)), default=0
+            )
+        return known
 
     def _owning_value_now(self, t: int, age: int) -> float:
         """What owning is worth beyond the money this year, as a share of the rent: the
@@ -564,8 +618,11 @@ class _Simulation:
         A home bought is wealth: its value then counts as drawn on through retirement
         (equity release, downsizing), as an owner's is when savings run out. Each year it
         owns, the home is also worth what owning is beyond the money (_owning_value: a
-        share of its rent - more while children live at home - counted as spending)."""
-        policy = self._policy_for(t, committed, buy_t)
+        share of its rent - more while children live at home - counted as spending).
+        The spending plan the path is valued with counts the home drawn on as money it
+        will have (so it does not save for a retirement the home pays for, then spend
+        both); owning's own worth it does not count, as that is not money."""
+        all_committed = committed
         income = self.expected_income[t:]
         income = np.maximum(income, 1e-9 + 0.05 * np.max(income))
         committed, size = committed[t:], self.expected_size[t:]
@@ -584,12 +641,17 @@ class _Simulation:
                 drawn[drawn_from:] = home * capital_recovery(
                     gross_return - 1, len(income) - drawn_from
                 )
+        home_drawn = np.zeros(len(all_committed))
+        home_drawn[t:] = drawn
+        policy = self._policy_for(t, all_committed - home_drawn, buy_t)
+        committed = committed - drawn  # the home drawn on is money it has
+        worth = np.zeros(len(income))
         if buy_t is not None:
             owned = slice(max(buy_t - t, 0), None)
-            worth = self._owning_value() + self._owning_value_children() * (
+            value_now = self._owning_value() + self._owning_value_children() * (
                 self.expected_children_home[t:] > 0
             )
-            drawn[owned] += (worth * self.expected_lease_same_home[t:])[owned]
+            worth[owned] = (value_now * self.expected_lease_same_home[t:])[owned]
         patience, rho = self._patience(), RISK_AVERSION
         wealth = (self.cash + self.investments) / self.price_level[t]
         value = 0.0
@@ -599,9 +661,8 @@ class _Simulation:
                 return float("-inf")
             cash_on_hand = (wealth + income[k] - committed[k]) / income[k]
             consumption = max(policy.consumption(k, cash_on_hand), SUBSISTENCE_SHARE * size[k])
-            # the home's value drawn on in retirement (and owning's own worth) adds to
-            # what is spent
-            spent = consumption * income[k] + drawn[k]
+            # owning's own worth adds to what is spent (the home drawn on is in the cash)
+            spent = consumption * income[k] + worth[k]
             value += patience**k * size[k] * (spent / income[k] / size[k]) ** (1 - rho) / (1 - rho)
             wealth = (cash_on_hand - consumption) * income[k] * gross_return
         return value
@@ -647,9 +708,10 @@ class _Simulation:
 
     def _buying_weighed_again(self, t: int) -> bool:
         """A renter that planned no purchase (or a later one) weighs buying again in a
-        year it moves, with what it can see then (backtests: that year's rates, prices
-        and trends; its savings now): whether it buys this year."""
-        if self.policy is None or self.history is None or t == 0:
+        year it moves, with what it can see then (its savings now; backtests: that year's
+        rates, prices and trends; forecasts: the same outlook, from where it now stands):
+        whether it buys this year."""
+        if self.policy is None or t == 0:
             return False
         self._expect(self._as_it_stands(self._foreseen(self.plan)), seen_in=t)
         if self.expected_bought_t is None:  # even the outlook's run would not buy: it rents
@@ -925,6 +987,8 @@ class _Simulation:
         self.birth_t = [
             None if birth_age is None else birth_age - earner1.age for birth_age in plan.child_ages
         ]
+        self._children_by_year: dict[int, int] = {}
+        self._most_children_by_year: dict[tuple[int, int], int] = {}
         self.marry_t = None if plan.marriage_age is None else plan.marriage_age - earner1.age
         self.married_from_start = (
             plan.marriage_age is not None and plan.marriage_age <= earner1.age
@@ -1007,6 +1071,8 @@ class _Simulation:
         self.swiss_style_mortgage = False
         self.fixed_rate_years = self.fixation_years
         self.owned_from_start = bool(inputs["own_home"]["value"])
+        # family helps with a first home (Plan.down_payment_help): not with a later one
+        self.helped_to_buy = self.owned_from_start
         self.starting_equity = (
             inputs["home_value_now"]["value"] - inputs["mortgage_now"]["value"]
             if self.owned_from_start
@@ -1279,6 +1345,21 @@ class _Simulation:
     ) -> tuple[list[float], list[float]]:
         """Income tax and social contributions per earner (US residents: the federal and
         state system, mortgage interest and property tax itemised)."""
+        # the same year's taxes on the same pay are asked again (usual and actual income,
+        # weighing a purchase): worked out once
+        key = (y.t, tuple(gross), interest, property_tax, y.married) + (
+            (y.n_child_tax_credit, y.n_dependants)
+            if self.us_resident
+            else (y.n_dependants, y.average_wage, y.ages, y.n_children)
+        )
+        known = self._taxes_worked_out.get(key)
+        if known is None:
+            known = self._taxes_worked_out[key] = self._taxes(y, gross, interest, property_tax)
+        return list(known[0]), list(known[1])  # copies: callers adjust their own
+
+    def _taxes(
+        self, y: _Year, gross: list[float], interest: float, property_tax: float
+    ) -> tuple[list[float], list[float]]:
         country_data, plan, t = self.country_data, self.plan, y.t
         if self.us_resident:
             us_params = self.us.indexed(
@@ -1369,9 +1450,14 @@ class _Simulation:
 
     # ------------------------------------------------------------------ one year
     def run(self) -> Result:
+        self.run_years()
+        return self._result()
+
+    def run_years(self) -> list[dict]:
+        """Every year's row, in order (the run's rows)."""
         for t in range(self.n_years):
             self.rows.append(self._year(t))
-        return self._result()
+        return self.rows
 
     def _year(self, t: int) -> dict:
         y = _Year(t, (self.earner1.age + t, self.earner2.age + t))
@@ -2121,9 +2207,26 @@ class _Simulation:
             self.retirement_account *= 0.5
             self.student_loan_balance *= 0.5
             self.student_loan0 *= 0.5
-            if self.owned and plan.divorce_keeps_home:  # the other's half of the equity,
-                #                                       paid from savings
-                self.cash -= 0.5 * max(self.home_value - self.mortgage_balance, 0.0)
+            if self.owned and plan.divorce_keeps_home:  # the other's half of the equity:
+                #   from savings, and the rest by borrowing it on the home (a cash-out
+                #   refinance over what is left of the term, or a new one)
+                owed = 0.5 * max(self.home_value - self.mortgage_balance, 0.0)
+                from_cash = min(owed, max(self.cash, 0.0))
+                from_investments = min(owed - from_cash, max(self.investments, 0.0))
+                self.cash -= from_cash
+                self.investments -= from_investments
+                borrowed = owed - from_cash - from_investments
+                if borrowed > 0:
+                    self.mortgage_balance += borrowed
+                    self.original_loan = max(self.original_loan, self.mortgage_balance)
+                    if self.mortgage_years_left < 1:
+                        self.mortgage_years_left = (
+                            zero_if_missing(self.lending_rules.get("term")) or 25
+                        )
+                    if not self.swiss_style_mortgage:
+                        self.mortgage_payment = annual_payment(
+                            self.mortgage_balance, self.mortgage_rate, self.mortgage_years_left
+                        )
             if not self.owned:
                 self.rent_now = None  # a home of its own
         self.primary_parent = 1 - self.gone
@@ -2329,9 +2432,9 @@ class _Simulation:
         terms = None
         for share in steps:
             terms = self._purchase_terms(y, planned_price * share)
+            own_share = terms["up_front"] - self._down_payment_help(terms["up_front"])
             if terms["loan_ok"] and (
-                self.expecting
-                or liquid - terms["up_front"] - MOVING_PCT / 100 * terms["price"] >= buffer
+                self.expecting or liquid - own_share - MOVING_PCT / 100 * terms["price"] >= buffer
             ):
                 break
         else:
@@ -2342,7 +2445,12 @@ class _Simulation:
         self.bought_share = share
         self.swiss_style_mortgage = terms["swiss_style"]
         self.owned = True
-        y.one_off["house_purchase"] = terms["up_front"]
+        # family's help with a first home goes to the purchase: the household pays the rest
+        help_given = self._down_payment_help(terms["up_front"])
+        if help_given > 0:
+            self.helped_to_buy = True
+            self.events.append({"t": t, "age": age1, "event": "Family help with the purchase"})
+        y.one_off["house_purchase"] = terms["up_front"] - help_given
         y.one_off["moving"] = MOVING_PCT / 100 * price
         self.home_value = self.buy_price = price
         self.mortgage_balance = self.original_loan = loan + terms["insurance_premium"]
@@ -2542,17 +2650,29 @@ class _Simulation:
             if cut:
                 y.squeeze += cut
                 totals()
-        # old age with savings gone: owners borrow against the home (up to its equity);
-        # beyond that the state's minimum income for older people (safety-net pension,
-        # housing benefit) fills the gap - it is not run up as debt
-        y.assistance = 0.0
+        # what is not run up as debt: in old age, with savings gone, owners borrow against
+        # the home (up to its equity) and beyond that the state's minimum income for older
+        # people (safety-net pension, housing benefit) fills the year's gap; at working
+        # age, beyond what can be borrowed unsecured, income support (food, cash and
+        # housing help) does. Debts older than the year that nothing can repay are
+        # written off (bankruptcy), not paid as income.
+        # (without the budget constraint, a working household is shown running into debt)
+        y.assistance = y.support = y.written_off = 0.0
+        available_now = available()
         if y.retired:
-            available_now = available()
             floor = -(self.home_value - self.mortgage_balance) * 0.8 if self.owned else 0.0
-            if available_now < floor:
-                y.assistance = floor - available_now
-                y.saving += y.assistance
-                y.net += y.assistance
+        else:
+            floor = -limit - (self.home_value - self.mortgage_balance) * 0.8 * self.owned
+        if available_now < floor and (y.retired or budgeting):
+            gap = floor - available_now
+            this_year = min(gap, max(-y.saving, 0.0))  # the year's own shortfall
+            if y.retired:
+                y.assistance = this_year
+            else:
+                y.support = this_year
+            y.written_off = gap - this_year
+            y.saving += gap
+            y.net += this_year
         self.previous_recurring = y.recurring
 
     def _move_balances(self, y: _Year) -> None:
@@ -2636,6 +2756,8 @@ class _Simulation:
             "family_transfers": y.transfers,
             "retired": y.retired,
             "old_age_assistance": y.assistance,
+            "income_support": y.support,
+            "debts_written_off": y.written_off,
             "net1": gross[0] - income_tax[0] - ssc[0] - pension_contributions[0],
             "net2": gross[1] - income_tax[1] - ssc[1] - pension_contributions[1],
             "net_income": y.net,
@@ -2678,8 +2800,15 @@ class _Simulation:
             "mortgage_interest": y.interest,
             "mortgage_rate": self.mortgage_rate * 100 if owned else 0.0,
             "student_loan_balance": max(self.student_loan_balance, 0.0),
-            "_pfac": self._price_factors(y),
-            "_exp": {k: amount for k, amount in spending.items() if amount > 0},
+            # for the household's own cost index (_result), in runs that build it
+            **(
+                {
+                    "_pfac": self._price_factors(y),
+                    "_exp": {k: amount for k, amount in spending.items() if amount > 0},
+                }
+                if self.cost_index_wanted
+                else {}
+            ),
         }
 
     # ------------------------------------------------------------------ result

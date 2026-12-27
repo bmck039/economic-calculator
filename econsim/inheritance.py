@@ -17,12 +17,14 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from .assumptions import DOWN_PAYMENT_HELP_CHANCE, DOWN_PAYMENT_HELP_SHARE
+
 INHERITANCE_DECILES = ("p10", "p25", "p50", "p75", "p90")
 INHERITANCE_SHARES = np.array([0.1, 0.25, 0.5, 0.75, 0.9])
 US_RECEIPT_WAVES = (2004, 2022)  # SCF waves around the receipts the amounts come from
 ESTATE_AGE_BAND = "75+"
 THOUSAND = 1000.0
-_GROUPS: dict = {}  # (table, degree) -> its arrays
+_GROUPS: dict = {}  # (id of the table, degree) -> (the table, its arrays)
 
 
 def inheritances_drawn(
@@ -36,24 +38,42 @@ def inheritances_drawn(
     chance for its age and degree (SCF), and an amount drawn from that group's deciles
     (log-linear between them, in years of the average wage) times the country's scale."""
     key = (id(table), degree)
-    if key not in _GROUPS:  # the table's arrays for the group, once
+    # the table's arrays for the group, once (kept with the table, so an id reused by
+    # another table is not mistaken for it)
+    if key not in _GROUPS or _GROUPS[key][0] is not table:
         group = table[table["degree"] == degree]
         _GROUPS[key] = (
-            group["age_from"].to_numpy(),
-            group["age_to"].to_numpy(),
-            group["annual_chance"].to_numpy(float),
-            np.log(group[list(INHERITANCE_DECILES)].to_numpy(float)),
+            table,
+            (
+                group["age_from"].to_numpy(),
+                group["age_to"].to_numpy(),
+                group["annual_chance"].to_numpy(float),
+                np.log(group[list(INHERITANCE_DECILES)].to_numpy(float)),
+                {},  # age -> its band, filled as ages come
+            ),
         )
-    starts, ends, chances, amounts = _GROUPS[key]
+    starts, ends, chances, amounts, band_of_age = _GROUPS[key][1]
     received = []
-    for age, draw in zip(ages, random.random(len(ages))):
-        band = np.flatnonzero((starts <= age) & (ends >= age))
-        if not len(band) or draw >= chances[band[0]]:
+    for age, draw in zip(ages.tolist(), random.random(len(ages)).tolist()):
+        if age not in band_of_age:  # the first band holding this age (None: none)
+            bands = np.flatnonzero((starts <= age) & (ends >= age))
+            band_of_age[age] = int(bands[0]) if len(bands) else None
+        band = band_of_age[age]
+        if band is None or draw >= chances[band]:
             continue
         share = random.uniform(0.05, 0.95)  # the tails beyond the deciles are not kept
-        amount = float(np.exp(np.interp(share, INHERITANCE_SHARES, amounts[band[0]])))
+        amount = float(np.exp(np.interp(share, INHERITANCE_SHARES, amounts[band])))
         received.append((int(age), scale * amount))
     return received
+
+
+def down_payment_help_drawn(random: np.random.Generator, estate_scale: float) -> float:
+    """The share of a first home's up-front costs family will pay (Plan.down_payment_help):
+    DOWN_PAYMENT_HELP_SHARE with chance DOWN_PAYMENT_HELP_CHANCE (US first-time buyers),
+    scaled as inheritances are by what older households own in the country, at most all
+    of it. The household knows it: parents tell."""
+    helped = random.random() < DOWN_PAYMENT_HELP_CHANCE
+    return min(DOWN_PAYMENT_HELP_SHARE * estate_scale, 1.0) if helped else 0.0
 
 
 def average_wage(history: pd.DataFrame, country_data, year: int) -> float:
