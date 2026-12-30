@@ -52,21 +52,34 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import backtest_eu
-from .assumptions import PATIENCE
+from . import backtest_eu, leaving
+from .assumptions import INDEPENDENCE_VALUE, PATIENCE
 from .backtest import COUNTRIES, Backtest
 from .data import DataStore
 
 EXTRA_PASSES = 3  # rounds near the best point after the first, at most
 PATIENCE_STEPS = (-0.01, 0.0, 0.01)
 OWNING_VALUE_GRID = (0.0, 0.75, 1.5)  # the coarse grid it starts from: its bounds and middle
-OWNING_VALUE_CHILDREN_GRID = (0.0, 0.75, 1.5)
+# the part for children reaches further: its loss falls slowly to about 2.5 and is flat
+# beyond (econsim.assumptions)
+OWNING_VALUE_CHILDREN_GRID = (0.0, 0.75, 1.5, 3.0)
+INDEPENDENCE_STEP = 0.05
 BOUNDS = {
     "patience": (0.9, 0.999),
     "owning_value": (0.0, 1.5),
-    "owning_value_children": (0.0, 1.5),
+    "owning_value_children": (0.0, 9.0),  # 6 was reached in v0.13's first estimate
+    "independence_value": (0.0, 0.6),
 }
-DIGITS = {"patience": 4, "owning_value": 3, "owning_value_children": 3}
+DIGITS = {
+    "patience": 4,
+    "owning_value": 3,
+    "owning_value_children": 3,
+    "independence_value": 3,
+}
+# what the household backtests and the survey tables depend on (all four: young adults
+# living with their parents start in both): their scores are kept for each set of these
+HOUSEHOLD_PREFERENCES = ("patience", "owning_value", "owning_value_children", "independence_value")
+LEAVING_SAMPLE = 100  # young adults followed per start wave
 MIN_MODEL = 25  # simulated households in a cell (the survey side keeps its 40)
 TABLES = "tables"  # the euro-area survey tables, as a source
 
@@ -100,7 +113,21 @@ def source_loss(cells: pd.DataFrame, weights=None, family_cells=None) -> dict:
     return scores
 
 
+def leaving_loss(cells: pd.DataFrame) -> dict:
+    """The leaving-home backtest's error: the share living with their parents, its
+    absolute error over how much the survey's cells differ."""
+    weights = score_weights(cells)
+    error = float(np.average(cells["home_err"].abs(), weights=weights))
+    return {
+        "home_bias_pp": float(100 * np.average(cells["home_err"], weights=weights)),
+        "home_mae_pp": 100 * error,
+        "home_loss": error / float(np.std(cells["home_survey"])),
+    }
+
+
 _BACKTESTS: dict = {}  # (data folder, country) -> its Backtest, kept between evaluations
+_LEAVING: dict = {}  # (data folder, country) -> its LeavingHome
+_HOUSEHOLD_SCORES: dict = {}  # (data folder, source, sample, preferences) -> its scores
 _SURVEY_TABLES: dict = {}  # data folder -> the euro-area tables (backtest_eu.load_tables)
 
 
@@ -115,23 +142,45 @@ def evaluate(
     """Backtest scores at one set of preferences (Plan fields): per source and the
     loss."""
     by_source = {}
+    household = {name: preferences[name] for name in HOUSEHOLD_PREFERENCES if name in preferences}
+    held = tuple(sorted(household.items()))
     for iso3 in countries:
-        key = (str(store.folder), iso3)
-        if key not in _BACKTESTS:  # built once: the same households at every evaluation
-            _BACKTESTS[key] = Backtest(store, iso3, "actual")
-        backtest = _BACKTESTS[key]
-        cells = backtest.compare(backtest.run(sample, workers=workers, **preferences), MIN_MODEL)
-        everyone = cells[cells["type"] == "all"] if "all" in set(cells["type"]) else cells
-        by_source[iso3] = source_loss(everyone, score_weights(everyone), everyone)
+        kept = (str(store.folder), iso3, sample, held)
+        if kept not in _HOUSEHOLD_SCORES:
+            key = (str(store.folder), iso3)
+            if key not in _BACKTESTS:  # built once: the same households at every evaluation
+                _BACKTESTS[key] = Backtest(store, iso3, "actual")
+            backtest = _BACKTESTS[key]
+            cells = backtest.compare(backtest.run(sample, workers=workers, **household), MIN_MODEL)
+            everyone = cells[cells["type"] == "all"] if "all" in set(cells["type"]) else cells
+            _HOUSEHOLD_SCORES[kept] = source_loss(everyone, score_weights(everyone), everyone)
+        by_source[iso3] = dict(_HOUSEHOLD_SCORES[kept])
+        if iso3 in leaving.YOUNG_ADULTS:  # and leaving home, in the same country
+            key = (str(store.folder), iso3)
+            if key not in _LEAVING:
+                _LEAVING[key] = leaving.LeavingHome(store, iso3)
+            leaving_home = _LEAVING[key]
+            cells = leaving_home.compare(
+                leaving_home.run(LEAVING_SAMPLE, workers=workers, **preferences)
+            )
+            home = leaving_loss(cells)
+            by_source[iso3].update(home)
+            by_source[iso3]["loss"] += home["home_loss"]
     if tables:
-        if store.folder not in _SURVEY_TABLES:  # the same object each time: its cells are kept
-            _SURVEY_TABLES[store.folder] = backtest_eu.load_tables(store)
-        survey_tables = _SURVEY_TABLES[store.folder]
-        countries_there = sorted(set(survey_tables["iso3"]) - {"EA"})
-        simulated, tables_by_country = backtest_eu.run(
-            store, survey_tables, countries_there, workers=workers, **preferences
-        )
-        by_source[TABLES] = source_loss(backtest_eu.compare(simulated, tables_by_country))
+        kept = (str(store.folder), TABLES, sample, held)
+        if kept not in _HOUSEHOLD_SCORES:
+            if store.folder not in _SURVEY_TABLES:  # the same object each time: its cells
+                #                                     are kept
+                _SURVEY_TABLES[store.folder] = backtest_eu.load_tables(store)
+            survey_tables = _SURVEY_TABLES[store.folder]
+            countries_there = sorted(set(survey_tables["iso3"]) - {"EA"})
+            simulated, tables_by_country = backtest_eu.run(
+                store, survey_tables, countries_there, workers=workers, **household
+            )
+            _HOUSEHOLD_SCORES[kept] = source_loss(
+                backtest_eu.compare(simulated, tables_by_country)
+            )
+        by_source[TABLES] = dict(_HOUSEHOLD_SCORES[kept])
     loss = float(np.mean([scores["loss"] for scores in by_source.values()]))
     return {**preferences, "loss": loss, "by_source": by_source}
 
@@ -152,6 +201,11 @@ def report(result: dict) -> None:
                 f" children gap {scores['children_gap_model_pp']:+.1f}"
                 f" vs {scores['children_gap_survey_pp']:+.1f}pp"
                 if "children_gap_model_pp" in scores
+                else ""
+            )
+            + (
+                f" at home {scores['home_bias_pp']:+.1f}/{scores['home_mae_pp']:.1f}pp"
+                if "home_bias_pp" in scores
                 else ""
             )
             for source, scores in result["by_source"].items()
@@ -206,6 +260,7 @@ def estimate(
     countries=COUNTRIES,
     tables: bool = True,
     patience: float = PATIENCE,
+    independence_value: float = INDEPENDENCE_VALUE,
     owning_value_grid=OWNING_VALUE_GRID,
     owning_value_children_grid=OWNING_VALUE_CHILDREN_GRID,
     refinements: int = 1,
@@ -228,6 +283,7 @@ def estimate(
         "patience": patience,
         "owning_value": owning_value_grid[0],
         "owning_value_children": owning_value_children_grid[0],
+        "independence_value": independence_value,
     }
 
     def evaluated(preferences: dict) -> dict:
@@ -280,20 +336,33 @@ def estimate(
     )
     best["owning_value"] = start["owning_value"]
     best["owning_value_children"] = start["owning_value_children"]
+    # a grid of one value says nothing of the scale: use the default grid's step
     steps = {
-        "owning_value": (owning_value_grid[1] - owning_value_grid[0]) / 2,
-        "owning_value_children": (owning_value_children_grid[1] - owning_value_children_grid[0])
-        / 2,
+        name: (grid[1] - grid[0]) / 2
+        for name, grid in (
+            (
+                "owning_value",
+                owning_value_grid if len(owning_value_grid) > 1 else OWNING_VALUE_GRID,
+            ),
+            (
+                "owning_value_children",
+                owning_value_children_grid
+                if len(owning_value_children_grid) > 1
+                else OWNING_VALUE_CHILDREN_GRID,
+            ),
+        )
     }
     search("owning_value", around("owning_value", steps["owning_value"]), refinements)
     search(
         "owning_value_children", around("owning_value_children", steps["owning_value_children"]), 0
     )
     search("patience", [patience + step for step in PATIENCE_STEPS], 0)
+    search("independence_value", around("independence_value", INDEPENDENCE_STEP), 0)
     # the preferences trade off against each other: go round again near where each now
     # is, with half the steps each time, until none moves
     steps = {name: step / 2 for name, step in steps.items()}
     steps["patience"] = PATIENCE_STEPS[-1] / 2
+    steps["independence_value"] = INDEPENDENCE_STEP / 2
     for _ in range(EXTRA_PASSES):
         before = dict(best)
         for name, step in steps.items():
@@ -313,6 +382,9 @@ def main():
     parser.add_argument("--countries", nargs="*", default=list(COUNTRIES))
     parser.add_argument("--no-tables", action="store_true", help="household backtests only")
     parser.add_argument("--patience", type=float, default=PATIENCE, help="where to start")
+    parser.add_argument(
+        "--independence-value", type=float, default=INDEPENDENCE_VALUE, help="where to start"
+    )
     parser.add_argument("--owning-values", nargs="*", type=float, default=list(OWNING_VALUE_GRID))
     parser.add_argument(
         "--owning-values-children",
@@ -335,6 +407,7 @@ def main():
         args.countries,
         not args.no_tables,
         args.patience,
+        args.independence_value,
         args.owning_values,
         args.owning_values_children,
         evaluations=args.evaluations,

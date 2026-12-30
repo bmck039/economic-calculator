@@ -10,27 +10,49 @@ from __future__ import annotations
 RISK_AVERSION = 2.0  # relative risk aversion rho (inverse of the intertemporal elasticity
 #                      of substitution, 0.5): Attanasio & Weber 1995, Gourinchas & Parker
 #                      2002 (0.5-1.4), the standard value in buffer-stock models
-# The three preferences, estimated jointly on the backtests (econsim.estimate: the US and
-# Italian household backtests and the euro-area HFCS tables, equally; 300 households a
-# wave; loss = absolute errors of median wealth and of the share owning, and of how much
-# more families with children own, each over the survey cells' own spread), from the best
-# point of a coarse grid of the two values of owning:
-#   values of owning (general, children) at patience 0.97: 0, 0 / 0, 0.75 / 0, 1.5 /
-#   0.75, 0.75 / 1.5, 0 / 1.5, 1.5: loss 1.811 / 1.342 / 1.320 / 1.550 / 1.602 / 1.570 -
-#   a general value raises ownership but not families' more than others' (US gap +0.7
-#   points at 1.5, 0; survey +10.7); the part for children does both
-#   patience 0.9717 / 0.9762 / 0.9817 (0, 1.18): loss 1.287 / 1.278 / 1.292, wealth bias
-#   (years of wages; US, Italy, tables) +1.00 -0.26 +0.04 / +1.22 -0.10 +0.10 /
-#   +1.51 +0.12 +0.20 - flat from 0.974 to 0.979; the US overshoots wherever Italy and
-#   the tables are right
-#   the part for children at 0.9762: 1.086 / 1.18 / 1.274: loss 1.288 / 1.278 / 1.286
-#   (families own 10.9 points more than others in the US, survey 10.7; Italy 4.2 / 4.3)
-PATIENCE = 0.976  # beta: weight on next year's wellbeing
-OWNING_VALUE = 0.0  # what owning its home is worth to a household beyond the money, as a
-#                     share of the home's rent a year (security of tenure, a payment that
-#                     does not follow rents, control of the home)
-OWNING_VALUE_CHILDREN = 1.18  # on top of it while children live at home (stability for
-#                               them: no forced moves, the same school, room of their own)
+# The four preferences, estimated jointly on the backtests (econsim.estimate: the US and
+# Italian household backtests, with who lives with their parents, and the euro-area HFCS
+# tables, equally; 300 households a wave; loss = absolute errors of median wealth, of the
+# share owning, of how much more families with children own and of the share of young
+# adults at their parents', each over the survey cells' own spread), by a coordinate
+# line search with three refining rounds (data version 24: marriage for singles,
+# mortality and divorce by education, young adults at their parents' as the census
+# counts them, each country's lending rules), 60 evaluations:
+#   values of owning (general, children) at patience 0.968, independence 0.2: 0, 3 /
+#   0, 6 / 0.75, 3 / 0.75, 6 / 0.07, 3 / 0.07, 6: loss 1.733 / 1.750 / 2.036 / 2.007 /
+#   1.688 / 1.677 - a small general value (US share owning -3.1 points at 0.07 against
+#   -4.1 at 0); more overshoots in the US and Europe alike (+0.8 at 0.75)
+#   the part for children: nearly flat from 4.5 (loss 1.681 / 1.677 / 1.675 / 1.676 at
+#   4.5 / 6 / 7.5 / 9): past it every family that can buy does, and the rest lack the
+#   money, so the backtests fix a floor, not the value
+#   independence at 0.1 / 0.15 / 0.2 / 0.25: loss 1.516 / 1.581 / 1.675 / 1.880; Italian
+#   young adults at their parents' +6.5 / +2.2 / -3.6 / -11.5 points against the census,
+#   but leaving earlier costs Italian ownership (-3.5 / -4.3 / -5.2 / -6.0) and doubles
+#   the families' gap (+5.3 / +7.3 / +8.9 / +10.6, survey 5.3)
+#   patience 0.9657 / 0.9669 / 0.9682 / 0.9694 / 0.9707 (0.07, 6.316, 0.113): loss
+#   1.542 / 1.534 / 1.512 / 1.509 / 1.515
+# Left at the best point (loss 1.509), the median wealth by birth year and age is +0.80
+# years of wages off in the US (mean miss 2.62), -0.40 in Italy (1.29) and +0.11 in the
+# euro-area tables (0.88); the share owning -2.4, -3.6 and -1.7 points; families with
+# children own 10.4 points more in the US (survey 10.6) and 5.2 in Italy (5.3); young
+# adults at their parents' -0.4 points in the US, +5.4 in Italy
+PATIENCE = 0.9694  # beta: weight on next year's wellbeing
+OWNING_VALUE = 0.07  # what owning its home is worth to a household beyond the money, as a
+#                      share of the home's rent a year (security of tenure, a payment that
+#                      does not follow rents, control of the home)
+OWNING_VALUE_CHILDREN = 6.316  # on top of it while children live at home (stability for
+#                                 them: no forced moves, the same school, room of their
+#                                 own)
+INDEPENDENCE_VALUE = 0.113  # what a home of its own is worth beyond the money to a young
+#                             adult living with its parents: the share by which what it
+#                             spends at home is worth less than on its own (privacy, a
+#                             life of its own; Kaplan 2012's form) - one leaves once rent
+#                             is a small enough share of what it spends
+LEAVING_YEARS_TRIED = (0, 1, 2, 4, 7, 11)  # years from now at which the plan of one
+#                             living with its parents weighs moving out (weighed again
+#                             each year, so the later ones need not be close)
+HOME_PURCHASE_YEARS_TRIED = (0, 2, 5, 10)  # and, for each, the years after moving out at
+#                             which it weighs buying (0: straight from its parents' home)
 PERMANENT_SHOCK_DEVIATION = 0.1  # sd of lasting yearly changes in a household's pay (log):
 #                            Carroll 1992, Blundell, Pistaferri & Preston 2008 (0.10-0.14)
 TRANSITORY_SHOCK_DEVIATION = 0.1  # sd of passing yearly changes (log), beyond unemployment:
@@ -296,6 +318,23 @@ SURVIVOR_PENSION_SHARE = {  # a widow's or widower's pension: this share of the 
     "ESP": 0.52,
     "PRT": 0.60,
 }
+SPOUSE_PENSION_SHARE = {  # a married partner's pension while both live: at least this
+    #                         share of the other partner's (the US Social Security spouse's
+    #                         benefit, up to 50% of the worker's primary insurance amount at
+    #                         full retirement age, 42 U.S.C. 402(b)); countries not listed
+    #                         pay none on a partner's record
+    "USA": 0.5,
+}
 SURVIVOR_PENSION_SHARE_ELSEWHERE = 0.5  # unsourced: about the countries above, a little
 #                                         less (several pay only with children or a low
 #                                         income, e.g. the Netherlands' ANW)
+LAST_BIRTH_AGE = 45  # the head's age: no births drawn or expected after (US 2023: 4.1% of
+#                     births to mothers 40 and older, CDC NCHS Data Brief, Births in the US
+#                     2023)
+UNION_TO_FIRST_BIRTH = 4.5  # years from a couple moving in together to a first child, on
+#                             average: GGS-II, born 1970-89, men and women, northern,
+#                             western and central-eastern Europe 3.7-5.3 (Compans,
+#                             Trimarchi & Beaujouan 2026, Vienna Yearbook of Population
+#                             Research, Table 1); US medians first union to first birth 6-7
+#                             (Andersson, Thomson & Duntava 2017, Table 4) count those who
+#                             never have one

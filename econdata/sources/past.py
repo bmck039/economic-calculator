@@ -119,6 +119,7 @@ def sfcc_1962(fetcher: CachedFetcher) -> pd.DataFrame:
         + holdings(range(11, 19))  # other US government securities
         + holdings([19, 20, 21])  # state, local and corporate bonds
         + holdings(range(22, 25))  # mortgages held as assets
+        + holdings([25])  # loans to businesses no family member has an interest in
         + holdings(range(26, 29))  # loans to individuals
         + holdings(range(39, 42))  # cash value of life insurance
         + holdings(range(45, 70))  # savings accounts and shares
@@ -127,6 +128,17 @@ def sfcc_1962(fetcher: CachedFetcher) -> pd.DataFrame:
         + holdings([109])  # credit balances at brokers
         - holdings([110])  # debit balances at brokers
     )
+    business = (
+        holdings(range(80, 85))  # market value of businesses actively run
+        + holdings(range(85, 89))  # loans to them
+        + holdings(range(91, 96))  # market value of business interests not run
+        + holdings(range(96, 101))  # loans to them
+    )
+    other_property = holdings([105, 107]) - holdings([106, 108])  # other homes, investment
+    #                                                             real estate, less debts
+    other_assets = holdings([112, 113, 114])  # oil royalties, patents, commodity contracts
+    other_debt = holdings([115, 116]) + holdings(range(118, 125))  # loans on securities,
+    #                                     instalment debt but car loans, non-instalment debt
     education_years = families["v184"].where(families["v184"] < 99, 12)
     married = np.where(families["v182"] == 1, 1, 2)  # 1 married, wife present
     households = pd.DataFrame(
@@ -142,17 +154,33 @@ def sfcc_1962(fetcher: CachedFetcher) -> pd.DataFrame:
             "mrthel": families["v104"].clip(lower=0),  # mortgage on it
             "edn_inst": 0.0,
             "wageinc": holdings([125, 126]),  # head's and wife's wages and salaries
+            # sole proprietorship, partnership and farm income (head, wife, others)
+            "bussefarminc": holdings(range(128, 134)),
+            "vehic": holdings([111]),
+            "veh_inst": holdings([117]),
+            "othnfin": 0.0,
             "year": 1963,
         }
     )
-    households["networth"] = households["fin"] + households["houses"] - households["mrthel"]
+    households["networth"] = (
+        households["fin"]
+        + households["houses"]
+        - households["mrthel"]
+        + business
+        + other_property
+        + other_assets
+        + households["vehic"]
+        - households["veh_inst"]
+        - other_debt
+    )
     households["income"] = households["wageinc"]
     return households
 
 
 # SCF 1983 (B-variables, codebook codebk83): weight, age, marital status, education,
-# children, wages, total income, financial assets, debts against them, retirement accounts
-# (IRA/Keogh, withdrawable pensions), home value and mortgage
+# children, wages, business income, total income, paper assets, retirement accounts
+# (IRA/Keogh, withdrawable pensions), home value and mortgage, net worth without
+# pensions, vehicles and car loans
 SCF_1983_VARIABLES = {
     "B3016": "wgt",
     "B4503": "age",
@@ -160,9 +188,12 @@ SCF_1983_VARIABLES = {
     "B3113": "education",
     "B3104": "kids",
     "B3205": "wageinc",
+    "B3206": "bussefarminc",  # income from a professional practice, business or farm
     "B3201": "income",
-    "B3303": "financial_assets",
-    "B3601": "financial_debt",
+    "B3303": "financial_assets",  # paper assets (with land contracts and thrift accounts)
+    "B3323": "networth",  # all assets but pensions, less all debts
+    "B3902": "vehic",
+    "B4205": "veh_inst",
     "B3446": "ira_keogh",
     "B3306": "pension_withdrawable",
     "B3708": "houses",
@@ -204,19 +235,22 @@ def scf_1983(fetcher: CachedFetcher) -> pd.DataFrame:
             # 1-2 grade school / some high school, 3 high school, 4 some college, 5 degree
             "edcl": families["education"].map({1: 1, 2: 1, 3: 2, 4: 3, 5: 4}).fillna(2),
             "kids": families["kids"].clip(lower=0).fillna(0).astype(int),
-            "fin": families["financial_assets"].clip(lower=0)
-            - families["financial_debt"].clip(lower=0),
+            "fin": families["financial_assets"].clip(lower=0),
             "retqliq": families["ira_keogh"].clip(lower=0)
             + families["pension_withdrawable"].clip(lower=0),
             "houses": families["houses"].clip(lower=0),
             "mrthel": families["mrthel"].clip(lower=0),
             "edn_inst": 0.0,
             "wageinc": families["wageinc"].clip(lower=0),
+            "bussefarminc": families["bussefarminc"].fillna(0),
             "income": families["income"],
+            "networth": families["networth"],
+            "vehic": families["vehic"].clip(lower=0).fillna(0),
+            "veh_inst": families["veh_inst"].clip(lower=0).fillna(0),
+            "othnfin": 0.0,
             "year": 1983,
         }
     )
-    households["networth"] = households["fin"] + households["houses"] - households["mrthel"]
     return households
 
 
@@ -242,15 +276,55 @@ SHIW_FIRST = 1989  # wealth (ricf) is recorded consistently from the 1989 wave
 SHIW_OWNER = {1, 3}  # godab: owns the home (3: under redemption)
 SHIW_EDUCATION = {1: 1, 2: 1, 3: 1, 4: 2, 5: 4, 6: 4}  # studio -> SCF-style EDCL
 SHIW_MARRIED = 1  # staciv: married
+SHIW_FREE_USE = 4  # godab: lives in a home it does not own, rent-free (usufruct, or lent
+#                    free by family or friends)
+
+
+SHIW_CHILD = 3  # par: a child of the head
+YOUNG_AGES = (18, 40)  # young adults kept (living with their parents or not)
+
+
+def shiw_young_adults(fetcher: CachedFetcher) -> pd.DataFrame:
+    """shiw_young_adults.csv: every SHIW member aged 18-40 since 1989: the household's
+    weight, age, education (EDCL as in the SCF), whether they live with their parents (a
+    child of the head) and their own net labour income (employees' and the
+    self-employed's, after tax). Euro of the survey year."""
+    body = fetcher.get(SHIW_ARCHIVE, label="bancaditalia:shiw", validate=is_zip, timeout=600)
+    archive = zipfile.ZipFile(io.BytesIO(body))
+
+    def read(name: str, columns: list[str]) -> pd.DataFrame:
+        path = next(n for n in archive.namelist() if n.lower().endswith(f"/{name}.dta"))
+        return pd.read_stata(archive.open(path), columns=columns)
+
+    keys = ["nquest", "anno"]
+    members = read("comp", ["nquest", "nord", "anno", "par", "eta", "studio"])
+    members = members[members["eta"].between(*YOUNG_AGES) & (members["anno"] >= SHIW_FIRST)]
+    income = read("rper", ["nquest", "nord", "anno", "yl", "ym"])
+    weights = read("peso", ["nquest", "anno", "pesopop"])
+    people = members.merge(income, on=keys + ["nord"], how="left").merge(weights, on=keys)
+    return pd.DataFrame(
+        {
+            "year": people["anno"].astype(int).to_numpy(),
+            "wgt": people["pesopop"].to_numpy(),
+            "age": people["eta"].astype(int).to_numpy(),
+            "edcl": people["studio"].map(SHIW_EDUCATION).fillna(2).astype(int).to_numpy(),
+            "at_parents": (people["par"] == SHIW_CHILD).to_numpy(),
+            "wages_net": (people["yl"].fillna(0) + people["ym"].fillna(0))
+            .clip(lower=0)
+            .to_numpy(),
+        }
+    )
 
 
 def shiw_households(fetcher: CachedFetcher) -> pd.DataFrame:
     """shiw_households.csv: every SHIW household since 1989 (head of any age, married or
     not): weight, age, marital status, education (EDCL as in the SCF), children under 18,
-    net wealth, financial assets, the home's value and mortgage (owners), other debts,
+    net wealth, valuables, financial assets, the home's value and mortgage (owners), other
+    debts,
     net labour income (employees' and the self-employed's, after tax), consumption and
-    disposable income (incl. the rent owners would pay themselves), and whether the home
-    is owned. Euro of the survey year."""
+    disposable income (incl. the rent owners would pay themselves), whether the home
+    is owned, and whether it is lived in rent-free (lent by family or friends, or in
+    usufruct). Euro of the survey year."""
     body = fetcher.get(SHIW_ARCHIVE, label="bancaditalia:shiw", validate=is_zip, timeout=600)
     archive = zipfile.ZipFile(io.BytesIO(body))
 
@@ -259,7 +333,7 @@ def shiw_households(fetcher: CachedFetcher) -> pd.DataFrame:
         return pd.read_stata(archive.open(path), columns=columns)
 
     members = read("comp", ["nquest", "anno", "par", "eta", "studio", "staciv"])
-    wealth = read("ricf", ["nquest", "anno", "w", "af", "pf", "pf1", "ar1"])
+    wealth = read("ricf", ["nquest", "anno", "w", "af", "pf", "pf1", "ar", "ar1", "ar3"])
     income = read("rfam", ["nquest", "anno", "yl", "ym"])
     spending = read("cons", ["nquest", "anno", "c", "y"])  # consumption, disposable income
     weights = read("peso", ["nquest", "anno", "pesopop"])
@@ -293,7 +367,12 @@ def shiw_households(fetcher: CachedFetcher) -> pd.DataFrame:
             "married": np.where(households["staciv"] == SHIW_MARRIED, 1, 2),
             "edcl": households["studio"].map(SHIW_EDUCATION).fillna(2).astype(int).to_numpy(),
             "kids": households["kids"].fillna(0).astype(int).to_numpy(),
-            "networth": households["w"].to_numpy(),
+            # real estate, businesses, valuables and financial assets, less debts (1989
+            # records no debts: its assets alone, as its other columns take debts as none)
+            "networth": households["w"]
+            .fillna(households["ar"] + households["af"] - households["pf"].fillna(0.0))
+            .to_numpy(),
+            "valuables": households["ar3"].fillna(0.0).to_numpy(),
             "fin": households["af"].to_numpy(),
             # the home's value (else all real estate) and its mortgage, for owners
             "houses": np.where(owner, households["valabit"].fillna(households["ar1"]), 0.0),
@@ -306,8 +385,168 @@ def shiw_households(fetcher: CachedFetcher) -> pd.DataFrame:
             "consumption": households["c"].to_numpy(),
             "disposable_income": households["y"].to_numpy(),
             "owner": owner,
+            "rent_free": (households["godab"] == SHIW_FREE_USE).to_numpy(),
         }
     )
+
+
+SHIW_RECEIVED = 2  # poss3: a property inherited or received as a gift (1 bought, 3 built)
+SHIW_RENTER = 2  # godab: rents
+HOME_TRANSFER_AGES = ((18, 34), (35, 49), (50, 64), (65, 120))  # head's age, earlier wave
+FREE_USE_AGES = ((18, 29), (30, 34), (35, 39), (40, 49))  # heads' ages, free-use shares
+SURVEY_WAVES_APART = 6  # panel pairs: the same head at most this many years later
+RECEIVED_WITHIN = 10  # all households: homes received in the years before the wave
+
+
+def shiw_home_transfers(fetcher: CachedFetcher) -> pd.DataFrame:
+    """home_transfers.csv: homes from family in Italy (SHIW, 1989-): how often a household
+    comes to live in a home it received (inherited or given), and how often a rent-free
+    home lent by family ends, each year - from the panel households (the same head,
+    sex and age at the next wave; a home owned since before the first wave is not one
+    received between them), by its tenure then (rent-free, renting or owning)
+    and the head's age; the yearly rate is the events over the years between the waves
+    (weighted). A home counts as received between the waves only if owned since then,
+    which misses those whose year is misreported: the rates of receiving a home are
+    scaled, at each age, to the rate all households report (the homes received in the
+    RECEIVED_WITHIN years before a wave, at the age then, over the households of that
+    age in those years), their tenures weighted as at that age; that rate is kept too
+    (tenure "any": for countries measured only by how many own a home received). And the
+    share of
+    household heads living rent-free, by wave and age."""
+    body = fetcher.get(SHIW_ARCHIVE, label="bancaditalia:shiw", validate=is_zip, timeout=600)
+    archive = zipfile.ZipFile(io.BytesIO(body))
+
+    def read(name: str, columns: list[str]) -> pd.DataFrame:
+        path = next(n for n in archive.namelist() if n.lower().endswith(f"/{name}.dta"))
+        return pd.read_stata(archive.open(path), columns=columns, convert_categoricals=False)
+
+    keys = ["nquest", "anno"]
+    members = read("comp", ["nquest", "anno", "par", "eta", "sesso"])
+    head = members[members["par"] == 1].drop_duplicates(keys)
+    tenure = read("fami", ["nquest", "anno", "godab"])
+    weights = read("peso", ["nquest", "anno", "pesopop"])
+    properties = read("immp", ["nquest", "anno", "resid", "tipoimm", "poss3", "anpos"])
+    home = properties[(properties["resid"] == 1) & (properties["tipoimm"] == 1)]
+    home = home.drop_duplicates(keys)[keys + ["poss3", "anpos"]]
+    households = (
+        head.merge(tenure, on=keys).merge(weights, on=keys).merge(home, on=keys, how="left")
+    )
+    households = households[households["anno"] >= SHIW_FIRST]
+    households["state"] = np.select(
+        [
+            households["godab"].isin(SHIW_OWNER) & (households["poss3"] == SHIW_RECEIVED),
+            households["godab"].isin(SHIW_OWNER),
+            households["godab"] == SHIW_RENTER,
+            households["godab"] == SHIW_FREE_USE,
+        ],
+        ["received", "owner", "renter", "rent_free"],
+        "other",
+    )
+    waves = sorted(households["anno"].unique())
+    following = dict(zip(waves[:-1], waves[1:]))
+    households["next_wave"] = households["anno"].map(following)
+    later = households[keys + ["eta", "sesso", "state", "anpos"]].rename(
+        columns={
+            "anno": "next_wave",
+            "eta": "age_then",
+            "sesso": "sex_then",
+            "state": "then",
+            "anpos": "owned_since",
+        }
+    )
+    pairs = households.merge(later, on=["nquest", "next_wave"])
+    pairs = pairs[
+        (pairs["age_then"] - pairs["eta"]).between(0, SURVEY_WAVES_APART)
+        & (pairs["sesso"] == pairs["sex_then"])
+    ]
+    pairs["years"] = pairs["next_wave"] - pairs["anno"]
+    # a home received between the waves (one owned before, now said to be received, is
+    # not a new one)
+    pairs["came"] = (pairs["then"] == "received") & (pairs["owned_since"] > pairs["anno"])
+    rows = []
+    transitions = (
+        ("received", "rent_free", "came"),
+        ("received", "renter", "came"),
+        ("received", "owner", "came"),
+        ("free_ends", "rent_free", "to_renting"),
+    )
+    pairs["to_renting"] = pairs["then"] == "renter"
+    for kind, state, happened in transitions:
+        for age_from, age_to in HOME_TRANSFER_AGES:
+            group = pairs[(pairs["state"] == state) & pairs["eta"].between(age_from, age_to)]
+            events = (group["pesopop"] * group[happened]).sum()
+            years = (group["pesopop"] * group["years"]).sum()
+            rows.append(
+                {
+                    "kind": kind,
+                    "tenure": state,
+                    "year": 0,
+                    "age_from": age_from,
+                    "age_to": age_to,
+                    "value": events / years if years > 0 else 0.0,
+                    "households": len(group),
+                }
+            )
+    for wave, group in households.groupby("anno"):
+        for age_from, age_to in FREE_USE_AGES:
+            heads = group[group["eta"].between(age_from, age_to)]
+            rows.append(
+                {
+                    "kind": "free_share",
+                    "tenure": "rent_free",
+                    "year": int(wave),
+                    "age_from": age_from,
+                    "age_to": age_to,
+                    "value": float(
+                        np.average(heads["state"] == "rent_free", weights=heads["pesopop"])
+                    ),
+                    "households": len(heads),
+                }
+            )
+    table = pd.DataFrame(rows)
+    # scaled to the rate all households report, age by age (kept too, as tenure "any")
+    any_tenure = []
+    received_now = households["state"] == "received"
+    for age_from, age_to in HOME_TRANSFER_AGES:
+        exposure = events = 0.0
+        for years_back in range(1, RECEIVED_WITHIN + 1):
+            then = households["eta"] - years_back
+            within = then.between(age_from, age_to)
+            exposure += households.loc[within, "pesopop"].sum()
+            came = (
+                within
+                & received_now
+                & (households["anpos"] == households["anno"] - years_back + 1)
+            )
+            events += households.loc[came, "pesopop"].sum()
+        heads = households[
+            households["eta"].between(age_from, age_to)
+            & households["state"].isin(["rent_free", "renter", "owner", "received"])
+        ]
+        tenure = heads["state"].replace({"received": "owner"})
+        shares = heads.groupby(tenure)["pesopop"].sum() / heads["pesopop"].sum()
+        band = (table["kind"] == "received") & (table["age_from"] == age_from)
+        rates = table[band].set_index("tenure")["value"]
+        implied = sum(shares.get(state, 0.0) * rate for state, rate in rates.items())
+        table.loc[band, "value"] *= (events / exposure) / implied if implied > 0 else 1.0
+        any_tenure.append(
+            {
+                "kind": "received",
+                "tenure": "any",
+                "year": 0,
+                "age_from": age_from,
+                "age_to": age_to,
+                "value": events / exposure,
+                "households": len(heads),
+            }
+        )
+    table = pd.concat([table, pd.DataFrame(any_tenure)], ignore_index=True)
+    table["iso3"] = "ITA"
+    table["source"] = (
+        "Bank of Italy SHIW historical archive (fami godab, immp poss3 of the main residence, "
+        "panel households)"
+    )
+    return table
 
 
 # ---------------------------------------------------------------- inheritances

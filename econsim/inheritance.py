@@ -10,9 +10,18 @@ in the US. Both come from the same survey tables (the ECB HFCS, Spain's and Finl
 surveys, and the SCF in the HFCS layout), averaged over the waves; the US average is over
 the SCF waves of the receipts (2004-2022). The chances stay the US's: they follow the
 parents' deaths, much alike in rich countries.
+
+Homes from family, where a survey records how households came by their homes (Italy:
+the SHIW): a home received is the home itself, moved into (HomeTransfers); the
+inheritances drawn there stand for the rest, their chance less the home's. Elsewhere in
+Europe the HFCS counts the households owning a home they received: the SHIW's chances
+by age, scaled to that (home_transfers_for).
 """
 
 from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -132,3 +141,110 @@ def estate_scales(store, countries) -> dict[str, float]:
         )
         scales[iso3] = ratio / us_ratio if ratio == ratio and us_ratio > 0 else 1.0
     return scales
+
+
+class HomeTransfers:
+    """Homes from family, where a survey records them (home_transfers.csv; Italy: the
+    SHIW's panel households): the yearly chance a household comes to live in a home it
+    received (inherited or given), by its tenure (living rent-free in a home family
+    lends it, renting, owning) and age; the yearly chance a lent home is taken back; and
+    the share of young household heads living rent-free, by wave and age."""
+
+    TENURES = ("rent_free", "renter", "owner")
+
+    def __init__(self, table: pd.DataFrame):
+        self.table = table
+        rates = table[table["kind"] != "free_share"]
+        self.rates = {
+            (kind, tenure): (group["age_from"].to_numpy(), group["age_to"].to_numpy(),
+                             group["value"].to_numpy(float))
+            for (kind, tenure), group in rates.groupby(["kind", "tenure"])
+        }  # fmt: skip
+        self.free_shares = table[table["kind"] == "free_share"]
+
+    def rate(self, kind: str, tenure: str, age: int) -> float:
+        """The yearly chance (kind "received" or "free_ends") for this tenure and age (0
+        outside the ages measured)."""
+        bands = self.rates.get((kind, tenure))
+        if bands is None:
+            return 0.0
+        starts, ends, values = bands
+        within = np.flatnonzero((starts <= age) & (ends >= age))
+        return float(values[within[0]]) if len(within) else 0.0
+
+    def free_share(self, year: int, age: int) -> float:
+        """The share of household heads of this age living rent-free in the wave nearest
+        the year (0 outside the ages measured)."""
+        shares = self.free_shares[
+            (self.free_shares["age_from"] <= age) & (self.free_shares["age_to"] >= age)
+        ]
+        if shares.empty:
+            return 0.0
+        nearest = shares.iloc[(shares["year"] - year).abs().argmin()]["year"]
+        return float(shares[shares["year"] == nearest]["value"].iloc[0])
+
+    def drawn(
+        self, random: np.random.Generator, tenure: str, age0: int, n_years: int
+    ) -> tuple[Optional[int], Optional[int]]:
+        """The ages at which (if at all) a household of this tenure at the start receives a
+        home, and at which a lent home is taken back (it rents from then): each year's
+        chances for its tenure then and age (a renter's after the loan ends; tenure is
+        otherwise its tenure at the start)."""
+        received_age = ends_age = None
+        for t in range(1, n_years):
+            age = age0 + t
+            received = self.rate("received", tenure, age)
+            ends = self.rate("free_ends", tenure, age) if tenure == "rent_free" else 0.0
+            draw = random.random()
+            if draw < received:
+                received_age = age
+                break
+            if draw < received + ends:
+                ends_age, tenure = age, "renter"
+        return received_age, ends_age
+
+    def home_chance(self, tenure: str, age: int) -> float:
+        """The yearly chance of receiving a home, for one of this tenure and age."""
+        return self.rate("received", tenure, age)
+
+
+def inheritance_chance(table: pd.DataFrame, degree: int, age: int) -> float:
+    """The yearly chance of an inheritance or large gift at this age (SCF; 0 where the
+    table has no band for it)."""
+    rows = table[
+        (table["degree"] == degree) & (table["age_from"] <= age) & (table["age_to"] >= age)
+    ]
+    return float(rows["annual_chance"].iloc[0]) if len(rows) else 0.0
+
+
+def home_transfers_for(folder, iso3: str) -> Optional[HomeTransfers]:
+    """Homes from family for a country: Italy's as the SHIW measures them; elsewhere the
+    SHIW's yearly chance for all households at each age, and its share of young heads
+    living in a home family lends them, both scaled by how many households own a home
+    received in the country over Italy (params/home_transfers_country.csv) - a home lent
+    is handed over, or taken back, as often as in Italy; None where neither is known."""
+    from .params import PARAMS_FOLDER
+
+    path = Path(folder) / "home_transfers.csv"
+    if not path.exists():
+        return None
+    table = pd.read_csv(path)
+    italy = table[table["iso3"] == "ITA"]
+    if italy.empty:
+        return None
+    if iso3 == "ITA":
+        return HomeTransfers(italy)
+    levels = pd.read_csv(PARAMS_FOLDER / "home_transfers_country.csv", comment="#")
+    levels = levels.set_index("iso3")["share"]
+    if iso3 not in levels.index or "ITA" not in levels.index:
+        return None
+    scaled = ((italy["kind"] == "received") & (italy["tenure"] == "any")) | (
+        italy["kind"] == "free_share"
+    )
+    lent = (italy["tenure"] == "rent_free") & italy["kind"].isin(["received", "free_ends"])
+    rows = italy[scaled | lent].copy()
+    rows.loc[scaled, "value"] = (rows.loc[scaled, "value"] * levels[iso3] / levels["ITA"]).clip(
+        upper=1.0
+    )
+    rows["iso3"] = iso3
+    return HomeTransfers(rows)

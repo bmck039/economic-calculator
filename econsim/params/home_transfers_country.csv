@@ -1,0 +1,22 @@
+# Share of all households whose main residence was inherited or received as a gift, by country: the level of econsim.inheritance.HomeTransfers outside Italy (Italy's SHIW age profile, scaled to it). hfcs2010: Matha, Porpiglia & Ziegelmeyer (2014), ECB Working Paper 1690, Figure 7 (HFCS 2010, all households). hfcs2017_young: Cohen Raviv & Lewin-Epstein (2021), International Journal of Comparative Sociology 62(5), Table 1, "housing as a gift" among young adults (HFCS 2017), times 0.655 - the median ratio of the all-household share to it in the ten countries both report (AT BE DE ES GR IT LU NL PT SI). hnb2020: Kunovac (2020), Public Sector Economics 44(3): 34% of the 85% of households owning their main residence inherited it or received it as a gift (HFCS 2017). No published figure: CZE, LTU, LVA (and the US: the SCF does not ask).
+iso3,share,measure,source
+AUT,0.15,hfcs2010,Matha et al. 2014
+BEL,0.03,hfcs2010,Matha et al. 2014
+CYP,0.12,hfcs2010,Matha et al. 2014
+DEU,0.10,hfcs2010,Matha et al. 2014
+ESP,0.10,hfcs2010,Matha et al. 2014
+GRC,0.29,hfcs2010,Matha et al. 2014
+ITA,0.20,hfcs2010,Matha et al. 2014
+LUX,0.03,hfcs2010,Matha et al. 2014
+MLT,0.08,hfcs2010,Matha et al. 2014
+NLD,0.004,hfcs2010,Matha et al. 2014
+PRT,0.10,hfcs2010,Matha et al. 2014
+SVN,0.24,hfcs2010,Matha et al. 2014
+SVK,0.20,hfcs2010,Matha et al. 2014
+FIN,0.033,hfcs2017_young,Cohen Raviv & Lewin-Epstein 2021 (5% x 0.655)
+FRA,0.046,hfcs2017_young,Cohen Raviv & Lewin-Epstein 2021 (7% x 0.655)
+IRL,0.085,hfcs2017_young,Cohen Raviv & Lewin-Epstein 2021 (13% x 0.655)
+EST,0.131,hfcs2017_young,Cohen Raviv & Lewin-Epstein 2021 (20% x 0.655)
+HUN,0.098,hfcs2017_young,Cohen Raviv & Lewin-Epstein 2021 (15% x 0.655)
+POL,0.190,hfcs2017_young,Cohen Raviv & Lewin-Epstein 2021 (29% x 0.655)
+HRV,0.289,hnb2020,Kunovac 2020 (34% of owners x 85% owning)

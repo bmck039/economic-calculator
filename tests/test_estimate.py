@@ -14,6 +14,7 @@ def _fake_evaluate(best, calls):
             300 * (preferences["patience"] - best["patience"]) ** 2
             + (preferences["owning_value"] - best["owning_value"]) ** 2
             + (preferences["owning_value_children"] - best["owning_value_children"]) ** 2
+            + (preferences["independence_value"] - best.get("independence_value", 0.2)) ** 2
         )
         return {
             **preferences,
@@ -40,6 +41,7 @@ def test_search_finds_every_preference(monkeypatch, best_owning_value, best_chil
         "patience": 0.968,
         "owning_value": best_owning_value,
         "owning_value_children": best_children,
+        "independence_value": 0.23,
     }
     calls = []
     monkeypatch.setattr(estimate, "evaluate", _fake_evaluate(best, calls))
@@ -47,8 +49,9 @@ def test_search_finds_every_preference(monkeypatch, best_owning_value, best_chil
     assert found["owning_value"] == pytest.approx(best_owning_value, abs=0.03)
     assert found["owning_value_children"] == pytest.approx(best_children, abs=0.03)
     assert found["patience"] == pytest.approx(0.968, abs=0.003)
+    assert found["independence_value"] == pytest.approx(0.23, abs=0.01)
     assert len(calls) == len(set(calls)) == len(results)  # no set run twice
-    assert len(calls) <= 40  # the coarse grid, the first pass and the rounds near the best
+    assert len(calls) <= 50  # the coarse grid, the first pass and the rounds near the best
 
 
 def test_the_search_finds_the_better_of_two_valleys(monkeypatch):

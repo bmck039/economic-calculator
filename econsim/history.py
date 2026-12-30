@@ -140,7 +140,7 @@ class History:
             if not happened:
                 return list(getattr(outlook, name))
             now = happened[min(t, len(happened) - 1)]
-            return happened[: t + 1][:n] + [now] * max(n - t - 1, 0)
+            return _padded(happened[: t + 1][:n], now, n)
 
         inflation = trend(self.inflation, self.trailing_inflation)
         return replace(
@@ -163,10 +163,9 @@ class History:
             income_tax_factor=rates("income_tax_factor"),
             payroll_tax_factor=rates("payroll_tax_factor"),
             relative_price={
-                key: values[: t + 1]
-                + [values[min(t, len(values) - 1)]]
-                * max(len(outlook.relative_price[key]) - t - 1, 0)
+                key: _padded(values[: t + 1], values[min(t, len(values) - 1)], len(ahead))
                 for key, values in self.relative_price.items()
+                for ahead in (outlook.relative_price[key],)
             },
             trailing_inflation=inflation,
         )
@@ -329,3 +328,9 @@ def from_table(
         history.relative_price[k] = relative_by_year
         history.relative_price_level[k] = relative_to_data_year(relative)
     return history
+
+
+def _padded(kept: list, now: float, n_years: int) -> list:
+    """What happened until year t, then that year's value to n_years in all (the history
+    may end before year t: its last value)."""
+    return kept + [now] * max(n_years - len(kept), 0)

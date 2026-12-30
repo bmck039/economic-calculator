@@ -656,12 +656,121 @@ def test_forecast_renters_weigh_buying_again_when_they_move(monkeypatch):
         return original(self, t)
 
     monkeypatch.setattr(engine._Simulation, "_buying_weighed_again", weighing)
-    plan = Plan(
+    plan = Plan(  # a couple without a degree there plans no purchase at first
         "DEU",
-        (Earner(25, education="bachelor"), Earner(25, education="bachelor")),
+        (Earner(25, education="high_school"), Earner(25, education="high_school")),
         consumption="life_cycle",
         home_buying="when_it_pays",
         child_ages=(None, None),
     )
     simulate(plan, store.country("DEU"))
     assert weighed
+
+
+def test_a_partner_without_a_career_gets_the_us_spouses_pension():
+    """Social Security pays a married partner at least half the other's benefit
+    (assumptions.SPOUSE_PENSION_SHARE); where no such rule is listed, nothing."""
+    from econsim import engine
+
+    store = DataStore()
+    if store.earnings_profiles.empty:
+        pytest.skip("needs the built data")
+    one_earner = Plan(
+        "USA", (Earner(40), Earner(40, works=False)), horizon_age=75, marriage_age=40
+    )
+    with_rule = simulate(one_earner, store.country("USA"), store.us_params()).years
+    pension = with_rule.set_index("age1").loc[70, "pension_income"]
+    without = dict(engine.SPOUSE_PENSION_SHARE)
+    try:
+        engine.SPOUSE_PENSION_SHARE.clear()
+        alone = simulate(one_earner, store.country("USA"), store.us_params()).years
+    finally:
+        engine.SPOUSE_PENSION_SHARE.update(without)
+    assert pension == pytest.approx(1.5 * alone.set_index("age1").loc[70, "pension_income"])
+
+
+def test_living_with_parents_saves_the_rent_until_moving_out():
+    """A young adult at its parents' pays no rent; it moves out in the year its plan
+    expects to live best with - at once if a home of its own is worth a lot more than what
+    the rent would buy, never if it is worth nothing more - and then pays rent."""
+
+    def run(independence_value):
+        young = plan(
+            earners=(Earner(23), Earner(23, works=False)),
+            single=True,
+            horizon_age=35,
+            with_parents=True,
+            consumption="life_cycle",
+            independence_value=independence_value,
+        )
+        result = simulate(young, country(), None)
+        return result.years.set_index("age1"), result.events
+
+    eager, eager_events = run(0.6)
+    assert not eager.loc[23, "at_parents"] and eager.loc[23, "rent"] > 0
+    assert any(event["event"] == "Leaves home" for event in eager_events)
+    content, _ = run(0.0)
+    assert content["at_parents"].all() and "rent" not in content  # no rent paid
+
+
+def test_a_home_lent_or_handed_down_by_family():
+    """Lent a home by family, a household pays no rent until the loan ends (then it rents
+    and may buy); handed a home, it owns it outright from that year and pays no rent."""
+
+    def run(**options):
+        household = plan(
+            earners=(Earner(28), Earner(28)),
+            horizon_age=45,
+            consumption="life_cycle",
+            home_buying="when_it_pays",
+            own_home=False,
+            **options,
+        )
+        result = simulate(household, country(), None)
+        return result.years.set_index("age1"), [event["event"] for event in result.events]
+
+    renting, _ = run()
+    lent, _ = run(rent_free=True, rent_free_ends_age=33)
+    assert (lent.loc[:32, "rent"] == 0).all() and lent.loc[:32, "rent_free"].all()
+    assert lent.loc[33, "rent"] > 0 and not lent.loc[33, "rent_free"]
+    assert renting.loc[28, "rent"] > 0
+    handed, events = run(home_received_age=35)
+    assert "Home from family" in events
+    assert handed.loc[35:, "owned"].all() and (handed.loc[35:, "mortgage_balance"] == 0).all()
+    assert not handed.loc[34, "owned"] and handed.loc[34, "rent"] > 0
+
+
+def test_a_single_plans_for_the_partner_it_expects():
+    """A single who expects a partner (Plan.partner_expected) plans for one at the age
+    half its chance has come, and for the children it expects with them; it plans for
+    its own share of the couple, so its savings need no jump when the partner comes. One
+    expecting none plans as before."""
+    from econsim.engine import partner_age_expected
+
+    chances = ((30, 0.3), (35, 0.7), (40, 0.8))
+    assert partner_age_expected(chances, 25, 25) == 33  # half of the chance: 0.5 at 32.5
+    # at 36 it has seen 0.72 of the chance: half the rest (0.86) is beyond the 0.8 seen
+    assert partner_age_expected(chances, 25, 36) is None
+    assert partner_age_expected(((40, 0.3),), 25, 25) is None
+    assert partner_age_expected((), 25, 25) is None
+
+    def run(**options):
+        household = plan(
+            earners=(Earner(26), Earner(26, works=False)),
+            horizon_age=45,
+            single=True,
+            child_ages=(None, None),
+            consumption="life_cycle",
+            home_buying="when_it_pays",
+            own_home=False,
+            **options,
+        )
+        return simulate(household, country(), None).years.set_index("age1")
+
+    alone = run()
+    expecting = run(partner_expected=chances, children_expected=(2, 5))
+    assert (expecting["n_children"] == alone["n_children"]).all()  # none come
+    assert not expecting["married"].any()
+    assert not (expecting["liquid"] == alone["liquid"]).all()  # but it plans for them
+    unchanged = run(partner_expected=((40, 0.3),))
+    assert (unchanged["liquid"] == alone["liquid"]).all()

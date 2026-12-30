@@ -62,10 +62,22 @@ def test_compiled_steps_match_the_plain_ones():
         pytest.skip("numba is not installed")
     situation = outlook(unemployment_chance=np.where(np.arange(60) < 35, 0.08, 0.0))
     situation.borrow_limit[10] = -1.5  # a down payment saved by then
+    situation.survival = np.linspace(1.0, 0.8, 60)  # later years less likely lived to
     compiled = solve(situation, 0.97)
     income = np.maximum(situation.income, 1e-9 + 0.05 * np.max(situation.income))
     growth = np.append(income[1:] / income[:-1], 1.0)
-    plain = consumption._backward(situation, 0.97, growth, situation.committed / income)
+    discount = np.full(60, 0.97)
+    discount[:-1] = 0.97 * situation.survival[1:]
+    plain = consumption._backward(situation, discount, growth, situation.committed / income)
     for t in range(60):
         assert np.allclose(compiled.cash_points[t], plain.cash_points[t], rtol=1e-12)
         assert np.allclose(compiled.consumption_points[t], plain.consumption_points[t], rtol=1e-12)
+
+
+def test_a_year_it_may_not_live_to_weighs_less():
+    """With the chance of living to later years below one, the plan saves less."""
+    certain = outlook()
+    mortal = outlook()
+    mortal.survival = np.where(np.arange(60) > 40, 0.9, 1.0)
+    cash = 2.0
+    assert solve(mortal, 0.97).consumption(0, cash) > solve(certain, 0.97).consumption(0, cash)

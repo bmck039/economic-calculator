@@ -27,7 +27,11 @@ from .assumptions import (
     EXIT_DECISION_AGE,
     FPL_2025,
     HOME_DRIFT,
+    HOME_PURCHASE_YEARS_TRIED,
     HOUSING_ELASTICITY,
+    INDEPENDENCE_VALUE,
+    LAST_BIRTH_AGE,
+    LEAVING_YEARS_TRIED,
     MOVING_PCT,
     OECD_CAREER_START,
     OWNER_CHILD_FACTOR,
@@ -46,12 +50,12 @@ from .assumptions import (
     RENT_BURDEN_MAX,
     RENT_ELASTICITY,
     RENTER_MOVES,
-    RISK_AVERSION,
     SELLING_PCT,
     SELLING_PCT_BY_COUNTRY,
     SINGLE_HOME,
     SINGLE_PER_PERSON,
     SINGLE_SHARED,
+    SPOUSE_PENSION_SHARE,
     STARTER_HOME_STEPS,
     SUBSISTENCE_SHARE,
     SURVIVOR_PENSION_SHARE,
@@ -61,7 +65,7 @@ from .assumptions import (
 )
 from .career import RANK_PERSISTENCE
 from .cohort import from_relative, to_relative
-from .consumption import Outlook, solve
+from .consumption import Outlook, path_value, solve
 from .household import (
     childcare_need,
     cut_extras,
@@ -97,7 +101,7 @@ from .money import (
     zero_if_missing,
 )
 from .params import us_federal_rules
-from .partners import divorce_chance
+from .partners import death_chance, divorce_chance, divorce_factor
 from .tax import (
     USParams,
     household_income_tax,
@@ -184,6 +188,29 @@ class _Year:
         self.ages = ages
 
 
+def partner_age_expected(points: tuple, start_age: int, age: int) -> int | None:
+    """The age at which a single of this age expects a partner to move in: when half the
+    chance of one it has left has come, by the chances from its start age (points: age,
+    the chance one has moved in by then; Plan.partner_expected). None: it expects none."""
+    if not points:
+        return None
+    ages = np.array([start_age] + [point[0] for point in points], dtype=float)
+    chances = np.maximum.accumulate(np.array([0.0] + [point[1] for point in points], dtype=float))
+    reached = float(np.interp(age, ages, chances))
+    wanted = reached + 0.5 * (1 - reached)
+    if chances[-1] < wanted:
+        return None
+    first = int(np.argmax(chances >= wanted))
+    before = max(first - 1, 0)
+    span = chances[first] - chances[before]
+    at = (
+        ages[before] + (wanted - chances[before]) / span * (ages[first] - ages[before])
+        if span > 0
+        else ages[first]
+    )
+    return max(int(np.ceil(at)), age + 1)
+
+
 class _Simulation:
     """One household from the start age to the horizon. __init__ resolves the inputs and
     sets up everything fixed for the whole run (price paths, pay, the living budget,
@@ -210,6 +237,7 @@ class _Simulation:
         self.cost_index_wanted = not expecting
         self._taxes_worked_out: dict = {}  # what taxes depends on -> its result
         self.actual_price_level = None  # the outlook run: the real run's price levels
+        self.pay_seen_in = 0  # the outlook run: the year the household plans in
         inputs = self.inputs = resolve(plan, country_data)
         self.inflation = inputs["inflation"]["value"] / 100
         self.real_wage_growth = inputs["real_wage_growth"]["value"] / 100
@@ -289,6 +317,7 @@ class _Simulation:
             self._note_missing_history()
         self._setup_family()
         self._setup_housing()
+        self.rent_free = self.rent_free and not self.owned
         self._setup_balances()
         self.policy = None
         if not expecting and plan.consumption == "life_cycle":
@@ -312,6 +341,9 @@ class _Simulation:
         """What the household expects (a run under the outlook it could see at the start:
         econsim.history.History.expected), and its consumption plan for it."""
         self._expect(self._foreseen(self.plan))
+        if self.at_parents:
+            self._plan_leaving_home(0)
+            return
         if not self.owned and self.expected_bought_t is not None:
             self.planned_buy_t = self._best_purchase_year(
                 0, self.expected_bought_t, may_rent=self.plan.home_buying == "when_it_pays"
@@ -319,18 +351,83 @@ class _Simulation:
             self.expected_committed = (
                 self._committed_buying_at(self.planned_buy_t)
                 if self.planned_buy_t is not None
-                else self.expected_committed_renting
+                else self._renting_committed()
             )
         self._solve_consumption(0)
 
-    def _foreseen(self, plan: Plan) -> Plan:
-        """The plan as the household sees it before the unforeseen happens: no partner
-        leaving."""
-        return plan if self.partner_known else replace(plan, partner_leaves_age=None)
+    def _foreseen(self, plan: Plan, t: int = 0) -> Plan:
+        """The plan as the household sees it in year t before the unforeseen happens: no
+        partner leaving, and none moving in when it does - a single plans for the partner
+        and children it expects (Plan.partner_expected), or none."""
+        if not self.partner_known:
+            plan = replace(plan, partner_leaves_age=None)
+        if plan.with_parents:  # its costs on its own (at home: _at_home_until takes the
+            #                    rent off)
+            plan = replace(plan, with_parents=False)
+        if plan.rent_free:  # a renter's costs, as with its parents (_at_home_until takes
+            #                 the rent off while family lends it the home)
+            plan = replace(plan, rent_free=False)
+        waiting = self.joins_t is not None and not self.partner_joined
+        if plan.single or waiting:  # a single, as it sees itself until a partner moves
+            #   in: with the children it has, and the partner and children it expects
+            own_births = tuple(
+                birth_age
+                if birth_age is not None and (not waiting or birth_age < plan.partner_joins_age)
+                else None
+                for birth_age in plan.child_ages
+            )
+            expected_age = self._expected_partner_age(t)
+            if expected_age is None and waiting:
+                plan = replace(
+                    plan,
+                    single=True,
+                    partner_joins_age=None,
+                    marriage_age=None,
+                    child_ages=own_births,
+                )
+            elif expected_age is not None:
+                plan = replace(
+                    plan,
+                    earners=(plan.earners[0], replace(plan.earners[1], works=True)),
+                    single=False,
+                    partner_joins_age=expected_age,
+                    marriage_age=expected_age,
+                    child_ages=self._with_expected_children(own_births, expected_age),
+                )
+        return plan
+
+    def _expected_partner_age(self, t: int) -> int | None:
+        """The age at which a single expects a partner to move in, seen in year t: when
+        half the chance of one it has left has come (Plan.partner_expected); None: it
+        does not expect one."""
+        return partner_age_expected(
+            self.plan.partner_expected, self.earner1.age, self.earner1.age + t
+        )
+
+    def _with_expected_children(self, own_births: tuple, partner_age: int) -> tuple:
+        """The births a single expects: those it has, and the ones it expects with a
+        partner who moves in at partner_age (Plan.children_expected), up to two."""
+        births = [birth_age for birth_age in own_births if birth_age is not None]
+        for years_after in self.plan.children_expected:
+            birth_age = partner_age + years_after
+            if len(births) < 2 and birth_age <= LAST_BIRTH_AGE:
+                births.append(birth_age)
+        births = sorted(births)
+        return tuple(births) + (None,) * (2 - len(births))
 
     def _as_it_stands(self, plan: Plan) -> Plan:
         """The plan of the household as it now stands: one that owned from the start and
-        has sold is a renter with its home's equity in savings."""
+        has sold is a renter with its home's equity in savings; one family handed a home
+        owns it, mortgage-free, from the start."""
+        if self.owned and self.home_received:
+            return replace(
+                plan,
+                own_home=True,
+                home_value_now=self.received_value0,
+                mortgage_now=0.0,
+                with_parents=False,
+                rent_free=False,
+            )
         if self.owned or not self.owned_from_start:
             return plan
         return replace(
@@ -347,7 +444,8 @@ class _Simulation:
         size, work and risks, year by year): the expected run of this plan, under the
         outlook it could see in year seen_in."""
         expectation, rows = self._expected_run(plan, seen_in)
-        price_levels = np.array([row["price_factor"] for row in rows])
+        people = self._people_planned_for(expectation, len(rows))
+        price_levels = np.array([row["price_factor"] for row in rows]) * people
         self.expected_income = np.array([row["net_income"] for row in rows]) / price_levels
         self.expected_usual_income = (
             np.array([row["usual_net_income"] for row in rows]) / price_levels
@@ -373,6 +471,7 @@ class _Simulation:
         )
         self.expected_owner_housing = owner_housing
         self.expected_rent_if_renting = rent_if_renting
+        self.expected_lease_own = np.array([row["rent_if_renting"] for row in rows]) / price_levels
         self.expected_rent_same_home = rent_same_home
         self.expected_lease_same_home = (
             np.array([row["rent_same_home"] for row in rows]) / price_levels * settled
@@ -392,10 +491,24 @@ class _Simulation:
         )
         self.expected_bought_t = expectation.bought_t
         self._expect_up_front(expectation, rows, price_levels)
-        self.expected_size = np.array([row["household_size"] for row in rows])
+        self.expected_size = np.array([row["household_size"] for row in rows]) / people
         self.expected_working = np.array([row["gross"] > 0 for row in rows])
         self.expected_unemployment = np.array([row["unemployment_chance"] for row in rows])
         self.expected_kept = np.array([row["income_kept_unemployed"] for row in rows])
+
+    def _people_planned_for(self, expectation, n_years: int) -> np.ndarray:
+        """Whose share of the household the plan is for, year by year: a single expecting
+        a partner plans for itself, so from the year the partner is expected to move in
+        its part is half the couple's - income, costs, savings and size (two like
+        singles become one couple: _partner_joins) - and the plan needs no jump in
+        savings then; otherwise the whole household's."""
+        people = np.ones(n_years)
+        expecting_partner = (self.plan.single or self.joins_t is not None) and not (
+            self.partner_joined
+        )
+        if expecting_partner and expectation.joins_t is not None:
+            people[expectation.joins_t :] = 2.0
+        return people
 
     def _expected_run(self, plan: Plan, seen_in: int = 0):
         """A run of this plan under the outlook the household could see in year seen_in
@@ -429,9 +542,10 @@ class _Simulation:
         # pay given in each year's money (backtests) is, in the outlook, the same real pay
         # at the prices the household expected (not at the inflation that came)
         expectation.actual_price_level = self.price_level
+        expectation.pay_seen_in = seen_in
         return expectation, [expectation._year(t) for t in range(expectation.n_years)]
 
-    def _purchase_path_after_selling(self) -> bool:
+    def _purchase_path_after_selling(self, t: int) -> bool:
         """A household that owned from the start and sold has no expected purchase to plan
         from: what buying would cost comes from the outlook of the same household starting
         as a renter with its home's equity in savings (once; False if it would never
@@ -441,10 +555,12 @@ class _Simulation:
         if self.renter_outlook_tried:
             return False
         self.renter_outlook_tried = True
-        expectation, rows = self._expected_run(self._as_it_stands(self._foreseen(self.plan)))
+        expectation, rows = self._expected_run(self._as_it_stands(self._foreseen(self.plan, t)))
         if expectation.bought_t is None:
             return False
-        price_levels = np.array([row["price_factor"] for row in rows])
+        price_levels = np.array([row["price_factor"] for row in rows]) * (
+            self._people_planned_for(expectation, len(rows))
+        )
         self.expected_owner_housing = (
             np.array([row["owner_housing"] for row in rows]) / price_levels
         )
@@ -504,9 +620,47 @@ class _Simulation:
                 income_kept_unemployed=self.expected_kept[t:],
                 borrow_limit=borrow_limit,
                 real_return=self.expected_real_return(t),
+                survival=self._survival(t, len(working)),
             ),
             self._patience(),
         )
+
+    def _survival(self, t: int, n_years: int) -> np.ndarray:
+        """The chance the household is still there in each year from year t (index 0: 1),
+        given it was the year before: someone of it alive (life tables, for each adult's
+        education; earner 0 a man, earner 1 a woman, as partners.parting_drawn; a single
+        of either sex: the average of both)."""
+        alone = self.alone(t)
+        key = (t, n_years, alone)
+        known = self._survival_by_start.get(key)
+        if known is not None:
+            return known
+        iso3, year0 = self.country_data.iso3, self.start_year + t
+        earners = self.plan.earners
+        if self.plan.single or self._before_partner(t):
+            people = [(earners[0], ("male", "female"))]
+        elif alone:
+            left = 1 - self.gone
+            people = [(earners[left], ("male",) if left == 0 else ("female",))]
+        else:
+            people = [(earners[0], ("male",)), (earners[1], ("female",))]
+        nobody_alive = np.ones(n_years)
+        for earner, sexes in people:
+            alive = np.ones(n_years)
+            for k in range(1, n_years):
+                year, age = year0 + k - 1, earner.age + t + k - 1
+                dying = np.mean(
+                    [death_chance(iso3, sex, year, age, earner.education) for sex in sexes]
+                )
+                alive[k] = alive[k - 1] * (1 - dying)
+            nobody_alive *= 1 - alive
+        household = 1 - nobody_alive
+        survival = np.ones(n_years)
+        survival[1:] = np.divide(
+            household[1:], household[:-1], out=np.zeros(n_years - 1), where=household[:-1] > 0
+        )
+        self._survival_by_start[key] = survival
+        return survival
 
     def _patience(self) -> float:
         return self.plan.patience if self.plan.patience is not None else PATIENCE
@@ -601,6 +755,7 @@ class _Simulation:
             if 0 <= source < len(committed):
                 owning = owner_housing[source] * price_ratio
                 committed[later] = renting[later] - rent[later] + owning
+        committed = self._at_home_until(committed, rent, buy_t)
         # the reserve a buyer keeps back (_try_to_buy) is saved for too; it stays the
         # household's, to spend from the year after
         if 0 <= buy_t < len(committed):
@@ -609,6 +764,77 @@ class _Simulation:
             if buy_t + 1 < len(committed):
                 committed[buy_t + 1] -= reserve
         return committed
+
+    def _at_home_until(
+        self, committed: np.ndarray, rent: np.ndarray, buy_t: int | None = None
+    ) -> np.ndarray:
+        """These committed costs without the rent (and removals) of the years the plan
+        weighed living with its parents (to leave_t_tried) - or, living rent-free in a
+        home family lends it, of the years until it buys (buy_t; None: all)."""
+        free_until = (
+            (buy_t if buy_t is not None else len(committed))
+            if self.rent_free
+            else self.leave_t_tried
+        )
+        if free_until is None:
+            return committed
+        committed = committed.copy()
+        committed[:free_until] -= rent[:free_until]
+        return committed
+
+    def _renting_committed(self, same_home: bool = False) -> np.ndarray:
+        """The committed costs renting for good (or the home it would buy: same_home),
+        at its parents' until the year weighed."""
+        if same_home:
+            return self._at_home_until(
+                self.expected_committed_renting_same_home, self.expected_rent_same_home
+            )
+        return self._at_home_until(self.expected_committed_renting, self.expected_rent_if_renting)
+
+    def _independence_value(self) -> float:
+        """What a home of its own is worth beyond the money to someone living with its
+        parents: the share by which everything it spends at home is worth less than on
+        its own (assumptions.INDEPENDENCE_VALUE)."""
+        value = self.plan.independence_value
+        return value if value is not None else INDEPENDENCE_VALUE
+
+    def _plan_leaving_home(self, t: int) -> None:
+        """Living with its parents: the year it moves out (of the years from now in
+        LEAVING_YEARS_TRIED) and the home it then rents or buys - the plan it expects to
+        live best with: saving the rent at home, against a home of its own (worth
+        _independence_value beyond the money). It can buy straight from its parents'
+        home, or rent and buy later (or rent for good, where it may)."""
+        may_rent = self.plan.home_buying == "when_it_pays" or self.expected_bought_t is None
+        n_years = len(self.expected_working)
+        best_value, best_leave, best_buy = float("-inf"), t, None
+        for delay in LEAVING_YEARS_TRIED:
+            leave_t = t + delay
+            if leave_t >= n_years:
+                break
+            self.leave_t_tried = leave_t
+            if self.expected_bought_t is not None:
+                buy_t, value = self._best_purchase(t, leave_t, may_rent, HOME_PURCHASE_YEARS_TRIED)
+            else:
+                buy_t, value = None, self._plan_value(t, self._renting_committed(), None)
+            if value > best_value:
+                best_value, best_leave, best_buy = value, leave_t, buy_t
+        self.leave_t_tried = self.planned_leave_t = best_leave
+        self.planned_buy_t = best_buy
+        self.expected_committed = (
+            self._committed_buying_at(best_buy)
+            if best_buy is not None
+            else self._renting_committed()
+        )
+        self._solve_consumption(t)
+
+    def _leave_home(self, t: int) -> None:
+        """It moves out of its parents' home at the start of year t: a new lease, or the
+        home it buys this year."""
+        self.at_parents = False
+        self.leave_t_tried = self.planned_leave_t = t
+        self.rent_now = None
+        self.moving_now = True
+        self.events.append({"t": t, "age": self.earner1.age + t, "event": "Leaves home"})
 
     def _plan_value(self, t: int, committed: np.ndarray, buy_t: int | None) -> float:
         """How well the household expects to live from year t (its discounted wellbeing
@@ -652,22 +878,36 @@ class _Simulation:
                 self.expected_children_home[t:] > 0
             )
             worth[owned] = (value_now * self.expected_lease_same_home[t:])[owned]
-        patience, rho = self._patience(), RISK_AVERSION
+        # living with its parents, what it spends is worth less (_independence_value)
+        at_home = np.ones(len(income))
+        if self.plan.with_parents and self.leave_t_tried is not None:
+            at_home[: max(self.leave_t_tried - t, 0)] = 1 - self._independence_value()
+        alive = np.cumprod(self._survival(t, len(income)))  # a year it may not live to
+        #                                                     weighs less
         wealth = (self.cash + self.investments) / self.price_level[t]
-        value = 0.0
         needed = self._saved_before_buying(buy_t) if buy_t is not None else 0.0
-        for k in range(len(income)):
-            if t + k == buy_t and wealth < needed * (1 - 1e-6):  # not saved: cannot buy
-                return float("-inf")
-            cash_on_hand = (wealth + income[k] - committed[k]) / income[k]
-            consumption = max(policy.consumption(k, cash_on_hand), SUBSISTENCE_SHARE * size[k])
-            # owning's own worth adds to what is spent (the home drawn on is in the cash)
-            spent = consumption * income[k] + worth[k]
-            value += patience**k * size[k] * (spent / income[k] / size[k]) ** (1 - rho) / (1 - rho)
-            wealth = (cash_on_hand - consumption) * income[k] * gross_return
-        return value
+        # owning's own worth adds to what is spent (the home drawn on is in the cash)
+        return path_value(
+            policy,
+            income,
+            committed,
+            size,
+            worth,
+            at_home,
+            alive,
+            wealth,
+            needed,
+            buy_t - t if buy_t is not None else -1,
+            self._patience(),
+            gross_return,
+        )
 
     def _best_purchase_year(self, t: int, earliest: int, may_rent: bool) -> int | None:
+        return self._best_purchase(t, earliest, may_rent)[0]
+
+    def _best_purchase(
+        self, t: int, earliest: int, may_rent: bool, delays=PURCHASE_YEARS_TRIED
+    ) -> tuple[int | None, float]:
         """The year the plan buys the home: of the years from `earliest` on - and, if the
         household may stay renting, never - the one it expects to live best with: saving
         the down payment sooner, against renting longer (at any age: older buyers borrow on
@@ -675,34 +915,37 @@ class _Simulation:
         buys). None: it rents (or could pay for the home in none of those years)."""
         best = None
         best_value = (
-            self._plan_value(t, self.expected_committed_renting_same_home, None)
+            self._plan_value(t, self._renting_committed(same_home=True), None)
             if may_rent
             else float("-inf")
         )
-        for delay in PURCHASE_YEARS_TRIED:
+        for delay in delays:
             buy_t = max(earliest, t) + delay
             if buy_t >= len(self.expected_working):
                 break
             value = self._plan_value(t, self._committed_buying_at(buy_t, same_home=True), buy_t)
             if value > best_value:
                 best, best_value = buy_t, value
-        return best
+        return best, best_value
 
-    def _plan_later_purchase(self, t: int) -> None:
+    def _plan_later_purchase(self, t: int, earliest: int | None = None) -> None:
         """The planned home was not bought (or the home was sold): the plan weighs again
-        when to buy, from next year on (or renting, where it may)."""
-        if not self._purchase_path_after_selling():
+        when to buy, from next year on - or from `earliest` - (or renting, where it
+        may)."""
+        if not self._purchase_path_after_selling(t):
             self.planned_buy_t = None
-            self.expected_committed = self.expected_committed_renting
+            self.expected_committed = self._renting_committed()
             self._solve_consumption(t)
             return
         self.planned_buy_t = self._best_purchase_year(
-            t, t + 1, may_rent=self.plan.home_buying == "when_it_pays"
+            t,
+            t + 1 if earliest is None else earliest,
+            may_rent=self.plan.home_buying == "when_it_pays",
         )
         self.expected_committed = (
             self._committed_buying_at(self.planned_buy_t)
             if self.planned_buy_t is not None
-            else self.expected_committed_renting
+            else self._renting_committed()
         )
         self._solve_consumption(t)
 
@@ -713,17 +956,17 @@ class _Simulation:
         whether it buys this year."""
         if self.policy is None or t == 0:
             return False
-        self._expect(self._as_it_stands(self._foreseen(self.plan)), seen_in=t)
+        self._expect(self._as_it_stands(self._foreseen(self.plan, t)), seen_in=t)
         if self.expected_bought_t is None:  # even the outlook's run would not buy: it rents
             self.planned_buy_t = None
-            self.expected_committed = self.expected_committed_renting
+            self.expected_committed = self._renting_committed()
             self._solve_consumption(t)
             return False
         self.planned_buy_t = self._best_purchase_year(t, t, may_rent=True)
         self.expected_committed = (
             self._committed_buying_at(self.planned_buy_t)
             if self.planned_buy_t is not None
-            else self.expected_committed_renting
+            else self._renting_committed()
         )
         self._solve_consumption(t)
         return self.planned_buy_t == t
@@ -945,6 +1188,17 @@ class _Simulation:
             self.health_price_factor = relative_level("insurance_health", 1.0)
         if plan.single:
             self._norms_for_one_adult()
+        elif plan.partner_joins_age is not None:  # alone until a partner moves in: the
+            #                                       couple's norms kept for then
+            self._couple_norms = (
+                dict(self.budget0),
+                self.survey_income0,
+                self.survey_income_after_housing0,
+                self.rent0,
+                self.price0,
+                self.n_cars,
+            )
+            self._norms_for_one_adult()
         # current price trends: each cost's last-10-year trend vs prices in general
         # continues for the next 10 years (then it moves with prices / wages like the rest)
         self.price_trends = country_data.price_trends if plan.price_outlook == "trend" else {}
@@ -988,6 +1242,7 @@ class _Simulation:
             None if birth_age is None else birth_age - earner1.age for birth_age in plan.child_ages
         ]
         self._children_by_year: dict[int, int] = {}
+        self._survival_by_start: dict[tuple, np.ndarray] = {}
         self._most_children_by_year: dict[tuple[int, int], int] = {}
         self.marry_t = None if plan.marriage_age is None else plan.marriage_age - earner1.age
         self.married_from_start = (
@@ -1014,6 +1269,21 @@ class _Simulation:
             if plan.partner_leaves_age is None
             else max(plan.partner_leaves_age - earner1.age, 1)
         )
+        # a partner who moves in (Plan.partner_joins_age): alone until then, unforeseen
+        self.joins_t = (
+            None
+            if plan.single or plan.partner_joins_age is None
+            else max(plan.partner_joins_age - earner1.age, 1)
+        )
+        self.partner_joined = False
+        self.moving_now = False  # a move this year: a partner moving in, or leaving home
+        # living with its parents (Plan.with_parents): until the year the plan chose
+        self.at_parents = plan.with_parents
+        self.rent_free = plan.rent_free  # (an owner at the start is not: _setup_housing)
+        self.home_received = False
+        self.received_value0 = 0.0
+        self.planned_leave_t: int | None = None  # the year it plans to move out
+        self.leave_t_tried: int | None = None  # the plan weighed: at home until then
         self.gift_t, self.inheritance_t, self.university0, self.ltc0, self.ltc_from = life_events(
             plan, country_data, self.to_start_money, earner1.age, self.n_years
         )
@@ -1173,6 +1443,15 @@ class _Simulation:
             k = min(t, len(e.pay_path) - 1)
             if self.actual_price_level is not None:  # the plan's outlook: the same real pay
                 k = min(k, len(self.actual_price_level) - 1)
+                expected = e.expected_pay_path
+                if expected is not None and t > self.pay_seen_in:
+                    # beyond the year it plans in, the pay it has then, rising as it expects
+                    # (not the pay that came)
+                    seen = min(self.pay_seen_in, k)
+                    real_now = e.pay_path[seen] / self.actual_price_level[seen]
+                    later = min(t, len(expected) - 1)
+                    rise = expected[later] / expected[seen] if expected[seen] > 0 else 0.0
+                    return float(real_now * rise * self.price_level[t])
                 return float(e.pay_path[k] / self.actual_price_level[k] * self.price_level[t])
             return float(e.pay_path[k])
         if (
@@ -1263,15 +1542,26 @@ class _Simulation:
         return overall
 
     def alone(self, t: int) -> bool:
-        """One adult in year t: a single household, or a partner gone."""
+        """One adult in year t: a single household, a partner not yet moved in, or a
+        partner gone."""
+        if self._before_partner(t):
+            return True
         return self.alone_from is not None and t >= self.alone_from
 
+    def _before_partner(self, t: int) -> bool:
+        """Year t is before a partner moves in (Plan.partner_joins_age)."""
+        return self.joins_t is not None and t < self.joins_t
+
+    def _gone_in(self, t: int) -> int:
+        """The earner who is not in the household in year t (when one adult is)."""
+        return 1 if self._before_partner(t) else self.gone
+
     def gone_at(self, i: int, t: int) -> bool:
-        """Earner i is not (or no longer) in the household in year t."""
-        return i == self.gone and self.alone(t)
+        """Earner i is not (or not yet, or no longer) in the household in year t."""
+        return i == self._gone_in(t) and self.alone(t)
 
     def adult_ages(self, y: _Year) -> tuple[int, ...]:
-        return (y.ages[1 - self.gone],) if self.alone(y.t) else y.ages
+        return (y.ages[1 - self._gone_in(y.t)],) if self.alone(y.t) else y.ages
 
     def family_factor(self, table: dict, child_ages: list[int]) -> float:
         """Primary parent's typical work vs no children, by number of children and the
@@ -1461,8 +1751,25 @@ class _Simulation:
 
     def _year(self, t: int) -> dict:
         y = _Year(t, (self.earner1.age + t, self.earner2.age + t))
+        if t == self.joins_t:
+            self._partner_joins(t)
         if t == self.alone_from and not self.plan.single:
             self._partner_leaves(t)
+        if (
+            self.rent_free
+            and not self.expecting
+            and self.plan.rent_free_ends_age == self.earner1.age + t
+        ):
+            self._free_use_ends(t)
+        if self.at_parents:
+            if self.policy is None:  # no plan (the budget option): on its own
+                self._leave_home(t)
+            else:
+                if t > 0:  # weighed again each year, with what it can see now
+                    self._expect(self._as_it_stands(self._foreseen(self.plan, t)), seen_in=t)
+                    self._plan_leaving_home(t)
+                if self.planned_leave_t == t:
+                    self._leave_home(t)
         waiting = (
             self.policy is not None
             and self.planned_buy_t is not None
@@ -1644,8 +1951,16 @@ class _Simulation:
                             {"t": t, "age": age1, "event": f"Partner {i + 1} retires"}
                         )
                 pensions[i] = self.first_pension[i][0] * y.price_level / self.first_pension[i][1]
-        if self.alone(t) and not self.plan.single:  # a partner gone: no pension of theirs,
-            #                                         but a widow's or widower's
+        # a married partner's pension on the other's record (the US spouse's benefit),
+        # once both are of pension age
+        spouse_share = SPOUSE_PENSION_SHARE.get(self.country_data.iso3)
+        if spouse_share and y.married and min(y.ages) >= self.retirement_age:
+            pensions = [
+                max(pensions[0], spouse_share * pensions[1]),
+                max(pensions[1], spouse_share * pensions[0]),
+            ]
+        if self.alone(t) and not self.plan.single and not self._before_partner(t):
+            # a partner gone: no pension of theirs, but a widow's or widower's
             gone, survivor = self.gone, 1 - self.gone
             if self.plan.partner_leaves_by == "death":
                 pensions[survivor] = survivor_pension(
@@ -1819,10 +2134,11 @@ class _Simulation:
             family /= self.home_family0
         y.home_size = y.housing_scale * family
         y.rent = y.rent_market = 0.0
-        if not self.owned:
+        paying_rent = not self.owned and not self.at_parents and not self.rent_free
+        if paying_rent:
             y.rent = self._rent(y, relative_income)
-        # what renting would cost an owner instead (the plan's other path)
-        y.rent_if_renting = y.rent if not self.owned else self._market_rent(y, relative_income)
+        # what renting would cost an owner (or one at its parents', or lent a home) instead
+        y.rent_if_renting = y.rent if paying_rent else self._market_rent(y, relative_income)
         y.rent_same_home = self._rent_same_home(y)
         if self.survey_income_after_housing0 and plan.budget_elasticity:
             housing_now = self.previous_housing_cost if self.owned else y.rent
@@ -1989,7 +2305,9 @@ class _Simulation:
             y.t,
             y.price_level,
         )
-        if not self.owned:
+        if not self.expecting and self.plan.home_received_age == y.age1:
+            self._receive_home(y)
+        if not self.owned and not self.at_parents:
             if self.plan.home_buying == "when_it_pays":
                 # the expectation run buys once owning pays; the plan from the year it
                 # chose (if it chose to buy), and only while owning still pays then
@@ -2075,10 +2393,10 @@ class _Simulation:
             )
             if self.plan.owner_exits and not self.expecting and self._owner_exits(y):
                 self._sell_home(y)
-        else:
+        elif not self.at_parents:
             y.spending["rent"] = y.rent
             # removals, as often as renters of this age move (expected; the home's size)
-            if self.price0 > 0:
+            if self.price0 > 0 and not self.rent_free:
                 y.spending["moving"] = (
                     getattr(y, "renter_move_share", 0.0)
                     * MOVING_PCT
@@ -2149,7 +2467,11 @@ class _Simulation:
     def _moves_this_year(self, y: _Year) -> bool:
         """Whether a renter moves this year - when it weighs buying (a household rarely
         changes tenure without moving): its yearly chances of moving add up, and it moves
-        each time they pass a whole move (from Plan.renter_move_phase)."""
+        each time they pass a whole move (from Plan.renter_move_phase). Moving in with
+        a partner is a move too."""
+        if self.moving_now:
+            self.moving_now = False
+            return True
         self.moves_due += getattr(y, "renter_move_share", self._renter_move_chance(y.age1))
         if self.moves_due >= 1.0:
             self.moves_due -= 1.0
@@ -2165,7 +2487,10 @@ class _Simulation:
         if y.married:  # divorces, drawn on their own (Plan.partner_leaves_age), are among
             #           those exits: half of them (the other partner keeps the home)
             iso3, year = self.country_data.iso3, self.start_year + y.t
-            chance -= 0.5 * divorce_chance(iso3, year, y.age1)
+            education, birth = self.earner1.education, self.start_year - self.earner1.age
+            chance -= (
+                0.5 * divorce_chance(iso3, year, y.age1) * divorce_factor(iso3, education, birth)
+            )
         self.exits_due += min(max(chance, 0.0), 0.9)
         if self.exits_due >= 1.0:
             self.exits_due -= 1.0
@@ -2190,6 +2515,112 @@ class _Simulation:
         self.rent_now = None
         self.events.append({"t": t, "age": age, "event": "Home sold"})
         return equity
+
+    def _receive_home(self, y: _Year) -> None:
+        """Family hands the household a home at the start of the year (inherited or given;
+        unforeseen; backtests draw it): the home it would buy now, worth what that costs
+        (as received homes are: SHIW). It moves in, mortgage-free, leaving its parents' or
+        a lent or rented home - or, owning already, sells it and saves what that brings.
+        The plan is redone with what it can see now."""
+        t, age = y.t, y.age1
+        price = self.price0 * y.home_price_index * y.home_size
+        if price <= 0:
+            return
+        if self.owned:
+            self.investments += price * (1 - self._selling_share())
+            self.events.append({"t": t, "age": age, "event": "Home from family (sold)"})
+            return
+        if self.at_parents:
+            self._leave_home(t)
+        self.moving_now = False
+        self.rent_free = False
+        self.owned = self.home_received = True
+        self.bought_share = 1.0
+        self.swiss_style_mortgage = False
+        self.home_value = self.buy_price = price
+        self.mortgage_balance = self.original_loan = self.mortgage_payment = 0.0
+        self.mortgage_years_left = 0.0
+        self.mortgage_age = 0
+        self.bought_t = t
+        # its value at the start (the plan's run owns it from then): back along the
+        # home price index
+        self.received_value0 = price * (
+            self.price_level[0]
+            / self.price_level[t]
+            * self.real_home_price_index[0]
+            / self.real_home_price_index[t]
+        )
+        y.one_off["moving"] = MOVING_PCT / 100 * price
+        self.events.append({"t": t, "age": age, "event": "Home from family"})
+        if self.policy is not None:
+            self._expect(self._as_it_stands(self._foreseen(self.plan, t)), seen_in=t)
+            self._plan_after_change(t)
+
+    def _free_use_ends(self, t: int) -> None:
+        """Family takes back the home it lent, at the start of year t (unforeseen;
+        backtests draw it): the household takes a lease (and weighs buying this year) -
+        or, still at its parents', weighs leaving with the rent to pay."""
+        self.rent_free = False
+        if self.at_parents:
+            return
+        self.rent_now = None
+        self.moving_now = True
+        self.events.append({"t": t, "age": self.earner1.age + t, "event": "Lent home ends"})
+        if self.policy is not None:
+            self._expect(self._as_it_stands(self._foreseen(self.plan, t)), seen_in=t)
+            self._plan_later_purchase(t, earliest=t)
+
+    def _partner_joins(self, t: int) -> None:
+        """A partner moves in at the start of year t (unforeseen; backtests draw it): a
+        single of the same age and degree with what the household has (two like singles
+        become one couple), so savings, accounts and debts double - and an owner's equity
+        comes in as cash, the partner's own home sold. The couple's norms apply from now
+        on, a renting couple takes a new lease (a home for two), and the plan is redone
+        with what the household can see now."""
+        age = self.earner1.age + t
+        if self.at_parents:  # they move in together: it leaves its parents' home
+            self._leave_home(t)
+        self.cash *= 2
+        self.investments *= 2
+        self.retirement_account *= 2
+        self.student_loan_balance *= 2
+        self.student_loan0 *= 2
+        if self.owned:
+            equity = max(self.home_value - self.mortgage_balance, 0.0)
+            self.cash += equity * (1 - self._selling_share())
+        else:
+            self.rent_now = None  # a home for two
+        (
+            self.budget0,
+            self.survey_income0,
+            self.survey_income_after_housing0,
+            self.rent0,
+            self.price0,
+            self.n_cars,
+        ) = self._couple_norms
+        self.partner_joined = True
+        self.events.append({"t": t, "age": age, "event": "Partner moves in"})
+        if self.policy is None:
+            return
+        self._expect(self._as_it_stands(self._foreseen(self.plan, t)), seen_in=t)
+        if self.owned:
+            self._plan_after_change(t)
+        else:  # moving anyway: the couple weighs buying now
+            self.moving_now = True
+            self._plan_later_purchase(t, earliest=t)
+
+    def _plan_after_change(self, t: int) -> None:
+        """The consumption plan (and a renter's purchase) redone after the household
+        changed (_expect run anew)."""
+        if self.owned:
+            self.expected_committed = (
+                self._committed_buying_at(self.bought_t)
+                if self.bought_t is not None and self.expected_bought_t is not None
+                else self.expected_committed_bought
+            )
+            self._solve_consumption(t)
+        else:
+            self._plan_later_purchase(t)
 
     def _partner_leaves(self, t: int) -> None:
         """A partner dies or the couple divorces, at the start of year t (unforeseen). After
@@ -2235,16 +2666,8 @@ class _Simulation:
         self.events.append({"t": t, "age": age, "event": "Divorce" if divorce else "Partner dies"})
         if self.policy is None:
             return
-        self._expect(self._as_it_stands(self.plan))
-        if self.owned:
-            self.expected_committed = (
-                self._committed_buying_at(self.bought_t)
-                if self.bought_t is not None and self.expected_bought_t is not None
-                else self.expected_committed_bought
-            )
-            self._solve_consumption(t)
-        else:
-            self._plan_later_purchase(t)
+        self._expect(self._as_it_stands(self._foreseen(self.plan)))
+        self._plan_after_change(t)
 
     def _owner_move_chance(self, age: int) -> float:
         return min(
@@ -2329,7 +2752,9 @@ class _Simulation:
         )
         rent = self._rent_same_home(y)
         self.owning_over_renting = costs.total * price / rent if rent > 0 else float("inf")
-        return self.owning_over_renting < 1.0 + self._owning_value_now(t, y.age1)
+        # lent a home, it pays no rent: owning must be worth its whole cost
+        rent_saved = 0.0 if self.rent_free and not self.expecting else 1.0
+        return self.owning_over_renting < rent_saved + self._owning_value_now(t, y.age1)
 
     def _rent_same_home(self, y: _Year) -> float:
         """A new lease on the home the household would buy (the default rent's home scaled
@@ -2683,9 +3108,13 @@ class _Simulation:
         target = plan.emergency_fund_months * y.recurring / 12
         self.cash = self.grow_cash(self.cash)
         self.investments *= 1 + y.investment_return
-        # employer pension contributions: a retirement account (net worth, not liquid)
+        # employer pension contributions: a retirement account (net worth, not liquid), in
+        # the years its jobs have a workplace pension
+        covered = plan.workplace_pension
         y.match = (
             zero_if_missing(self.household_rules.get("employer_match_pct")) / 100 * sum(y.gross)
+            if covered is None or covered[min(y.t, len(covered) - 1)]
+            else 0.0
         )
         self.retirement_account = self.retirement_account * (1 + y.investment_return) + y.match
         y.released = 0.0
@@ -2730,6 +3159,8 @@ class _Simulation:
             "age1": y.age1,
             "age2": y.age2,
             "married": y.married,
+            "at_parents": self.at_parents,
+            "rent_free": self.rent_free,
             "n_children": y.n_children,
             "owned": owned,
             "price_factor": y.price_level,

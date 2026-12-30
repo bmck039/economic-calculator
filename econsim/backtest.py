@@ -20,7 +20,8 @@ Pay (variant "actual"): each household's later pay is its cohort's median in the
 waves (same birth years, degree, household type; log-linear between waves) times its own
 distance from that median - which fades as the persistent part of earnings does
 (econsim.career.RANK_PERSISTENCE) - and its own random luck: lasting and passing shocks and
-years out of work at the national unemployment rate of the time (econsim.assumptions; one
+years out of work at the national unemployment rate of the time, scaled by how often
+their education level is out of work (econsim.assumptions; one
 fixed seed per household). Variant "model": the model projects pay itself from the
 household's pay at the start, as the app does - a test of the earnings model as well.
 
@@ -41,14 +42,26 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from .assumptions import PERMANENT_SHOCK_DEVIATION, TRANSITORY_SHOCK_DEVIATION
+from .assumptions import (
+    LAST_BIRTH_AGE,
+    PERMANENT_SHOCK_DEVIATION,
+    TRANSITORY_SHOCK_DEVIATION,
+    UNION_TO_FIRST_BIRTH,
+)
 from .career import RANK_PERSISTENCE
 from .data import DataStore
-from .engine import simulate_columns
+from .engine import partner_age_expected, simulate_columns
 from .history import _relative_rates, from_table
-from .inheritance import down_payment_help_drawn, estate_scales, inheritances_drawn
+from .inheritance import (
+    down_payment_help_drawn,
+    estate_scales,
+    home_transfers_for,
+    inheritance_chance,
+    inheritances_drawn,
+)
 from .model import Earner, Plan
-from .partners import parting_drawn
+from .money import zero_if_missing
+from .partners import death_chance, divorce_chance, parting_drawn, warm_mortality_factors
 from .tax import local_rates
 
 AGES = (25, 60)  # heads' ages at the start
@@ -60,9 +73,12 @@ EDUCATION_OF_EDCL = {
 }
 DEGREE_GROUP_OF_EDCL = {1: "no_degree", 2: "no_degree", 3: "no_degree", 4: "degree"}
 TYPE_OF_MARRIED = {1: "couple", 2: "single"}
+ENTRANT = "entrant"  # a young adult at its parents' at the start (Backtest.entrants)
 SPLIT = 0.6  # a couple's wages: the head's share
-LAST_BIRTH_AGE = 45  # the head's age: no births drawn after (US 2023: 4.1% of births to
-#                     mothers 40 and older, CDC NCHS Data Brief, Births in the US 2023)
+WAGE_TREND_YEARS = 10  # the years of real wage growth households expect to go on, as
+#                        they expect the last 10 years' inflation (econsim.history)
+EXPECTED_PARTNER_TO_AGE = 60  # the oldest age a single looks to for a partner moving in
+AGES_SMOOTHED = 2  # a cross-section's shares by age: the mean of those within 2 years
 SECOND_CHILD_GAP = 3  # years between a first and a second child drawn: the median
 #                       interpregnancy interval, 24-29 months (CDC NCHS Data Brief 240,
 #                       2014), plus a pregnancy
@@ -101,11 +117,22 @@ def _by_earnings(wealth, wage, weights) -> tuple[float, float]:
 
 def us_households(store: DataStore) -> pd.DataFrame:
     """The SCF (and earlier Fed surveys) in the common layout: year, wgt, age, type,
-    edcl, kids, wages (gross), savings (liquid), retirement, home, mortgage, other
-    debt (student loans), wealth, owner."""
+    edcl, kids, wages (gross), savings (the rest, net of other debts), retirement, home,
+    mortgage, other debt (student loans), wealth, owner."""
     scf = pd.read_csv(store.folder / "scf_households.csv")
     if "married" not in scf:  # a build before singles were kept
         scf["married"] = 1
+
+    def column(name: str) -> pd.Series:
+        return scf.get(name, pd.Series(0.0, index=scf.index)).fillna(0)
+
+    # wealth the model can hold: net worth (financial assets, homes, other real estate,
+    # businesses, less every debt) without durables - vehicles net of their loans, and
+    # collectibles - which the model counts as spending
+    wealth = scf["networth"] - (column("vehic") - column("veh_inst")) - column("othnfin")
+    home_equity = scf["houses"].clip(lower=0) - scf["mrthel"].clip(lower=0)
+    retirement = scf["retqliq"].clip(lower=0)
+    student_loans = column("edn_inst").clip(lower=0)
     return pd.DataFrame(
         {
             "year": scf["year"].astype(int),
@@ -119,12 +146,14 @@ def us_households(store: DataStore) -> pd.DataFrame:
                 scf["wageinc"].clip(lower=0)
                 + scf.get("bussefarminc", pd.Series(0.0, index=scf.index)).fillna(0).clip(lower=0)
             ),
-            "savings": (scf["fin"] - scf["retqliq"]).clip(lower=0),
-            "retirement": scf["retqliq"].clip(lower=0),
+            # the rest of it (other property and businesses held as investments; net of
+            # the other debts, so it may be below zero)
+            "savings": wealth - home_equity - retirement + student_loans,
+            "retirement": retirement,
             "home": scf["houses"].clip(lower=0),
             "mortgage": scf["mrthel"].clip(lower=0),
-            "other_debt": scf["edn_inst"].fillna(0).clip(lower=0),
-            "wealth": scf["fin"] + scf["houses"] - scf["mrthel"] - scf["edn_inst"].fillna(0),
+            "other_debt": student_loans,
+            "wealth": wealth,
             "owner": scf["houses"] > 0,
         }
     )
@@ -210,7 +239,11 @@ def italy_households(store: DataStore) -> pd.DataFrame:
         gross[rows & couple] = to_gross(net[rows & couple] * SPLIT) + to_gross(
             net[rows & couple] * (1 - SPLIT)
         )
-    wealth = shiw["fin"] + shiw["houses"] - shiw["mrthel"] - shiw["otherdebt"]
+    # wealth the model can hold: net wealth (real estate, businesses, financial assets,
+    # less debts) without valuables, which the model counts as spending
+    valuables = shiw.get("valuables", pd.Series(0.0, index=shiw.index)).fillna(0)
+    wealth = shiw["networth"] - valuables
+    home_equity = shiw["houses"].clip(lower=0) - shiw["mrthel"].clip(lower=0)
     return pd.DataFrame(
         {
             "year": shiw["year"].astype(int),
@@ -220,18 +253,60 @@ def italy_households(store: DataStore) -> pd.DataFrame:
             "edcl": shiw["edcl"].astype(int),
             "kids": shiw["kids"].astype(int),
             "wages": gross,
-            "savings": shiw["fin"].clip(lower=0),
+            # the rest of it: other property and businesses, held as investments, net of
+            # other debts (so it may be below zero)
+            "savings": wealth - home_equity,
             "retirement": 0.0,
             "home": shiw["houses"].clip(lower=0),
             "mortgage": shiw["mrthel"].clip(lower=0),
             "other_debt": shiw["otherdebt"].clip(lower=0),
             "wealth": wealth,
             "owner": shiw["owner"].astype(bool),
+            "rent_free": shiw.get("rent_free", pd.Series(False, index=shiw.index)).astype(bool),
         }
     )
 
 
 HOUSEHOLDS = {"USA": us_households, "ITA": italy_households}
+
+
+def us_young_adults(store: DataStore) -> pd.DataFrame:
+    """The CPS young adults in the common layout (full-time students left out)."""
+    young = pd.read_csv(store.folder / "us_young_adults.csv")
+    young = young[~young["student"].astype(bool)]
+    return young[["year", "wgt", "age", "edcl", "at_parents", "wages"]].reset_index(drop=True)
+
+
+def italy_young_adults(store: DataStore) -> pd.DataFrame:
+    """The SHIW young adults in the common layout; net pay grossed up with the model's
+    Italian tax curve at that year's average wage (as italy_households)."""
+    young = pd.read_csv(store.folder / "shiw_young_adults.csv")
+    country_data = store.country("ITA")
+    history = pd.read_csv(store.folder / "eu_history.csv")
+    wages = history[(history["iso3"] == "ITA") & (history["series"] == "wage")].set_index("year")[
+        "value"
+    ]
+    base_year = int(str(country_data.average_wage.year or country_data.data_year)[:4])
+    if base_year not in wages.index:
+        base_year = int(wages.index.max())
+    gross = np.zeros(len(young))
+    net = young["wages_net"].to_numpy(float)
+    for year in young["year"].unique():
+        clipped = min(max(int(year), int(wages.index.min())), int(wages.index.max()))
+        to_gross = gross_from_net_table(
+            country_data.average_wage.value * wages[clipped] / wages[base_year],
+            country_data,
+            past_tax_factors(history, "ITA", int(year), country_data.data_year),
+        )
+        rows = (young["year"] == year).to_numpy()
+        gross[rows] = to_gross(net[rows])
+    return young.assign(wages=gross)[["year", "wgt", "age", "edcl", "at_parents", "wages"]]
+
+
+YOUNG_ADULTS = {"USA": us_young_adults, "ITA": italy_young_adults}
+ENTRANT_AGES = (AGES[0], 34)  # those living with their parents at the start who are
+#                               followed (until they head a household of their own)
+ENTRANT_SAMPLE = 150  # of them, per start wave
 
 
 # ---------------------------------------------------------------- pay
@@ -253,8 +328,11 @@ class CohortPay:
             for (wave, group, kind), rows in households.groupby(["year", groups, "type"])
         }
 
-    def points(self, group: str, kind: str, birth: int) -> dict[int, float]:
-        key = (group, kind, birth)
+    def points(
+        self, group: str, kind: str, birth: int, working_only: bool = False
+    ) -> dict[int, float]:
+        """The cohort's median wages by wages year; working_only: of those with wages."""
+        key = (group, kind, birth, working_only)
         if key not in self._points:
             points = {}
             for wave in self.waves:
@@ -263,16 +341,39 @@ class CohortPay:
                 )
                 for half_width in (2, 4):
                     inside = np.abs(births - birth) <= half_width
+                    if working_only:
+                        inside &= wages > 0
                     if inside.sum() >= MIN_COHORT:
                         points[int(wave) - 1] = _weighted_median(wages[inside], weights[inside])
                         break
             self._points[key] = points
         return self._points[key]
 
-    def path(self, group: str, kind: str, birth: int, first_year: int, n_years: int) -> np.ndarray:
+    def seen_rise(self, group: str, kind: str, birth: int, year: int, n_years: int) -> np.ndarray:
+        """The rise in pay a cohort could see coming in calendar year `year` (a wave's
+        wages year): the median wages then of each older cohort (born 1, 2, ... years
+        earlier), over its own; flat past the oldest with wages then (1: none known)."""
+        rise = np.ones(n_years)
+        own = self.points(group, kind, birth, working_only=True).get(year)
+        if not own:
+            return rise
+        for k in range(1, n_years):
+            older = self.points(group, kind, birth - k, working_only=True).get(year)
+            rise[k] = older / own if older is not None else rise[k - 1]
+        return rise
+
+    def path(
+        self,
+        group: str,
+        kind: str,
+        birth: int,
+        first_year: int,
+        n_years: int,
+        working_only: bool = False,
+    ) -> np.ndarray:
         """Median wages, calendar years first_year .. + n_years - 1 (flat beyond the
-        waves)."""
-        points = {year: value for year, value in self.points(group, kind, birth).items()}
+        waves); working_only: of those with wages."""
+        points = self.points(group, kind, birth, working_only)
         years = sorted(year for year, value in points.items() if value > 0)
         if not years:
             return np.zeros(n_years)
@@ -295,7 +396,87 @@ class CohortPay:
         return np.array(values)
 
 
+# ---------------------------------------------------------------- workplace pensions
+COVERAGE_BAND_STARTS = (25, 35, 45, 55)  # the head's 10-year age bands (younger: the first)
+
+
+class PensionCoverage:
+    """The share of households with a retirement account in each wave, by household type,
+    education level and 10-year age band of the head (the SCF's IRAs, 401(k)s and other
+    accounts: the model's retirement account is the workplace pension's), between waves
+    linear. Few households have one: in 2001, 46% of singles and 68% of couples aged
+    25-64; singles without a high-school diploma 10%, couples with a degree 83%."""
+
+    def __init__(self, households: pd.DataFrame):
+        band = np.clip(
+            np.searchsorted(COVERAGE_BAND_STARTS, households["age"], side="right") - 1, 0, None
+        )
+        has_account = (households["retirement"] > 0).astype(float)
+        self.waves = sorted(int(wave) for wave in households["year"].unique())
+        self._shares: dict = {}
+        for (wave, kind, level, band_index), rows in households.assign(
+            band=band, has_account=has_account
+        ).groupby(["year", "type", "edcl", "band"]):
+            if len(rows) >= MIN_COHORT:
+                self._shares[(int(wave), kind, int(level), int(band_index))] = float(
+                    np.average(rows["has_account"], weights=rows["wgt"])
+                )
+
+    def share(self, year: int, kind: str, level: int, age: int) -> float:
+        """The share in a calendar year (between waves linear; flat outside them)."""
+        band = max(int(np.searchsorted(COVERAGE_BAND_STARTS, age, side="right")) - 1, 0)
+        known = [
+            (wave, self._shares[(wave, kind, level, band)])
+            for wave in self.waves
+            if (wave, kind, level, band) in self._shares
+        ]
+        if not known:
+            return 0.0
+        waves, shares = zip(*known)
+        return float(np.interp(year, waves, shares))
+
+    def years_covered(
+        self,
+        random: np.random.Generator,
+        has_account: bool,
+        kind: str,
+        level: int,
+        age: int,
+        start_year: int,
+        n_years: int,
+    ) -> tuple:
+        """Whether the household's jobs have a workplace pension in each year: a lasting
+        rank among its peers (below the share then: covered), drawn to agree with
+        whether it had an account at the start."""
+        first = self.share(start_year, kind, level, age)
+        rank = random.uniform(0.0, first) if has_account else random.uniform(first, 1.0)
+        return tuple(
+            bool(rank < self.share(start_year + t, kind, level, age + t)) for t in range(n_years)
+        )
+
+
 # ---------------------------------------------------------------- children
+def new_couple_births(draw, peaks: tuple, kids: int, partner_age: int) -> list[int]:
+    """The head's ages at the births of a couple formed at partner_age with kids children
+    (up to two in all): a first child at the chance its couples come to have one (the
+    most of them with children at home, peaks[0]), UNION_TO_FIRST_BIRTH years after
+    moving in on average (spread evenly from the next year); a second SECOND_CHILD_GAP
+    years later at the share of their parents with two or more. A parent already: a
+    second at that share, as long after. draw: a uniform draw (0.5: the middle one); no
+    births past LAST_BIRTH_AGE."""
+    one_peak, two_peak = peaks
+    spread = 2 * UNION_TO_FIRST_BIRTH - 1
+    second_chance = two_peak / one_peak if one_peak > 0 else 0.0
+    chance = one_peak if kids == 0 else second_chance if kids == 1 else 0.0
+    births = []
+    position = draw()
+    if position < chance:
+        births.append(partner_age + 1 + int(position / chance * spread))
+        if kids == 0 and draw() < second_chance:
+            births.append(births[0] + SECOND_CHILD_GAP)
+    return [birth_age for birth_age in births if birth_age <= LAST_BIRTH_AGE]
+
+
 class CohortChildren:
     """The shares of a cohort's couples (same birth years, degree group) with children at
     home - one or more, two or more - in each wave: the births its couples had (net of
@@ -332,6 +513,66 @@ class CohortChildren:
                         break
             self._shares[key] = shares
         return self._shares[key]
+
+    def peaks_seen(self, group: str, wave: int, partner_age: int) -> Optional[tuple]:
+        """The most couples of its elders in a wave have children at home - one or more,
+        two or more - at the ages from partner_age to LAST_BIRTH_AGE (a cross-section:
+        what a single could see then)."""
+        nearby = [
+            self.shares(group, wave - other).get(wave)
+            for other in range(partner_age, LAST_BIRTH_AGE + AGES_SMOOTHED + 1)
+        ]
+        nearby = [share for share in nearby if share is not None]
+        if not nearby:
+            return None
+        smoothed = np.array(
+            [
+                np.mean(nearby[max(i - AGES_SMOOTHED, 0) : i + AGES_SMOOTHED + 1], axis=0)
+                for i in range(len(nearby))
+            ]
+        )
+        return float(smoothed[:, 0].max()), float(smoothed[:, 1].max())
+
+    def peaks_reached(self, group: str, wave: int, age: int, partner_age: int):
+        """The most of the cohort's own couples had children at home - one or more, two
+        or more - in the waves at which the head had reached partner_age (None: none)."""
+        shares = self.shares(group, wave - age)
+        later = [
+            shares[later_wave]
+            for later_wave in shares
+            if later_wave > wave and age + later_wave - wave >= partner_age
+        ]
+        if not later:
+            return None
+        return max(share[0] for share in later), max(share[1] for share in later)
+
+    def expected_births(self, group: str, wave: int, age: int, kids: int, partner_age: int):
+        """The head's ages at the births a single of this age expects with a partner who
+        moves in at partner_age: new_couple_births at the middle draw, by its elders'
+        couples in its wave."""
+        peaks = self.peaks_seen(group, wave, partner_age)
+        if peaks is None:
+            return []
+        return new_couple_births(lambda: 0.5, peaks, kids, partner_age)
+
+    def births_drawn_after_joining(
+        self,
+        random: np.random.Generator,
+        group: str,
+        wave: int,
+        age: int,
+        kids: int,
+        partner_age: int,
+    ) -> list[int]:
+        """The head's ages at the births of a single whose partner moves in at
+        partner_age: new_couple_births, at the peak shares its own cohort's couples
+        reached (its elders' in its wave, beyond the survey's last)."""
+        peaks = self.peaks_reached(group, wave, age, partner_age) or self.peaks_seen(
+            group, wave, partner_age
+        )
+        if peaks is None:
+            return []
+        return new_couple_births(random.random, peaks, kids, partner_age)
 
     def births_drawn(
         self,
@@ -390,6 +631,171 @@ class CohortChildren:
         return births
 
 
+class CohortCoupling:
+    """How a cohort's singles pair up: the share of its adults living as couples (two in
+    a couple, one alone; same birth years and degree group) in each wave. A single moves
+    in with a partner by each later wave at the chance that takes the cohort's singles
+    from where they were to where the survey found them, allowing for the couples that
+    parted on the way (deaths and divorces, econsim.partners) - log-linear chances
+    between waves, rising only."""
+
+    def __init__(self, households: pd.DataFrame, iso3: str):
+        self.iso3 = iso3
+        groups = households["edcl"].map(DEGREE_GROUP_OF_EDCL)
+        self._cells = {
+            (int(wave), group): (
+                (wave - rows["age"]).to_numpy(),
+                (rows["type"] == "couple").to_numpy(),
+                rows["wgt"].to_numpy(float),
+            )
+            for (wave, group), rows in households.groupby(["year", groups])
+        }
+        self._shares: dict = {}
+
+    def shares(self, group: str, birth: int) -> dict[int, float]:
+        """Wave -> the share of the cohort's adults living as couples."""
+        key = (group, birth)
+        if key not in self._shares:
+            shares = {}
+            for (wave, cell_group), (births, couple, weights) in self._cells.items():
+                if cell_group != group:
+                    continue
+                for half_width in (2, 4):
+                    inside = np.abs(births - birth) <= half_width
+                    if inside.sum() >= MIN_COHORT:
+                        adults = weights[inside] * np.where(couple[inside], 2.0, 1.0)
+                        shares[wave] = float(adults[couple[inside]].sum() / adults.sum())
+                        break
+            self._shares[key] = dict(sorted(shares.items()))
+        return self._shares[key]
+
+    def parted_by(self, year0: int, age0: int, n_years: int, education: str) -> float:
+        return parted_by(self.iso3, year0, age0, n_years, education)
+
+    def expected(self, group: str, wave: int, age: int, education: str) -> tuple:
+        """The chance a single of this cohort sees of a partner moving in by each later
+        age (age, chance): what it could see in its wave - its elders then, as many
+        years older (pairing_chances), up to EXPECTED_PARTNER_TO_AGE."""
+        key = ("expected", group, wave, age, education)
+        if key in self._shares:
+            return self._shares[key]
+
+        def coupled(at_age: int) -> Optional[float]:
+            nearby = [
+                self.shares(group, wave - other).get(wave)
+                for other in range(at_age - AGES_SMOOTHED, at_age + AGES_SMOOTHED + 1)
+            ]
+            nearby = [share for share in nearby if share is not None]
+            return float(np.mean(nearby)) if nearby else None
+
+        later = [
+            (later_age - age, coupled(later_age))
+            for later_age in range(age + 1, EXPECTED_PARTNER_TO_AGE + 1)
+        ]
+        spans, chances = pairing_chances(self.iso3, wave, age, education, coupled(age), later)
+        self._shares[key] = tuple(zip((age + span for span in spans[1:]), chances[1:]))
+        return self._shares[key]
+
+    def joins_drawn(
+        self,
+        random: np.random.Generator,
+        group: str,
+        wave: int,
+        age: int,
+        n_years: int,
+        education: str,
+    ) -> Optional[int]:
+        """The years from now until a single of this cohort moves in with a partner
+        (None: not within n_years, or no later wave to go by)."""
+        shares = self.shares(group, wave - age)
+        if wave not in shares:
+            return None
+        later = [(later - wave, shares[later]) for later in shares if later > wave]
+        spans, chances = pairing_chances(self.iso3, wave, age, education, shares[wave], later)
+        return join_drawn(random, spans, chances, n_years)
+
+
+def parted_by(iso3: str, year0: int, age0: int, n_years: int, education: str) -> float:
+    """The share of couples (both age0 in year0) parted within n_years: either partner's
+    death, or a divorce."""
+    together = 1.0
+    for t in range(1, n_years + 1):
+        year, age = year0 + t, age0 + t
+        together *= (
+            1
+            - death_chance(iso3, "male", year, age, education)
+            - death_chance(iso3, "female", year, age, education)
+            - divorce_chance(iso3, year, age)
+        )
+    return 1 - together
+
+
+def pairing_chances(
+    iso3: str, year0: int, age0: int, education: str, then: Optional[float], later: list
+) -> tuple[list, list]:
+    """The chance a single (age0 in year0) has moved in with a partner by each later span
+    (years, chance; from 0, 0): what takes the share of its cohort living as couples
+    from `then` to each later share (later: span, share or None), allowing for the
+    couples that parted on the way (deaths and divorces) - rising only."""
+    spans, chances, reached = [0], [0.0], 0.0
+    if then is None or then >= 1:
+        return spans, chances
+    for span, share in later:
+        if share is None:
+            continue
+        # singles then: those who stayed single, and those of the couples who parted
+        parted = parted_by(iso3, year0, age0, span, education)
+        paired = 1 - ((1 - share) - then * parted) / (1 - then)
+        reached = min(max(reached, paired), 1.0)
+        spans.append(span)
+        chances.append(reached)
+    return spans, chances
+
+
+def join_drawn(random: np.random.Generator, spans: list, chances: list, n_years: int):
+    """The years until a partner moves in, drawn by these chances (pairing_chances; None:
+    not within n_years)."""
+    if len(spans) < 2:
+        return None
+    draw = random.random()
+    if draw >= chances[-1]:
+        return None
+    joins = int(np.ceil(np.interp(draw, chances, spans)))
+    return joins if 1 <= joins < n_years else None
+
+
+# each education level's own unemployment in the labour-force surveys (CPS ASEC; Eurostat
+# LFS), relative to everyone's at the same age
+UNEMPLOYMENT_LEVEL_OF_EDCL = {
+    "USA": {1: "below_upper_secondary", 2: "upper_secondary", 3: "short_tertiary", 4: "degree"},
+    "ITA": {1: "below_upper_secondary", 2: "upper_secondary", 3: "upper_secondary", 4: "tertiary"},
+}
+OLDEST_AGE = 110
+
+
+def unemployment_relative(cohort: pd.DataFrame, iso3: str) -> dict[int, np.ndarray]:
+    """How often each education level (by EDCL) is out of work against everyone of its
+    age: by age (index), the median over the surveys' years of its unemployment rate over
+    everyone's (ages the surveys leave out take the nearest ones'). The ratios hold
+    steady across the years measured (US 2003-2026: no degree 1.2-1.4, degree 0.5-0.8)."""
+    levels = UNEMPLOYMENT_LEVEL_OF_EDCL.get(iso3, {})
+    rows = cohort[(cohort["iso3"] == iso3) & (cohort["measure"] == "unemp")]
+    if "household_type" in rows:
+        rows = rows[rows["household_type"] == "all"]
+    rates = rows.pivot_table(index=["year", "age"], columns="education", values="value")
+    ages = np.arange(OLDEST_AGE + 1)
+    out = {}
+    for edcl, level in levels.items():
+        if level not in rates or "all" not in rates:
+            continue
+        ratio = (rates[level] / rates["all"]).replace([np.inf, -np.inf], np.nan).dropna()
+        by_age = ratio.groupby(level="age").median()
+        if by_age.empty:
+            continue
+        out[edcl] = np.interp(ages, by_age.index.to_numpy(float), by_age.to_numpy(float))
+    return out
+
+
 def luck(
     random: np.random.Generator, unemployment_rates: np.ndarray, replacement: float
 ) -> np.ndarray:
@@ -423,6 +829,14 @@ class Backtest:
         self.last = int(max(self.waves))
         self.cohort_pay = CohortPay(self.households)
         self.cohort_children = CohortChildren(self.households)
+        self.cohort_coupling = CohortCoupling(self.households, iso3)
+        # young adults living with their parents (where a survey of them is there)
+        young = store.folder / f"{'us' if iso3 == 'USA' else 'shiw'}_young_adults.csv"
+        self.young = YOUNG_ADULTS[iso3](store) if iso3 in YOUNG_ADULTS and young.exists() else None
+        self.pension_coverage = PensionCoverage(self.households)
+        self.employer_pensions = bool(
+            zero_if_missing(self.country_data.household_rules.get("employer_match_pct"))
+        )
         table = (
             pd.read_csv(store.folder / "us_history.csv")
             if iso3 == "USA"
@@ -432,12 +846,15 @@ class Backtest:
             table = table[table["iso3"] == iso3]
         rates = table[table["series"] == "unemployment"].set_index("year")["value"]
         self.unemployment_by_year = (rates / 100).to_dict()
+        self.unemployment_relative = unemployment_relative(store.cohort, iso3)
         self.wage_index = table[table["series"] == "wage"].set_index("year")["value"]
         self.cpi_index = table[table["series"] == "cpi"].set_index("year")["value"]
         inheritances = store.folder / "inheritances.csv"
         self.inheritances = pd.read_csv(inheritances) if inheritances.exists() else None
         # what the parents' generation leaves, relative to the US's (econsim.inheritance)
         self.estate_scale = estate_scales(store, [iso3])[iso3] if iso3 != "USA" else 1.0
+        # homes from family, where measured
+        self.home_transfers = home_transfers_for(store.folder, iso3)
         self.replacement = (
             next(iter(self.country_data.nrr.values())).value / 100
             if self.country_data.nrr
@@ -458,7 +875,40 @@ class Backtest:
             )
         return households
 
-    def plan_for(self, household, wave: int, random: np.random.Generator, **plan_options):
+    def entrants(self, wave: int, seed: int) -> pd.DataFrame:
+        """Those living with their parents at the start (ENTRANT_AGES; a random
+        ENTRANT_SAMPLE of them, standing for all), in the households' layout: one adult,
+        no children, its own pay, nothing saved (none in the surveys) - followed once it
+        heads a household of its own."""
+        if self.young is None or wave not in set(self.young["year"]):
+            return pd.DataFrame()
+        young = self.young
+        people = young[
+            (young["year"] == wave)
+            & young["age"].between(*ENTRANT_AGES)
+            & young["at_parents"].astype(bool)
+        ]
+        if len(people) > ENTRANT_SAMPLE:
+            people = _standing_for(people.sample(ENTRANT_SAMPLE, random_state=seed), people)
+        return people.assign(
+            type="single",
+            kids=0,
+            savings=0.0,
+            retirement=0.0,
+            home=0.0,
+            mortgage=0.0,
+            other_debt=0.0,
+            owner=False,
+        )
+
+    def plan_for(
+        self,
+        household,
+        wave: int,
+        random: np.random.Generator,
+        with_parents: bool = False,
+        **plan_options,
+    ):
         age = int(household.age)
         group = DEGREE_GROUP_OF_EDCL[int(household.edcl)]
         kind = household.type
@@ -470,12 +920,19 @@ class Backtest:
         cohort = self.cohort_pay.path(group, kind, birth, start_year - 1, n_years + 1)
         cohort = cohort[1:] if len(cohort) > 1 else cohort
         wages0 = float(household.wages)
+        # the national rate of each year, times how often the household's education
+        # level is out of work at its age against everyone
+        relative = self.unemployment_relative.get(int(household.edcl))
         unemployment = np.array(
-            [self.unemployment_by_year.get(start_year + t, 0.05) for t in range(n_years)]
-        )
+            [
+                self.unemployment_by_year.get(start_year + t, 0.05)
+                * (relative[min(age + t, OLDEST_AGE)] if relative is not None else 1.0)
+                for t in range(n_years)
+            ]
+        ).clip(0.0, 1.0)
         earners_wanted = (SPLIT, 1 - SPLIT) if couple else (1.0, 0.0)
         if self.variant == "model" or not cohort.any():
-            pay_paths = [None, None]
+            pay_paths = expected_paths = [None, None]
         else:
             distance = np.log(wages0 / cohort[0]) if wages0 > 0 and cohort[0] > 0 else -np.inf
             path = (
@@ -486,12 +943,53 @@ class Backtest:
                 else np.zeros(n_years)
             )
             pay_paths = [tuple(path * share) for share in earners_wanted]
+            # what the household could see coming: its pay then, rising as the pay of its
+            # older peers then did (drifting to theirs as ranks do) and with the real wage
+            # growth of the decade before; not the pay, luck and wage trends that came
+            seen = self.cohort_pay.seen_rise(group, kind, birth, start_year - 1, n_years)
+            seen_distance = distance if np.isfinite(distance) else 0.0
+            expected = (
+                seen
+                * np.exp(seen_distance * (RANK_PERSISTENCE ** np.arange(n_years) - 1))
+                * self.wage_trend(start_year) ** np.arange(n_years)
+            )
+            expected_paths = [tuple(expected) for _ in earners_wanted]
         education = EDUCATION_OF_EDCL[int(household.edcl)]
+        # a single may move in with a partner (drawn apart from the other draws, so the
+        # couples' stay as they were)
+        partner_random = random.spawn(1)[0] if not couple else None
+        joins = (
+            self.cohort_coupling.joins_drawn(partner_random, group, wave, age, n_years, education)
+            if partner_random is not None and pay_paths[0] is not None
+            else None
+        )
+        family_expected = {}
+        if partner_random is not None and pay_paths[0] is not None:
+            # the partner: of the same age and degree, earning what the cohort's couples
+            # earn beyond its singles, at the household's place among them, with luck of
+            # its own; expecting the pay rise the household does - one that moves in, or
+            # the one a single expects (Plan.partner_expected)
+            partner_cohort = np.maximum(
+                self.cohort_pay.path(group, "couple", birth, start_year, n_years) - cohort, 0.0
+            )
+            partner_path = (
+                partner_cohort
+                * np.exp(seen_distance * RANK_PERSISTENCE ** np.arange(n_years))
+                * luck(partner_random, unemployment, self.replacement)
+            )
+            pay_paths[1] = tuple(partner_path)
+            expected_paths[1] = expected_paths[0]
+            family_expected = self.family_expected(
+                group, wave, age, education, int(min(household.kids, 2))
+            )
+        if joins is not None:
+            earners_wanted = (1.0, 1.0)
         earners = [
             Earner(
                 age,
                 education=education,
                 pay_path=pay_paths[i],
+                expected_pay_path=expected_paths[i],
                 pay_now=wages0 * share / 12 if self.variant == "model" and wages0 > 0 else None,
                 works=share > 0 and (wages0 > 0 or self.variant != "model"),
             )
@@ -519,13 +1017,53 @@ class Backtest:
         births = [age - min(max(age - 28 - 3 * i, 0), 17) for i in range(kids)]
         if couple:  # the children its cohort's couples went on to have
             births += self.cohort_children.births_drawn(random, group, wave, age, kids, n_years)
+        elif joins is not None:  # once a partner moves in, as new couples do
+            births += [
+                birth_age
+                for birth_age in self.cohort_children.births_drawn_after_joining(
+                    partner_random, group, wave, age, kids, age + joins
+                )
+                if birth_age - age < n_years
+            ]
         births = sorted(births)[:2] + [None] * (2 - min(len(births), 2))
         own = bool(household.owner) and float(household.home) > 0
         # family's help with a first home (owners have had their first)
         help_share = down_payment_help_drawn(random, self.estate_scale)
+        home_options, inheritances = self.homes_from_family(
+            household, random, own, with_parents, inheritances, start_year, n_years
+        )
+        # whose jobs pay into a workplace pension, and when (where those are voluntary)
+        workplace_pension = (
+            self.pension_coverage.years_covered(
+                random,
+                float(household.retirement) > 0,
+                kind,
+                int(household.edcl),
+                age,
+                start_year,
+                n_years,
+            )
+            if self.employer_pensions
+            else None
+        )
         actual = self.variant != "model"
         # a couple may part: a death or a divorce, unforeseen (earner 0 the man)
-        parting = parting_drawn(random, self.iso3, start_year, age, n_years) if couple else None
+        parting = (
+            parting_drawn(
+                random, self.iso3, start_year, age, n_years, EDUCATION_OF_EDCL[int(household.edcl)]
+            )
+            if couple
+            else parting_drawn(
+                partner_random,
+                self.iso3,
+                start_year + joins,
+                age + joins,
+                n_years - joins,
+                education,
+            )
+            if joins is not None
+            else None
+        )
         parting_options = (
             {
                 "partner_leaves_age": parting.age,
@@ -541,8 +1079,9 @@ class Backtest:
             (earners[0], earners[1]),
             start_year=start_year,
             horizon_age=age + n_years - 1,
-            marriage_age=age if couple else None,
-            single=not couple,
+            marriage_age=age if couple else None if joins is None else age + joins,
+            single=not couple and joins is None,
+            partner_joins_age=None if joins is None else age + joins,
             primary_parent=1 if couple else 0,
             child_ages=tuple(births),
             buy_house_age=age,
@@ -551,8 +1090,10 @@ class Backtest:
             mortgage_now=float(household.mortgage) if own else None,
             starting_savings=float(household.savings),
             starting_retirement=float(household.retirement),
+            workplace_pension=workplace_pension,
             student_loan=float(household.other_debt) if self.iso3 == "USA" else 0.0,
             student_loan_rate=6.8,
+            with_parents=with_parents,
             career_model=not actual,
             cohort_effects="off" if actual else "history",
             unemployment_risk=not actual,  # actual: the years out of work are drawn
@@ -560,6 +1101,8 @@ class Backtest:
             price_outlook="cpi",
             inheritances_received=inheritances,
             down_payment_help=0.0 if own else help_share,
+            **home_options,
+            **family_expected,
             # renters decide whether and when to buy, in a year they move (their wait for
             # the next move drawn); owners sell and rent as often as owners do
             **{
@@ -573,6 +1116,53 @@ class Backtest:
         )
         return plan, n_years
 
+    def family_expected(self, group: str, wave: int, age: int, education: str, kids: int) -> dict:
+        """The partner and children a single expects (Plan.partner_expected,
+        children_expected): as the singles and couples of its elders then fared
+        (CohortCoupling.expected, CohortChildren.expected_births)."""
+        chances = self.cohort_coupling.expected(group, wave, age, education)
+        partner_age = partner_age_expected(chances, age, age)
+        if partner_age is None:
+            return {"partner_expected": chances}
+        births = self.cohort_children.expected_births(group, wave, age, kids, partner_age)
+        return {
+            "partner_expected": chances,
+            "children_expected": tuple(birth_age - partner_age for birth_age in births),
+        }
+
+    def homes_from_family(
+        self, household, random, own, with_parents, inheritances, start_year, n_years
+    ) -> tuple[dict, tuple]:
+        """Where homes from family are measured (HomeTransfers): whether the household
+        lives rent-free in a home family lends it (as surveyed; a young adult at its
+        parents' has one to go to as often as the young heads of its age then do), and
+        when it receives a home or the lent one is taken back - and the inheritances
+        it draws, less those the home received stands for (each dropped with the home's
+        chance over theirs). Drawn apart from the other draws."""
+        if self.home_transfers is None:
+            return {}, inheritances
+        transfers, age = self.home_transfers, int(household.age)
+        home_random = random.spawn(1)[0]
+        lent = bool(getattr(household, "rent_free", False)) or (
+            with_parents and home_random.random() < transfers.free_share(start_year, age)
+        )
+        tenure = "owner" if own else "rent_free" if lent else "renter"
+        received_age, ends_age = transfers.drawn(home_random, tenure, age, n_years)
+        degree = int(DEGREE_GROUP_OF_EDCL[int(household.edcl)] == "degree")
+        kept = []
+        for age_then, amount in inheritances:
+            chance = inheritance_chance(self.inheritances, degree, age_then)
+            home = transfers.home_chance(tenure, age_then)
+            dropped = min(home / chance, 1.0) if chance > 0 else 1.0
+            if home_random.random() >= dropped:
+                kept.append((age_then, amount))
+        options = {
+            "rent_free": tenure == "rent_free",
+            "home_received_age": received_age,
+            "rent_free_ends_age": ends_age,
+        }
+        return options, tuple(kept)
+
     def average_wage(self, year: int) -> float:
         """The country's average annual wage in that year's money (the data year's,
         moved by the wage index)."""
@@ -580,6 +1170,12 @@ class Backtest:
         base = int(wages.index.max())
         year = min(max(year, int(wages.index.min())), base)
         return self.country_data.average_wage.value * wages[year] / wages[base]
+
+    def wage_trend(self, start_year: int) -> float:
+        """The yearly real growth of average wages households saw before a start year:
+        over the WAGE_TREND_YEARS before it (1 where unknown)."""
+        change = self.real_wage_change(start_year - WAGE_TREND_YEARS, WAGE_TREND_YEARS)
+        return change ** (1 / WAGE_TREND_YEARS)
 
     def real_wage_change(self, start_year: int, years_later: int) -> float:
         """Real average wages years_later after the start, relative to the start's."""
@@ -635,6 +1231,22 @@ class Backtest:
                             DEGREE_GROUP_OF_EDCL[int(household.edcl)],
                             household.type,
                             float(household.wgt),
+                            [int(later) for later in self.waves if later > wave],
+                        )
+                    )
+                # and those still at their parents' (drawn apart, so the households'
+                # draws stay as they were)
+                entrant_random = np.random.default_rng(int(wave) + 2)
+                for person in self.entrants(int(wave), seed=int(wave)).itertuples(index=False):
+                    plan, _ = self.plan_for(person, int(wave), entrant_random, with_parents=True)
+                    jobs.append(
+                        (
+                            plan,
+                            int(wave),
+                            int(person.age),
+                            DEGREE_GROUP_OF_EDCL[int(person.edcl)],
+                            ENTRANT,
+                            float(person.wgt),
                             [int(later) for later in self.waves if later > wave],
                         )
                     )
@@ -765,6 +1377,7 @@ def _prepared(store: DataStore, iso3: str, waves) -> dict:
             histories={},
         )
     prepared = _PREPARED[key]
+    warm_mortality_factors((iso3,))  # once here, not in every worker
     for wave in waves:
         if wave not in prepared["histories"]:
             prepared["histories"][wave] = from_table(
@@ -837,6 +1450,7 @@ def _standing_for(drawn: pd.DataFrame, whole: pd.DataFrame) -> pd.DataFrame:
 _COLUMNS_READ = (
     "year",
     "married",
+    "at_parents",
     "owned",
     "children_at_home",
     "gross",
@@ -846,6 +1460,18 @@ _COLUMNS_READ = (
     "mortgage_balance",
     "student_loan_balance",
 )
+
+
+def _households_now(plan: Plan, age: int) -> float:
+    """How many households one followed stands for at this age, for each it stood for at
+    the start: two like singles who move in together are one couple (a half each), and
+    a couple who divorce are two singles (the one followed stands for both)."""
+    joined = plan.partner_joins_age is not None and age >= plan.partner_joins_age
+    parted = plan.partner_leaves_age is not None and age >= plan.partner_leaves_age
+    together = 0.5 if joined else 1.0
+    if parted and plan.partner_leaves_by == "divorce":
+        return 2 * together
+    return together
 
 
 def _one(job, plan_options: dict | None = None) -> list[dict]:
@@ -874,15 +1500,19 @@ def _one(job, plan_options: dict | None = None) -> list[dict]:
         if survey_wave - 1 not in years.index:
             continue
         row = years.loc[survey_wave - 1]
+        if row["at_parents"]:  # not yet a household of its own
+            continue
         out.append(
             {
                 "wave": wave,
                 "year": survey_wave,
                 "age0": age0,
                 "group": group,
-                # the household's type then: a couple who parted lives alone
-                "type": "couple" if kind == "couple" and row["married"] else "single",
-                "wgt": weight,
+                # the household's type then: a couple who parted lives alone, a single
+                # whose partner moved in lives as a couple
+                "type": "couple" if row["married"] else "single",
+                "start_type": kind,
+                "wgt": weight * _households_now(plan, age0 + survey_wave - 1 - wave),
                 "owned": bool(row["owned"]),
                 "children": bool(row["children_at_home"] > 0),
                 "wage": row["gross"],

@@ -176,6 +176,11 @@ class Earner:
     #                                  today's mix for the age and degree (US: CPS)
     pay_path: Optional[tuple] = None  # gross pay per YEAR, nominal, from the start
     #                                  (backtests: what it actually was); overrides all
+    expected_pay_path: Optional[tuple] = None  # with pay_path: the pay the household
+    #                                  expects, per year from the start, in real terms (only
+    #                                  its rise matters); the plan's outlook follows it from
+    #                                  the pay it has when it plans. None: it foresees
+    #                                  pay_path
     pay_now: Optional[float] = None  # gross pay per month now (local); sets the place in
     #                                  the pay distribution, kept over the career
 
@@ -223,6 +228,17 @@ class Plan:
     partner_leaving: int = 1  # which earner leaves (0 or 1)
     partner_leaves_by: str = "death"  # "death" (survivor pension) or "divorce" (savings
     #                                  and debts split in two)
+    partner_joins_age: Optional[int] = None  # P1's age the year a partner moves in
+    #                                  (backtests draw it for singles): alone until then,
+    #                                  unforeseen - the plan is redone then, for the couple
+    partner_expected: tuple = ()  # a single's outlook of a partner moving in: (P1's
+    #                                  age, the chance one has by then), as the singles of
+    #                                  its age then fared (backtests). It plans for one at
+    #                                  the age it expects one given it is still single
+    #                                  (half the chance left); none: it plans to stay single
+    children_expected: tuple = ()  # and the children it expects with them: years after
+    #                                  the partner moves in (up to two; none past
+    #                                  assumptions.LAST_BIRTH_AGE)
     divorce_keeps_home: bool = False  # after a divorce, the one followed keeps the home
     #                                  (and its mortgage, buying out half the equity); else
     #                                  it is sold
@@ -287,6 +303,14 @@ class Plan:
     #                                  older) reach today's life expectancy at 65
     inheritances_received: tuple = ()  # (P1 age, amount in today's money) each, NOT
     #                                  expected in the spending plan (backtests draw them)
+    home_received_age: Optional[int] = None  # P1 age the year family hands it a home
+    #                                  (inherited or given: it moves in; an owner sells
+    #                                  it), NOT expected (backtests draw it)
+    rent_free: bool = False  # it lives rent-free in a home family lends it (from the
+    #                                  start, or from leaving its parents'), until it
+    #                                  buys, receives one, or the loan ends
+    rent_free_ends_age: Optional[int] = None  # P1 age the year family takes the lent
+    #                                  home back (it rents then), NOT expected
     university_share: float = 0.0  # % of each child's university costs the parents pay
     university_years: int = 4
     university_from: int = 18  # child age at the start
@@ -298,6 +322,9 @@ class Plan:
     ltc_cost: Optional[float] = None  # per year, today's money; None -> country default
     us_citizens: bool = True
     us_employer: bool = False  # True -> US FICA where no totalization agreement
+    workplace_pension: Optional[tuple] = None  # by year from the start: whether its jobs
+    #                                    pay into a workplace pension where those are
+    #                                    voluntary (employer_match_pct); None: every year
     starting_savings: Optional[float] = None  # bank + investments now (local); None ->
     #                                  what renting couples of P1's age and degree typically
     #                                  hold (US: SCF; elsewhere 0)
@@ -369,5 +396,11 @@ class Plan:
     down_payment_help: float = 0.0  # share of the first home's up-front costs (down
     #                                  payment, taxes, fees) family pays when it is bought
     single: bool = False  # one adult (earner 1); earner 2 is ignored
+    with_parents: bool = False  # a single living with its parents at the start: no
+    #                                  rent until it moves out, in the year its plan expects
+    #                                  to live best with (Plan.independence_value)
+    independence_value: Optional[float] = None  # what a home of its own is worth beyond
+    #                                  the money: the share by which spending at its
+    #                                  parents' is worth less; None -> estimated
     price_outlook: str = "trend"  # "trend": each cost's last-10-year price trend vs all
     #                                  prices continues 10 years; "flat": all with prices

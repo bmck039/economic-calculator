@@ -59,4 +59,13 @@ from __future__ import annotations
 #      (2002-2024) and Finland's wealth survey (1987-2023) in the HFCS layout.
 #  21: scf_households adds business and farm income (the self-employed's pay) and other
 #      transfers.
-DATA_VERSION = "21"
+#  22: scf_households adds vehicles, car loans and collectibles, and its 1962 and 1983
+#      surveys their full net worth (businesses, other real estate, other debts) and
+#      business income (1983's land contracts are no longer taken as debt);
+#      shiw_households adds valuables.
+#  23: young adults (CPS ASEC since 2003, SHIW since 1989): age, degree, own pay and
+#      whether they live with their parents (backtests of leaving home).
+#  24: homes from family in Italy (SHIW: how often a home is received or a rent-free one
+#      ends, by tenure and age; the share living rent-free), and shiw_households marks
+#      those living rent-free.
+DATA_VERSION = "24"

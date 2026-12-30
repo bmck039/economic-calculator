@@ -585,6 +585,8 @@ def start_wealth_value(country_data: CountryData, statistic: str, age: int, educ
 
 
 def owns_at_start(plan: Plan, country_data: CountryData) -> bool:
+    if plan.with_parents:  # at its parents': no home of its own yet
+        return False
     if plan.own_home is not None:
         return bool(plan.own_home)
     earner1 = plan.earners[0]

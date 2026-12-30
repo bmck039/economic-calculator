@@ -164,6 +164,7 @@ from econdata.sources.cohorts import (
     part_time_europe,
     scf_hfcs_tables,
     scf_households,
+    us_young_adults,
     vacancies_canada,
     vacancies_europe,
     vacancies_uk,
@@ -259,7 +260,13 @@ from econdata.sources.life import (
     retirement_oecd,
     university_cost_oecd,
 )
-from econdata.sources.past import macrohistory, scf_inheritances, shiw_households
+from econdata.sources.past import (
+    macrohistory,
+    scf_inheritances,
+    shiw_home_transfers,
+    shiw_households,
+    shiw_young_adults,
+)
 from econdata.sources.prices import price_levels_eurostat, price_levels_worldbank
 from econdata.sources.public_finance import public_finance_imf
 from econdata.sources.saving import household_assets_typical_ecb, saving_eurostat, saving_oecd
@@ -690,6 +697,9 @@ def derive_tables(
         ("part_time", lambda: derive_part_time(long, context)),
         ("scf_households", lambda: scf_households(fetcher)),
         ("shiw_households", lambda: shiw_households(fetcher)),
+        ("shiw_young_adults", lambda: shiw_young_adults(fetcher)),
+        ("home_transfers", lambda: shiw_home_transfers(fetcher)),
+        ("us_young_adults", lambda: us_young_adults(fetcher)),
     ]
     derived = {name: timed(name, function) for name, function in steps}
     derived["inheritances"] = timed(

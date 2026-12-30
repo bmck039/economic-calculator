@@ -252,7 +252,7 @@ official statistics ──► econdata/ ──► econ_data/*.csv ──► econ
 | Renting | You stay in your home, and its rent rises with the rent index less the tenure discount (US 1.5% a year). Each year, the share of renting couples your age who move (US: 35% under 25, 19% at 30-34, 10% after 45; scaled by each country's renters' moves) take a new lease. It costs what a couple with your income (US ^0.4; each country's own) and children (+7% / +16% or the country's ratio) pays now. If the rent passes 60% of net income and a cheaper place is found, you move. The rent shown is the expected one, so it rises smoothly rather than at one guessed moving date. |
 | Housing | Renters buy once the down payment, taxes and fees are saved (keeping 2 months' spending as a buffer; 6 with the typical budget) and the loan fits the country's limits; if the planned home is out of reach, a home 10-30% cheaper is tried. The plan is redone when the purchase is delayed. The mortgage follows the country's fixation and term. US and Danish owners refinance when new loans cost a point less. Owned homes follow the repeat-sales price index. |
 | Shortfalls | The life-cycle plan does not count on unsecured borrowing, so it spends less when savings run out. With the typical budget: if money runs short (savings used up), discretionary spending is cut first, by up to half. Then a little is borrowed (unsecured, up to a quarter of a year's income), then all living costs are cut, by up to 30%. With "Cut optional spending before using savings", the cuts start as soon as a working year's income falls short of the regular bills. Retired owners borrow against the home, and the state's minimum income for older people covers the rest. |
-| Balances | The emergency fund (6 months) is kept in cash. Savings above it are split between deposits and investments as typical households (the bottom 70% by wealth) hold theirs, moving toward the whole household sector's mix as savings grow (halfway at a year's income). Employer pension contributions build a retirement account. |
+| Balances | The emergency fund (6 months) is kept in cash. Savings above it are split between deposits and investments as typical households (the bottom 70% by wealth) hold theirs, moving toward the whole household sector's mix as savings grow (halfway at a year's income). Employer pension contributions build a retirement account (backtests: in the years its jobs have a workplace pension, as often as the SCF finds). |
 | Retirement | From the retirement age for today's young workers, less how much earlier people actually stop working today than the official age (OECD effective exit age), each partner gets a pension: career-average pay relative to the average wage × the OECD net replacement rate, × the share of a full career worked (from the usual age of starting work by degree), indexed to prices. Savings are drawn down over the years left, until the projected lifespan (the longer-living partner's). |
 
 The behaviour (patience, risk aversion, the income risks the plan expects, the typical
@@ -553,7 +553,17 @@ accounts, home, mortgage and debts. It then lives through its country's history:
 It plans its spending only with what it could see at the time: the trends of the
 previous ten years and that year's rates. Its pay follows its own generation's median in
 later waves, plus its own distance from that median, its own lasting and passing luck,
-and years out of work at the national rate. It may receive an inheritance or a large gift
+and years out of work. Those years come at the national rate times how often people of
+its education level and age are out of work against everyone (CPS; Europe: the
+Eurostat labour force survey). The plan does not foresee any of this. It expects its pay
+then to rise as the pay of its older peers in work did in that survey (drifting toward
+theirs as pay ranks do), with the real wage growth of the decade before; the luck that
+comes is met as it comes. Its jobs pay into a workplace pension (the US employer's
+contribution, 4.5% of pay, into a retirement account) only as often as households like
+it have one: the SCF's share with a retirement account, by year, household type,
+education and age (in 2001, 46% of singles and 68% of couples aged 25-64; singles
+without a high-school diploma 10%, couples with a degree 83%). A household with an
+account at the start has one then; who has one later follows the shares of the time. It may receive an inheritance or a large gift
 at the chance and size the 2022 SCF reports for its age and degree. A renter's family
 pays half of a first home's up-front costs with a chance of 22% (NAR 2025: 22% of
 first-time buyers used a gift or loan from relatives or friends; Engelhardt and Mayer
@@ -564,45 +574,108 @@ nothing can repay are written off (bankruptcy), not counted as income. It is the
 with the same birth years, degree and household type in every later wave: median wealth
 in years of the cohort's median wages, the spread, and the share owning their home.
 
-The model has three preferences, estimated once for every country (`python -m
-econsim.estimate`; 300 households per wave and type): **patience**, what owning a home is
-**worth beyond the money** (a share of the home's rent a year: security of tenure, a
-payment that does not follow rents, control of the home) and how much **more it is worth
-while children live at home** (no forced moves, the same school, room of their own).
+**Families form and part.**
+- **Young adults living with their parents start too.** They are aged 25-34, from the
+  CPS (US) and the SHIW (Italy), with their own pay and nothing saved. Each weighs every
+  year whether to move out: the rent it saves at home against a home of its own (the
+  value of independence, below). Once it heads a household, it counts in its cohort's
+  cells. `python -m econsim.leaving` checks the pace on its own, against the share of
+  each cohort still at home in every later survey.
+- **Singles pair up** as often as their cohort's singles did, wave to wave (same birth
+  years and degree), allowing for the couples that parted on the way. The partner has
+  the same age and degree and earns what the cohort's couples earn beyond its singles.
+  Savings and debts double: two like singles become one couple.
+- **Singles plan for the family they expect.** A single expects a partner at the age by
+  which half its remaining chance of one has come. That chance is read from what it
+  could see in its own survey year: how much more often its elders lived as couples
+  then. Until a partner comes, it plans for its own share of the couple (half the
+  couple's income, costs, savings and size), and for the children it expects with them.
+- **New couples have children** at the chance their cohort's couples come to have one
+  (the most of them with children at home), on average 4.5 years after moving in
+  (GGS-II, Compans, Trimarchi and Beaujouan 2026: 3.7-5.3 years), and a second at the
+  share of parents with two.
+- **Couples part** by a death (life tables by education) or a divorce: each year's
+  national divorce chance, scaled for the couple's education so the national rate is
+  kept. US: Martin 2006 and McErlean 2021, so couples with a degree born around 1982 part
+  at 0.46 times the average. Italy: Bastianelli et al. 2024, where graduates born around
+  1948 parted at 1.87 times the average and those born around 1977 at 0.85.
+- **Homes from family.** In Italy, the SHIW's repeat interviews give how often a
+  household comes to own a home it was handed (inherited or given). That chance depends
+  on whether it lives rent-free in a home family lends it, rents or owns, and on its
+  age. The same interviews give how often a lent home is taken back, and the survey how
+  many young heads live in one (17-27% of those aged 18-29). An owner handed a home
+  sells it; others move in, mortgage-free. Elsewhere in Europe, Italy's chances are
+  scaled by the country's share of households living in a home they inherited or were
+  given (ECB WP 1690, Mathä et al. 2014; Cohen Raviv and Lewin-Epstein 2021; Kunovac
+  2020 for Croatia). The shares run from 0.4% in the Netherlands to 29% in Greece and
+  Croatia. The US survey does not ask, so US inheritances stay cash.
+
+**Wealth** is what the model can hold: net worth (financial assets, homes, other real
+estate and businesses, less all debts) less durables, which the model counts as
+spending: in the US, vehicles net of their loans and collectibles; in Italy, valuables.
+The 1962 survey is read in full (businesses, other property, loans and debts by their
+codebook items), and the 1983 survey's net worth is its own (B3323; its land contracts
+were once wrongly subtracted as a debt).
+
+**Survival.** A household plans as if it may not be there in a later year. Each year
+counts by the chance that someone in it is still alive (Hubbard, Skinner and Zeldes
+1995; Gourinchas and Parker 2002). The life tables are scaled by education. Each
+education group's yearly chance of dying is the table's times a factor, solved so the
+table gives the life expectancy published for that group:
+- the US: Case and Deaton 2023, at 25, for 1992 and 2019;
+- Europe: Eurostat, at 25, by education level, against the country's total.
+
+In the US a man with a degree died at 0.65 times the table's rate in 1992 and 0.42 in
+2019; men without one at about 1.08. Partings by death in the backtests use the same
+factors.
+
+The model has four preferences, estimated once for every country (`python -m
+econsim.estimate`; 300 households per wave and type):
+- **patience**;
+- what owning a home is **worth beyond the money** (a share of the home's rent a year:
+  security of tenure, a payment that does not follow rents, control of the home);
+- how much **more it is worth while children live at home** (no forced moves, the same
+  school, room of their own);
+- the **value of independence**: how much less what a young adult spends is worth while
+  it lives with its parents (privacy, a life of its own).
+
 Three sources count equally: the US and Italian household backtests and the euro-area
 tables (below). The loss adds, for each, the absolute errors of median wealth and of the
-share owning, and in the household backtests how much more households with children own
-than those without in the same cells (surveys: US +10.7 points, Italy +4.3), each
-divided by how much the survey cells themselves differ.
+share owning. In the household backtests it also adds how much more households with
+children own than those without in the same cells (surveys: US +10.6 points, Italy
++5.3), and the share of each cohort's young adults still at their parents'. Each error
+is divided by how much the survey cells themselves differ.
 
-The search starts at the best point of a coarse grid of the two values of owning, then
-goes along one preference at a time. The two stand in for each other: started from zero
-and moved one at a time, it once stopped where the general value did all the work (loss
-1.57), far from the better fit below.
+The search starts from a coarse grid of the two values of owning, then goes along one
+preference at a time, three more times with half the steps (60 full backtests).
 
-| Patience | Worth beyond the money | More with children | Loss | Wealth bias (US / Italy / tables) | Ownership bias (US / Italy / tables) | Children's ownership gap (US / Italy) |
-|---|---|---|---|---|---|---|
-| 0.972 | 0 | 1.18 | 1.287 | +1.00 / −0.26 / +0.04 | −5.3 / −4.2 / −5.0 pts | +11.1 / +4.3 |
-| **0.976** | **0** | **1.18** | **1.278** | **+1.22 / −0.10 / +0.10** | **−4.9 / −4.0 / −4.8 pts** | **+10.9 / +4.2** |
-| 0.982 | 0 | 1.18 | 1.292 | +1.51 / +0.12 / +0.20 | −4.5 / −3.9 / −4.5 pts | +10.4 / +4.0 |
-| 0.976 | 0.09 | 1.18 | 1.323 | +1.26 / −0.09 / +0.10 | −3.6 / −3.9 / −4.7 pts | +8.8 / +3.9 |
-| 0.97 | 1.5 | 0 | 1.602 | +1.10 / −0.28 / +0.05 | −0.1 / −3.6 / −4.7 pts | +0.7 / +2.2 |
-| 0.97 | 0 | 0 | 1.811 | +0.65 / −0.35 / −0.16 | −11.6 / −5.7 / −9.5 pts | +2.6 / +1.9 |
+| Patience | Worth beyond the money | More with children | Independence | Loss | Wealth bias (US / Italy / tables) | Ownership bias (US / Italy / tables) | Children's ownership gap (US / Italy) | At their parents' (US / Italy) |
+|---|---|---|---|---|---|---|---|---|
+| **0.9694** | **0.07** | **6.32** | **0.113** | **1.509** | **+0.80 / −0.40 / +0.11** | **−2.4 / −3.6 / −1.7 pts** | **+10.4 / +5.2** | **−0.4 / +5.4 pts** |
+| 0.9669 | 0.07 | 6.32 | 0.113 | 1.534 | +0.69 / −0.47 / +0.08 | −2.6 / −3.7 / −1.9 pts | +10.6 / +5.8 | −0.3 / +6.0 pts |
+| 0.9707 | 0.07 | 6.32 | 0.113 | 1.515 | +0.86 / −0.36 / +0.12 | −2.4 / −3.5 / −1.5 pts | +10.3 / +5.0 | −0.4 / +5.3 pts |
+| 0.9682 | 0.023 | 6.32 | 0.113 | 1.573 | +0.73 / −0.44 / +0.10 | −3.0 / −3.9 / −1.8 pts | +11.5 / +6.1 | −0.3 / +5.9 pts |
+| 0.9682 | 0.117 | 6.32 | 0.113 | 1.552 | +0.75 / −0.43 / +0.09 | −2.3 / −3.3 / −1.6 pts | +9.9 / +4.4 | −0.4 / +5.7 pts |
+| 0.9682 | 0.07 | 7.5 | 0.05 | 1.537 | +0.75 / −0.38 / +0.10 | −2.4 / −3.4 / −1.8 pts | +10.7 / +5.5 | −0.2 / +8.7 pts |
+| 0.9682 | 0.07 | 7.5 | 0.2 | 1.675 | +0.75 / −0.58 / +0.06 | −2.4 / −5.2 / −1.5 pts | +10.3 / +8.9 | −1.8 / −3.6 pts |
+| 0.968 | 0.75 | 6 | 0.2 | 2.007 | +0.86 / −0.56 / +0.05 | +1.0 / −2.3 / −0.6 pts | +0.6 / +2.6 | −5.4 / −4.4 pts |
 
-Wealth is in years of the cohort's median wages; the surveys' children's gaps are US
-+10.7 and Italy +4.3 points. What the search found:
+Wealth is in years of the cohort's median wages. What the search found:
 
-- **Owning is worth more to families, nothing more to others.** A general value raises
-  ownership, but not families' more than others': at 1.5 of the rent a year US
-  ownership is right, yet families own 0.7 points more than others, against 10.7 in the
-  survey. The part for children (1.18 of a year's rent while they live at home) gets
-  both gaps right, and the general value comes out at zero.
-- **Ownership is still about 5 points short** in every source. Renters with children do
-  not lack reasons to buy; many lack the money, and the backtests give help with the
-  down payment only at its measured chance (22%).
-- **Patience is 0.976.** The loss is flat from 0.974 to 0.979. Italy and the euro-area
-  tables are right there, and the US saves too much wherever they are (Known
-  limitations).
+- **Owning is worth a little to everyone and much more to families.** A general value
+  of 0.07 of a year's rent closes part of the ownership gap. At 0.75, US ownership comes
+  out right, yet families own 0.6 points more than others, against 10.6 in the survey.
+  The part for children gets both gaps right. The loss is nearly flat in it from about
+  4.5: past that, every family that can buy does, and the rest lack the money. So the
+  backtests fix a floor for it, not the value.
+- **Independence is worth about a tenth of what a young adult spends.** Higher values
+  bring Italy's young adults out of their parents' homes on time, but those who leave
+  early then save less: Italian ownership falls (−5.2 points at 0.2) and families' gap
+  grows. Italy's young adults stay home 5 points more than the census shows at the best
+  point; the US is right.
+- **Ownership is 2-4 points short** in every source, half the gap of v0.12.
+- **Patience is 0.969.** The US saves too much at any patience that suits Italy and the
+  euro-area tables (Known limitations).
 
 **Buying a home.** Renters decide for themselves whether and when to buy
 (`home_buying="when_it_pays"`; `econsim.tenure`). Owning, less what owning is worth to the
@@ -690,6 +763,18 @@ every country and wave, where the survey found households aged 30, 40 and 50:
   mortgages, bond and money-market rates, deposit rates, unemployment, and European stock
   returns in local currency). They earn what their cohort's households earned in the later
   waves.
+- **Young adults at home.** Where Eurostat finds young adults living with their parents
+  (ilc_lvps08), they start a few years before the cohort's first wave: at 27 for the
+  cohorts starting at 30, and at 32 for those starting at 40. Each is single, at the
+  cohort's five income levels, with nothing saved. It pairs up as its cohort's adults
+  did in the 2001, 2011 and 2021 censuses (the share living in a couple by age). It may
+  have a home family lends it, as often as Italy's young heads do, scaled by country
+  (above), and it decides for itself when to leave. Those still at home in the first
+  wave who have left by a later one join the cohort's households there. One who left
+  alone is a new household. One who left with a partner counts by the chance the
+  partner was at home too, over two, since joining a partner with a home of their own
+  makes no new household. Five years after 27, the model has 48% of them still at home;
+  Eurostat's cohorts have 43%.
 - **Comparison.** They are compared with the same birth years in each later wave, on net
   wealth without occupational pensions (as the HFCS measures it).
 
@@ -737,8 +822,8 @@ privatisation after 1990 or by inheritance than were bought. By country (mean er
 
 `python -m econsim.calibrate` prints each country's population saving rate against its
 national accounts: a check, not a fit (nothing is fitted per country).
-`python -m econsim.estimate` estimates the three preferences (patience and what owning is
-worth, more with children) on the backtests. With `--evaluations FILE` it writes each
+`python -m econsim.estimate` estimates the four preferences (patience, what owning is
+worth, more with children, and independence) on the backtests. With `--evaluations FILE` it writes each
 evaluation to the file as it goes, and a search stopped part way resumes where it was
 (the runs are deterministic; the file must come from the same code, data and sample).
 
@@ -784,6 +869,10 @@ rebuild.
 | `student_debt.csv` | Typical student debt by degree (US, UK, Canada) |
 | `us_states.csv` | Health-premium and car-insurance factors and state paid family leave (curated). The ACS columns (recent-mover rents, home values, property taxes, full-time earnings) and BEA price parities are refreshed from the Census and FRED APIs by the build; the CSV values are the fallback |
 | `us_state_tax.csv` | 2026 state income tax brackets, deductions and exemptions (Tax Foundation), local income tax, state payroll taxes |
+| `mortality_education.csv` | Death rates by education against the life table, solved to published life expectancy by education (US: Case and Deaton 2023; Europe: Eurostat): `tools/mortality_education.py` |
+| `divorce_education.csv` | Divorce by education against the married average, by birth cohort (US: Martin 2006, McErlean 2021; Italy: Bastianelli et al. 2024): `tools/divorce_education.py` |
+| `home_transfers_country.csv` | Share of households living in a home they inherited or were given, by country (ECB WP 1690; Cohen Raviv and Lewin-Epstein 2021; Kunovac 2020) |
+| `with_parents_eu.csv`, `couples_census_eu.csv` | Young adults living with their parents by age and year (Eurostat ilc_lvps08), and adults living in a couple by age in the 2001, 2011 and 2021 censuses (Eurostat census hub): `tools/with_parents.py` |
 
 ## Project layout
 
@@ -891,11 +980,15 @@ them.
 - **Generation gaps for Europe** rest on four SES waves in 10-year bands, and borrow from
   the US how long gaps last.
 - **Singles** are simulated (one adult, with or without children, one car, a smaller
-  home). In the backtests, couples may part (widowhood from the UN life tables, divorce
-  from each country's divorces per married couple), but singles never form couples.
-- **Home ownership** is about 5 points low in the US backtest and 4 in Italy, with the
-  value of owning estimated (above). What owning is worth to families comes out large
-  (1.18 times a year's rent, every year children live at home): it may also stand in for
+  home). In forecasts a single stays single. In the backtests, singles pair up and
+  couples part (above), but those who part do not pair up again.
+- **Homes from family** are measured in Italy only. Elsewhere in Europe the Italian
+  pattern by age is scaled by each country's share of homes inherited or given; Czechia,
+  Lithuania and Latvia publish no such share, and the US survey does not ask.
+- **Home ownership** is about 2.4 points low in the US backtest and 3.6 in Italy, with
+  the value of owning estimated (above). What owning is worth to families comes out
+  large (6.3 times a year's rent, every year children live at home, though the backtests
+  fix only a floor of about 4.5): it may also stand in for
   what the model leaves out, such as help from family beyond the down payment and
   homes inherited. One value serves every country, whatever its tenant protection. Owners sell and rent at the measured
   rates (FHFA, JCHS) and couples part, but no one moves in with family.
@@ -907,18 +1000,18 @@ them.
   and term (FHFA MIRS, 1963-2018) and Italy's 50% loan-to-value cap before 1995.
   Payment-to-income limits are today's (the US: FHA's 31% of gross for the mortgage
   payment, taxes and insurance, tighter than conventional loans' limit on all debts),
-  and other countries use today's rules, except
-  that schemes for young buyers apply from the year they began (Italy 2021, Spain 2023,
+  and other countries use today's rules. Most European caps on loans and payments date
+  from 2015-2019, so buyers earlier in the euro-area backtest meet limits they did not,
+  and fewer young households there buy than did. Only
+  schemes for young buyers apply from the year they began (Italy 2021, Spain 2023,
   Portugal 2024, Estonia 2000, Latvia 2015; Cyprus's start year is not known: every
   year).
-- **US wealth** comes out about 1.2 years of the cohort's median wages too high in its
-  backtest (Italy and the euro-area tables: within 0.1). Most of it came with v0.12: on
-  the same data and preferences v0.11 was +0.29. Counting the self-employed's business
-  income as pay adds 0.2, valuing a purchase with the home in the spending plan 0.1. The
-  survey's wealth (financial assets and homes, less mortgages and student loans) leaves
-  out businesses, other real estate and other debts, where some households keep their
-  savings: the same SCF read the HFCS way, with all of them, puts the bias at +0.33
-  (euro-area method, above). Counting them in the household backtest is the next step.
+- **US wealth** comes out about 0.8 years of the cohort's median wages too high in its
+  backtest, at any patience that suits Italy (−0.4) and the euro-area tables (+0.1).
+  Survey wealth now counts businesses, other real estate and other debts, as the model
+  holds wealth, and the plan allows for the chance of not being there to spend it; what
+  is left may be US households' spending on things the model does not see (health
+  costs in old age, help to grown children).
 - **Renting outside the US.** Every renting value is measured from published tables
   (OECD, Eurostat, national statistics) and checked on US microdata, not computed from
   each country's own microdata (available only to research institutions). The moves are
@@ -956,8 +1049,11 @@ them.
   moves toward the whole household sector's as savings grow. Interest on deposits is not
   taxed.
 - **The top of each generation's wealth distribution** is still too low. In the US, the
-  75th percentile is about a year's wages short, and nearly two for couples with degrees.
-  Inheritances, own businesses and returns above the market's are not modelled. Europe's
+  median of the best-paid third is about 2.9 years of wages short (2010 and 2016
+  starts), while the median of everyone is 0.8 too high: the model spreads wealth too
+  evenly across earners. Since v0.13 survey wealth counts businesses, other real estate
+  and other debts, which the best-paid hold most of, and own businesses and returns
+  above the market's are not modelled. Europe's
   backtest checks medians only, because the HFCS tables give no spread by age.
 - **Shocks.** In forecasts, divorce, disability and health shocks are not modelled; use
   the job-loss scenario for an income shock. Backtests draw divorces: savings and debts
@@ -967,8 +1063,9 @@ them.
   expected income, not an absolute minimum, so a household with almost no income plans
   to spend almost nothing beyond what the safety net pays.
 - **Euro-area couples' children.** The HFCS tables give household size, not children, so
-  the table backtest gives every couple children at 32 and 34. Under a large value of
-  owning for families, that raises ownership in the tables.
+  the table backtest gives every couple children at 32 and 34, and the couples its young
+  adults form two children after moving in. Under a large value of owning for families,
+  that raises ownership in the tables.
 - **Also not modelled:**
   - means-tested health subsidies (CH premium reductions, NL zorgtoeslag);
   - Hungarian Babaváró loans;

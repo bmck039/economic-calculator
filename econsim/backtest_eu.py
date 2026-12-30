@@ -13,10 +13,13 @@ starts a small synthetic population of couples where a survey found people of on
   * five income levels (deciles 1, 3, 5, 7, 9 of a lognormal with sigma 0.6) around the
     median household income of that age;
   * at each, owners and renters: the share owning rises with income (logit slope 1 per
-    log income) and averages the survey's share; owners hold the median home value and the
-    median debt (scaled by the share in debt), both rising with income^0.5; financial
-    assets follow income and tenure (the survey's owner / renter ratio);
-  * financial assets scaled so the population's median net wealth is the survey's;
+    log income) and averages the survey's share; owners hold the median home value, and
+    as many as the survey found in debt owe the median debt (the rest own outright),
+    both rising with income^0.5; financial assets follow income and tenure (the survey's
+    owner / renter ratio);
+  * the financial assets of the group the median household is in (owners where most own,
+    renters where most rent) scaled so the population's median net wealth is the
+    survey's - the others keep what the survey found;
   * renters decide for themselves whether and when to buy (econsim.tenure: once owning
     costs less than renting the same home and the plan expects to live better for it,
     and lenders and savings allow), in a year they move; where savings alone cannot
@@ -46,6 +49,7 @@ import argparse
 import itertools
 import warnings
 from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -53,14 +57,29 @@ import numpy as np
 import pandas as pd
 
 from .assumptions import DOWN_PAYMENT_HELP_CHANCE, DOWN_PAYMENT_HELP_SHARE
-from .backtest import _FORKING, _report_failed, gross_from_net_table, past_tax_factors
+from .backtest import (
+    _FORKING,
+    EXPECTED_PARTNER_TO_AGE,
+    _report_failed,
+    gross_from_net_table,
+    join_drawn,
+    new_couple_births,
+    pairing_chances,
+    past_tax_factors,
+)
 from .career import RANK_PERSISTENCE
 from .data import DataStore
-from .engine import simulate_columns
+from .engine import partner_age_expected, simulate_columns
 from .history import from_table
-from .inheritance import average_wage, estate_scales, inheritances_drawn
+from .inheritance import (
+    average_wage,
+    estate_scales,
+    home_transfers_for,
+    inheritance_chance,
+    inheritances_drawn,
+)
 from .model import Earner, Plan
-from .partners import parting_drawn
+from .partners import parting_drawn, warm_mortality_factors
 
 CENTRES = {
     "16-34": 29.0,
@@ -76,12 +95,22 @@ START_AGES = (30, 40, 50)
 # their waves
 NATIONAL_SURVEYS = ("eff_tables.csv", "finland_wealth_tables.csv")
 DECILE_NORMAL_SCORES = np.array([-1.2816, -0.5244, 0.0, 0.5244, 1.2816])  # deciles 1, 3, 5, 7, 9
+LOWEST_DECILE_LEVEL = 0.6  # income levels below it: the first decile (0.46 of the median)
 SIGMA = 0.6  # spread of household income within an age
 GOLDEN_RATIO_FRACTION = 0.618034  # spreads the renters' move phases evenly over 0-1
 OWN_SLOPE = 1.0  # logit of owning per log income
 SPLIT = 0.6
 MIN_YEARS_BETWEEN_WAVES = 2  # years between waves to compare
 INHERITANCE_DRAWS = 10  # lives drawn per synthetic couple (most inherit nothing)
+# young adults living with their parents, followed from where Eurostat measured them
+# (econsim/params/with_parents_eu.csv) into the cohorts starting at 30 and 40: start age
+# of those at home -> (the band measured, years before the cohort's first wave)
+AT_HOME_STARTS = {30: (25, 27), 40: (30, 32)}
+WITH_PARENTS = Path(__file__).resolve().parent / "params" / "with_parents_eu.csv"
+COUPLES = Path(__file__).resolve().parent / "params" / "couples_census_eu.csv"
+# the children of the couples they form: as the backtest's couples (Plan.child_ages: two),
+# from the year after moving in (backtest.new_couple_births)
+NEW_COUPLE_CHILDREN = (1.0, 1.0)
 
 
 def _weighted_median(x, weights) -> float:
@@ -222,19 +251,24 @@ def population(tables: Tables, wave0: int, age0: float) -> Optional[pd.DataFrame
         lower, upper = (intercept, upper) if own_chance.mean() < own else (lower, intercept)
     rows = []
     for income_level, own_level in zip(income_levels, own_chance):
-        # renters decide for themselves whether and when to buy (econsim.tenure)
-        kinds = [(True, int(round(age0)), own_level), (False, None, 1 - own_level)]
-        for owner, buy_age, weight in kinds:
+        # owners with a mortgage (the survey's share in debt) and owners outright; renters
+        # decide for themselves whether and when to buy (econsim.tenure)
+        kinds = [
+            (True, True, own_level * mortgage_factor),
+            (True, False, own_level * (1 - mortgage_factor)),
+            (False, False, 1 - own_level),
+        ]
+        for owner, in_debt, weight in kinds:
             if weight <= 1e-9:
                 continue
             home_value = home * income_level**0.5 if owner else 0.0
-            mortgage = debt * income_level**0.5 * mortgage_factor if owner else 0.0
+            mortgage = debt * income_level**0.5 if in_debt else 0.0
             financial_assets = financial * income_level * (owner_ratio if owner else renter_ratio)
             rows.append(
                 {
                     "k": income_level,
                     "own": owner,
-                    "buy_age": buy_age,
+                    "buy_age": int(round(age0)) if owner else None,
                     "w": weight / len(income_levels),
                     "home": home_value,
                     "mort": min(mortgage, 0.9 * home_value),
@@ -244,13 +278,18 @@ def population(tables: Tables, wave0: int, age0: float) -> Optional[pd.DataFrame
             )
     couples = pd.DataFrame(rows)
 
+    # the median household is an owner where most own, a renter where most rent: only that
+    # group's financial assets are scaled to the median (the others keep the survey's)
+    majority = (couples["own"] if own >= 0.5 else ~couples["own"]).to_numpy()
+
+    def scaled(financial_scale):
+        return couples["fin0"] * np.where(majority, financial_scale, 1.0)
+
     def median_net_worth(financial_scale, mortgage_scale=1.0):
         mortgage = np.minimum(
             couples["mort"] * mortgage_scale, np.maximum(couples["mort_cap"], couples["mort"])
         )
-        return _weighted_median(
-            couples["fin0"] * financial_scale + couples["home"] - mortgage, couples["w"]
-        )
+        return _weighted_median(scaled(financial_scale) + couples["home"] - mortgage, couples["w"])
 
     lower, upper = 0.02, 50.0  # scale financial assets: the median matches
     for _ in range(60):
@@ -275,12 +314,12 @@ def population(tables: Tables, wave0: int, age0: float) -> Optional[pd.DataFrame
     couples["mort"] = np.minimum(
         couples["mort"] * mortgage_scale, np.maximum(couples["mort_cap"], couples["mort"])
     )
-    couples["fin"] = couples["fin0"] * financial_scale
+    couples["fin"] = scaled(financial_scale)
     couples.attrs.update(
         nw=net_worth,
         inc=income,
         own=own,
-        start_nw_fit=median_net_worth(financial_scale, mortgage_scale),
+        start_nw_fit=median_net_worth(financial_scale),  # the mortgages scaled already
     )
     return couples
 
@@ -288,7 +327,9 @@ def population(tables: Tables, wave0: int, age0: float) -> Optional[pd.DataFrame
 class Inheritances:
     """Inheritances drawn for a country's synthetic couples (econsim.inheritance: the SCF's
     chances and amounts, scaled to what the country's elderly hold), in the start year's
-    money: years of the average wage then, moved with real wages to the year received."""
+    money: years of the average wage then, moved with real wages to the year received;
+    and, where measured, a home family hands the couple (econsim.inheritance.
+    home_transfers_for), the inheritances it stands for left out."""
 
     def __init__(self, store, iso3: str, scale: float):
         self.table = pd.read_csv(store.folder / "inheritances.csv")
@@ -298,6 +339,7 @@ class Inheritances:
         if "iso3" in history:
             history = history[history["iso3"] == iso3]
         self.history, self.country_data, self.scale = history, store.country(iso3), scale
+        self.homes = home_transfers_for(store.folder, iso3)
         self.wage = history[history["series"] == "wage"].set_index("year")["value"]
         self.cpi = history[history["series"] == "cpi"].set_index("year")["value"]
         self.start_wages = {}  # year -> the average wage then
@@ -321,6 +363,21 @@ class Inheritances:
             )
         )
 
+    def life(self, random, degree: int, age0: int, year0: int, years: int) -> tuple:
+        """One life's inheritances, and the age a home is received (None: none)."""
+        received = self.drawn(random, degree, age0, year0, years)
+        if self.homes is None:
+            return received, None
+        home_age, _ = self.homes.drawn(random, "any", age0, years)
+        kept = []
+        for age, amount in received:
+            chance = inheritance_chance(self.table, degree, age)
+            home = self.homes.home_chance("any", age)
+            dropped = min(home / chance, 1.0) if chance > 0 else 1.0
+            if random.random() >= dropped:
+                kept.append((age, amount))
+        return tuple(kept), home_age
+
 
 def inheritance_histories(
     inheritances: Optional[Inheritances],
@@ -330,18 +387,271 @@ def inheritance_histories(
     year0: int,
     years: int,
 ) -> list[tuple[tuple, float]]:
-    """INHERITANCE_DRAWS lives' inheritances for one couple, as (inheritances, share of the
-    draws): the draws without any merge into one."""
+    """INHERITANCE_DRAWS lives' inheritances (and home received) for one couple, as
+    ((inheritances, home age), share of the draws): the draws without any merged into
+    one."""
     if inheritances is None:
-        return [((), 1.0)]
+        return [(((), None), 1.0)]
     random = np.random.default_rng(list(seed))
     lives = [
-        inheritances.drawn(random, degree, age0, year0, years) for _ in range(INHERITANCE_DRAWS)
+        inheritances.life(random, degree, age0, year0, years) for _ in range(INHERITANCE_DRAWS)
     ]
-    none = sum(1 for life in lives if not life) / INHERITANCE_DRAWS
-    return ([((), none)] if none else []) + [
-        (life, 1 / INHERITANCE_DRAWS) for life in lives if life
+    empty = ((), None)
+    none = sum(1 for life in lives if life == empty) / INHERITANCE_DRAWS
+    return ([(empty, none)] if none else []) + [
+        (life, 1 / INHERITANCE_DRAWS) for life in lives if life != empty
     ]
+
+
+class WithParents:
+    """The share of a country's young adults living with their parents, by age band and
+    year (Eurostat ilc_lvps08: tools/with_parents.py); a year not measured takes the
+    nearest one's."""
+
+    def __init__(self, iso3: str, path: Path = WITH_PARENTS):
+        table = pd.read_csv(path) if path.exists() else pd.DataFrame()
+        self.shares = (
+            {
+                band: rows.set_index("year")["share"].sort_index()
+                for band, rows in table[table["iso3"] == iso3].groupby("age_from")
+            }
+            if not table.empty
+            else {}
+        )
+
+    def share(self, age_from: int, year: int) -> Optional[float]:
+        series = self.shares.get(age_from)
+        if series is None or series.empty:
+            return None
+        nearest = series.index[np.argmin(np.abs(series.index.to_numpy() - year))]
+        return float(series[nearest])
+
+
+class CensusCoupling:
+    """The share of a country's adults living in a couple by age, in the censuses of
+    2001, 2011 and 2021 (tools/with_parents.py), linear between band centres and census
+    years (the nearest census beyond them): how a single pairs up (backtest.
+    pairing_chances) - by its own cohort's path from census to census, or (what it
+    expects) by its elders in its own year."""
+
+    def __init__(self, iso3: str, path: Path = COUPLES):
+        table = pd.read_csv(path) if path.exists() else pd.DataFrame()
+        table = table[table["iso3"] == iso3] if not table.empty else table
+        self.iso3 = iso3
+        self.by_census = {
+            int(year): (
+                (rows["age_from"] + rows["age_to"]).to_numpy(float) / 2,
+                rows["share"].to_numpy(float),
+            )
+            for year, rows in (table.groupby("year") if not table.empty else [])
+        }
+        self.years = sorted(self.by_census)
+
+    def share(self, age: float, year: float) -> Optional[float]:
+        if not self.years:
+            return None
+        at_census = [
+            float(np.interp(age, *self.by_census[census_year])) for census_year in self.years
+        ]
+        return float(np.interp(year, self.years, at_census))
+
+    def joins_drawn(self, random, age: int, year: int, n_years: int, education: str):
+        """The years until a single (age in year) moves in with a partner, as its cohort's
+        adults paired up (None: not within n_years)."""
+        later = [(span, self.share(age + span, year + span)) for span in range(1, n_years)]
+        spans, chances = pairing_chances(
+            self.iso3, year, age, education, self.share(age, year), later
+        )
+        return join_drawn(random, spans, chances, n_years)
+
+    def expected(self, age: int, year: int, education: str) -> tuple:
+        """The chance it sees of a partner by each later age (Plan.partner_expected)."""
+        later = [
+            (later_age - age, self.share(later_age, year))
+            for later_age in range(age + 1, EXPECTED_PARTNER_TO_AGE + 1)
+        ]
+        spans, chances = pairing_chances(
+            self.iso3, year, age, education, self.share(age, year), later
+        )
+        return tuple(zip((age + span for span in spans[1:]), chances[1:]))
+
+
+def at_home_cells(
+    tables: Tables,
+    wave0: int,
+    age0: int,
+    year0: int,
+    years: int,
+    with_parents: WithParents,
+    coupling: CensusCoupling,
+    inheritances: Optional[Inheritances],
+) -> list[dict]:
+    """Young adults of a cohort living with their parents, as Eurostat found them some
+    years before the cohort's first wave (AT_HOME_STARTS): singles at the cohort's five
+    income levels, earning a couple's first earner's share, with no savings yet. Each
+    may pair up as its cohort's adults did (CensusCoupling), expecting a partner and
+    children as its elders then had them, and decides when to leave (econsim.engine: the
+    rent saved at home against a home of its own; with a partner, they leave together).
+    Those still at home in the first wave who have left by a later one join the cohort's
+    households there (compare). Inheritances, a home from family and help with buying are
+    drawn as for the couples."""
+    if age0 not in AT_HOME_STARTS:
+        return []
+    band, start_age = AT_HOME_STARTS[age0]
+    lead = age0 - start_age
+    start_year = year0 - lead
+    share = with_parents.share(band, start_year)
+    if not share:
+        return []
+    path = income_path(tables, wave0, age0, start_year, years + lead) * 1000
+    if not np.isfinite(path).all():
+        return []
+    jobs = []
+    for i, income_level in enumerate(np.exp(SIGMA * DECILE_NORMAL_SCORES)):
+        pay_path = path * np.exp(np.log(income_level) * RANK_PERSISTENCE ** np.arange(len(path)))
+        degree = int(income_level > 1)
+        education = education_of(income_level)
+        seed = (wave0, age0, 100 + i, sum(map(ord, tables.iso3)))
+        family = single_family(
+            np.random.default_rng(list(seed) + [1]),
+            coupling,
+            start_age,
+            start_year,
+            len(path),
+            education,
+        )
+        lent_homes = lent_home_branches(
+            inheritances, np.random.default_rng(list(seed) + [2]), start_age, start_year, len(path)
+        )
+        scale = inheritances.scale if inheritances is not None else 1.0
+        helped = min(DOWN_PAYMENT_HELP_SHARE * scale, 1.0)
+        helps = ((0.0, 1 - DOWN_PAYMENT_HELP_CHANCE), (helped, DOWN_PAYMENT_HELP_CHANCE))
+        for ((received, home_age), weight), (help_share, help_weight), (
+            lent,
+            lent_weight,
+        ) in itertools.product(
+            inheritance_histories(inheritances, seed, degree, start_age, start_year, len(path)),
+            helps,
+            lent_homes,
+        ):
+            if lent:  # a home lent is handed over when it is (or taken back)
+                home_age = lent["home_received_age"]
+            jobs.append(
+                {
+                    "iso3": tables.iso3,
+                    "w0": wave0,
+                    "a0": age0,
+                    "age": start_age,
+                    "lead": lead,
+                    "at_home_share": share,
+                    "y0": start_year,
+                    "years": len(path),
+                    "hh": 100 + i,
+                    "w": weight * help_weight * lent_weight / len(DECILE_NORMAL_SCORES),
+                    "rent_free": bool(lent),
+                    "rent_free_ends_age": lent.get("rent_free_ends_age") if lent else None,
+                    "help": help_share,
+                    "own": False,
+                    "buy_age": None,
+                    "home": 0.0,
+                    "mort": 0.0,
+                    "fin": 0.0,
+                    "pay": tuple(pay_path),
+                    "inherited": received,
+                    "education": education,
+                    "home_age": home_age,
+                    **family,
+                }
+            )
+    return jobs
+
+
+def lent_home_branches(
+    inheritances: Optional[Inheritances], random, age: int, year: int, years: int
+) -> list[tuple[dict, float]]:
+    """A young adult at home has a home family lends it to go to as often as young heads
+    of its age then live in one (econsim.inheritance.home_transfers_for), and that home is
+    handed over or taken back as in Italy: (the lent home's ages - none: no home lent -
+    and the share of young adults each stands for)."""
+    homes = inheritances.homes if inheritances is not None else None
+    share = homes.free_share(year, age) if homes is not None else 0.0
+    if share <= 0:
+        return [({}, 1.0)]
+    received_age, ends_age = homes.drawn(random, "rent_free", age, years)
+    lent = {"home_received_age": received_age, "rent_free_ends_age": ends_age}
+    return [({}, 1 - share), (lent, share)]
+
+
+def single_family(
+    random: np.random.Generator,
+    coupling: CensusCoupling,
+    age: int,
+    year: int,
+    years: int,
+    education: str,
+) -> dict:
+    """A single's partner and children: when a partner moves in (drawn: CensusCoupling)
+    and the births after, and the partner and children it expects."""
+    joins = coupling.joins_drawn(random, age, year, years, education)
+    births = (
+        new_couple_births(random.random, NEW_COUPLE_CHILDREN, 0, age + joins)
+        if joins is not None
+        else []
+    )
+    chances = coupling.expected(age, year, education)
+    partner_age = partner_age_expected(chances, age, age)
+    expected_births = (
+        new_couple_births(lambda: 0.5, NEW_COUPLE_CHILDREN, 0, partner_age)
+        if partner_age is not None
+        else []
+    )
+    births = [birth_age for birth_age in births if birth_age - age < years]
+    return {
+        "joins": joins,
+        "births": tuple(births) + (None,) * (2 - len(births)),
+        "partner_expected": chances,
+        "children_expected": tuple(birth_age - partner_age for birth_age in expected_births),
+    }
+
+
+def spread_evenly(weights, random) -> np.ndarray:
+    """A point in 0-1 for each of a cell's households, spread by their weights: in a drawn
+    order, each at the middle of its own share of 0-1, all turned by one drawn amount.
+    Each household meets an event as often as its chance, and the cell's households,
+    weighted, about that often between them (points of their own can all sit near an
+    event, or far from one, and leave a cell with none of it or much too much)."""
+    weights = np.asarray(weights, float)
+    if not len(weights) or weights.sum() <= 0:
+        return np.zeros(len(weights))
+    order = random.permutation(len(weights))
+    shares = weights[order] / weights.sum()
+    points = np.empty(len(weights))
+    points[order] = (np.cumsum(shares) - shares / 2 + random.random()) % 1.0
+    return points
+
+
+def owner_exit_phases(owns, weights, seed) -> list:
+    """Where each of a cell's owners starts on the way to its next sale (Plan.owner_exit_phase):
+    spread by weight, so a cell's owners sell, between them, about as often as the yearly
+    chances say; renters get 0."""
+    owns = np.asarray(owns, bool)
+    phases = np.zeros(len(owns))
+    phases[owns] = spread_evenly(np.asarray(weights, float)[owns], np.random.default_rng(seed))
+    return [float(phase) for phase in phases]
+
+
+def parting_quantiles(weights, seed) -> list:
+    """Where each of a cell's couples stands among the chances of parting (partners.
+    parting_drawn's quantile): spread by weight, so about as many part as the chances say."""
+    return [float(point) for point in spread_evenly(weights, np.random.default_rng(seed))]
+
+
+def education_of(income_level: float) -> str:
+    """The better-paid stand for those with a degree (SCF chances by degree; partings by
+    education), the worst-paid for those without upper secondary."""
+    if income_level > 1:
+        return "bachelor"
+    return "below_upper_secondary" if income_level < LOWEST_DECILE_LEVEL else "upper_secondary"
 
 
 def cells_for(
@@ -351,6 +661,7 @@ def cells_for(
     inheritances: Optional[Inheritances] = None,
 ) -> list[dict]:
     jobs = []
+    with_parents, coupling = WithParents(tables.iso3), CensusCoupling(tables.iso3)
     for wave0 in tables.waves:
         later = [
             wave
@@ -369,10 +680,13 @@ def cells_for(
             path = income_path(tables, wave0, age0, year0, years) * 1000
             if not np.isfinite(path).all():
                 continue
+            cell_seed = (wave0, age0, sum(map(ord, tables.iso3)))
+            exit_phases = owner_exit_phases(couples["own"], couples["w"], seed=cell_seed)
+            parting_points = parting_quantiles(couples["w"], seed=(*cell_seed, 1))
             for i, couple in enumerate(couples.itertuples(index=False)):
                 pay_path = path * np.exp(np.log(couple.k) * RANK_PERSISTENCE ** np.arange(years))
-                # the better-paid stand for those with a degree (SCF chances by degree)
                 degree = int(couple.k > 1)
+                education = education_of(couple.k)
                 seed = (wave0, age0, i, sum(map(ord, tables.iso3)))
                 # family helps with a first home for a share of renters (as US first-time
                 # buyers): each renter couple stands for both, in proportion
@@ -383,7 +697,7 @@ def cells_for(
                     if couple.own
                     else ((0.0, 1 - DOWN_PAYMENT_HELP_CHANCE), (helped, DOWN_PAYMENT_HELP_CHANCE))
                 )
-                for (received, share), (help_share, help_weight) in itertools.product(
+                for ((received, home_age), share), (help_share, help_weight) in itertools.product(
                     inheritance_histories(
                         inheritances, seed, degree, int(round(age0)), year0, years
                     ),
@@ -406,10 +720,22 @@ def cells_for(
                             "fin": couple.fin,
                             "pay": tuple(pay_path),
                             "inherited": received,
+                            "education": education,
+                            "home_age": home_age,
+                            "exit_phase": exit_phases[i],
+                            "parting_quantile": parting_points[i],
                             "data_year": data_year,
                             "kw": plan_options or {},
                         }
                     )
+            jobs += [
+                {**job, "data_year": data_year, "kw": plan_options or {}}
+                for job in at_home_cells(
+                    tables, wave0, age0, year0, years, with_parents, coupling, inheritances
+                )
+            ]
+    for number, job in enumerate(jobs):
+        job["id"] = number
     return jobs
 
 
@@ -423,6 +749,8 @@ _COLUMNS_READ = (
     "home_value",
     "mortgage_balance",
     "student_loan_balance",
+    "at_parents",
+    "married",
 )
 
 
@@ -451,6 +779,7 @@ def _prepare(store: DataStore, jobs: list) -> None:
     prepared = _prepared_store(str(store.folder), store)
     for iso3, start_year in sorted({(job["iso3"], job["y0"]) for job in jobs}):
         _country_and_history(prepared, iso3, start_year)
+    warm_mortality_factors({job["iso3"] for job in jobs})  # once here, not in every worker
 
 
 def _country_and_history(prepared: DataStore, iso3: str, start_year: int):
@@ -476,31 +805,59 @@ def _start_worker(data_folder):
 def _one(job):
     iso3 = job["iso3"]
     country_data, history = _country_and_history(_STORE, iso3, job["y0"])
-    age = int(round(job["a0"]))
-    # a couple may part (a death or a divorce): drawn from the household's own seed
-    parting = parting_drawn(
-        np.random.default_rng((int(job["hh"]), int(job["y0"]), age)),
-        iso3,
-        job["y0"],
-        age,
-        job["years"],
+    age = int(job.get("age", round(job["a0"])))
+    lead = int(job.get("lead", 0))
+    # a single living with its parents: alone until a partner moves in (if one does)
+    joins = job.get("joins") if lead else 0
+    single = joins is None
+    # a couple may part (a death or a divorce): where it stands among the chances (its
+    # cell's couples spread evenly), or drawn from the household's own seed
+    parting = (
+        parting_drawn(
+            np.random.default_rng((int(job["hh"]), int(job["y0"]), age)),
+            iso3,
+            job["y0"] + joins,
+            age + joins,
+            job["years"] - joins,
+            job.get("education"),
+            quantile=job.get("parting_quantile"),
+        )
+        if not single
+        else None
     )
     earners = [
-        Earner(age, pay_path=tuple(pay * split for pay in job["pay"]))
-        for split in (SPLIT, 1 - SPLIT)
+        Earner(
+            age,
+            pay_path=tuple(pay * split for pay in job["pay"]),
+            works=not (single and i == 1),
+        )
+        for i, split in enumerate((SPLIT, 1 - SPLIT))
     ]
+    family = (
+        {
+            "single": single,
+            "partner_joins_age": None if single else age + joins,
+            "primary_parent": 0,
+            "child_ages": job["births"],
+            "partner_expected": job["partner_expected"],
+            "children_expected": job["children_expected"],
+        }
+        if lead
+        else {}
+    )
     plan = Plan(
         iso3,
         (earners[0], earners[1]),
         start_year=job["y0"],
         horizon_age=age + job["years"] - 1,
-        marriage_age=age,
+        marriage_age=None if single else age + joins,
+        **family,
         buy_house_age=age,
         home_buying="when_it_pays",
         # the renters of a cell wait different times for their next move
         renter_move_phase=(job["hh"] * GOLDEN_RATIO_FRACTION) % 1.0,
         owner_exits=True,  # owners sell and rent as often as owners do
-        owner_exit_phase=(job["hh"] * GOLDEN_RATIO_FRACTION + 0.5) % 1.0,
+        owner_exit_phase=job.get("exit_phase", (job["hh"] * GOLDEN_RATIO_FRACTION + 0.5) % 1.0),
         own_home=job["own"],
         home_value_now=job["home"] if job["own"] else None,
         mortgage_now=job["mort"] if job["own"] else None,
@@ -510,6 +867,10 @@ def _one(job):
         cohort_effects="off",
         typical_student_debt=False,
         inheritances_received=job.get("inherited", ()),
+        home_received_age=job.get("home_age"),
+        with_parents=lead > 0,
+        rent_free=job.get("rent_free", False),
+        rent_free_ends_age=job.get("rent_free_ends_age"),
         down_payment_help=job.get("help", 0.0),
         **(
             {
@@ -550,10 +911,15 @@ def _one(job):
             "w0": job["w0"],
             "a0": job["a0"],
             "hh": job["hh"],
+            "id": job.get("id", 0),
             "w": job["w"],
-            "t": int(t),
+            # years from the cohort's first wave (those at home start before it)
+            "t": int(t) - lead,
             "nw": float(net_worth.iloc[t]),
             "owned": bool(years["owned"].iloc[t]),
+            "at_home_share": job.get("at_home_share", 0.0) if lead else 0.0,
+            "at_parents": bool(years["at_parents"].iloc[t]),
+            "married": bool(years["married"].iloc[t]),
         }
         for t in range(len(years))
     ]
@@ -625,8 +991,12 @@ def compare(simulated: pd.DataFrame, tables_by_country: dict) -> pd.DataFrame:
     for (iso3, wave0, age0), frame in simulated.groupby(["iso3", "w0", "a0"]):
         tables = tables_by_country[iso3]
         fieldwork0 = tables.fieldwork[wave0]
-        rows = {column: frame[column].to_numpy() for column in ("t", "nw", "w", "owned")}
+        at_home = frame["at_home_share"].to_numpy() > 0
+        rows = {
+            column: frame.loc[~at_home, column].to_numpy() for column in ("t", "nw", "w", "owned")
+        }
         start_rows = _in_year(rows, 0)
+        young = _at_home_followed(frame[at_home])
         for wave1 in tables.waves:
             if wave1 <= wave0 or tables.fieldwork[wave1] - fieldwork0 < MIN_YEARS_BETWEEN_WAVES:
                 continue
@@ -635,6 +1005,9 @@ def compare(simulated: pd.DataFrame, tables_by_country: dict) -> pd.DataFrame:
             model_rows = _in_year(rows, t)
             if len(model_rows["w"]) < 4:
                 continue
+            model_rows = _with_households_formed(
+                model_rows, young, t, _with_parents(iso3).share(30, int(tables.fieldwork[wave1]))
+            )
             age = age0 + years_on
             net_worth_survey = tables.at("A3", wave1, age) * 1000
             income_survey = tables.at("I1", wave1, age) * 1000
@@ -663,6 +1036,64 @@ def compare(simulated: pd.DataFrame, tables_by_country: dict) -> pd.DataFrame:
         cells["wealth_err"] = (cells["wealth_model"] - cells["wealth_survey"]) / cells["income"]
         cells["own_err"] = cells["own_model"] - cells["own_survey"]
     return cells
+
+
+@lru_cache(maxsize=None)
+def _with_parents(iso3: str) -> WithParents:
+    return WithParents(iso3)
+
+
+def _at_home_followed(frame: pd.DataFrame) -> Optional[dict]:
+    """A cell's young adults followed from their parents' home: who was still at home in
+    the cohort's first wave, and the weight each such household carries (at_home_cells)."""
+    if frame.empty:
+        return None
+    first = frame[frame["t"] == 0]
+    if first.empty or first["w"].sum() <= 0:
+        return None
+    share = float(frame["at_home_share"].iloc[0])
+    # the share of them still at home then, of those Eurostat found at home
+    still = float(np.average(first["at_parents"], weights=first["w"]))
+    # the cohort's households then stand for those not at home: 1 - share x still of it;
+    # those at home are share of it, each weighed against the couples' weights (1 in all)
+    scale = share / (1 - share * still) if share * still < 1 else 0.0
+    return {
+        "frame": frame,
+        "at_first_wave": set(first.loc[first["at_parents"], "id"]),
+        "scale": scale,
+    }
+
+
+def _with_households_formed(
+    model_rows: dict, young: Optional[dict], t: int, partners_at_home: Optional[float]
+) -> dict:
+    """The cohort's households in year t of its run: the couples followed, and the
+    households formed by those still with their parents in the first wave who have
+    left since. One who left alone forms a household; one who left with a partner forms
+    one with another who was at home (the chance a partner of its age still is:
+    partners_at_home), two of them one household - and none by joining a partner who
+    had a home of their own already (a household the cohort had)."""
+    if young is None or not young["at_first_wave"]:
+        return model_rows
+    frame = young["frame"]
+    formed = frame[
+        (frame["t"] == t) & ~frame["at_parents"] & frame["id"].isin(young["at_first_wave"])
+    ]
+    if formed.empty:
+        return model_rows
+    return {
+        "t": np.concatenate([model_rows["t"], formed["t"].to_numpy()]),
+        "nw": np.concatenate([model_rows["nw"], formed["nw"].to_numpy()]),
+        "w": np.concatenate(
+            [
+                model_rows["w"],
+                formed["w"].to_numpy()
+                * young["scale"]
+                * np.where(formed["married"], (partners_at_home or 0.0) / 2, 1.0),
+            ]
+        ),
+        "owned": np.concatenate([model_rows["owned"], formed["owned"].to_numpy()]),
+    }
 
 
 def _in_year(rows: dict, t: int) -> dict:

@@ -146,6 +146,43 @@ def census_table(body: bytes) -> pd.DataFrame:
     return table.loc[:, ~table.columns.duplicated()].apply(pd.to_numeric, errors="coerce")
 
 
+ASEC_OWN_CHILD = 5  # A_EXPRRP: the reference person's own child
+YOUNG_AGES = (18, 40)  # young adults kept (living with their parents or not)
+
+
+def asec_edcl(grade: np.ndarray) -> np.ndarray:
+    """A_HGA -> the SCF's EDCL: 1 no high school, 2 high school, 3 some college or an
+    associate degree, 4 a bachelor's or more."""
+    return np.select([grade < 39, grade == 39, grade < 43], [1, 2, 3], 4)
+
+
+def us_young_adults(fetcher: CachedFetcher) -> pd.DataFrame:
+    """us_young_adults.csv: every CPS ASEC person aged 18-40 since 2003: weight, age,
+    education (EDCL as in the SCF), whether they live with their parents (the reference
+    person's own child), whether they study full time, and their own earnings (the
+    calendar year before)."""
+    frames = []
+    for year in range(ASEC_FIRST, datetime.now().year + 1):
+        people = _asec_year(fetcher, year)
+        if people is None or people.empty:
+            continue
+        people = people[people["A_AGE"].between(*YOUNG_AGES)]
+        frames.append(
+            pd.DataFrame(
+                {
+                    "year": year,
+                    "wgt": people["MARSUPWT"].fillna(0).to_numpy(float),
+                    "age": people["A_AGE"].astype(int).to_numpy(),
+                    "edcl": asec_edcl(people["A_HGA"].to_numpy(int)),
+                    "at_parents": (people["A_EXPRRP"] == ASEC_OWN_CHILD).to_numpy(),
+                    "student": ((people["A_ENRLW"] == 1) & (people["A_FTPT"] == 1)).to_numpy(),
+                    "wages": people["PEARNVAL"].fillna(0).clip(lower=0).to_numpy(float),
+                }
+            )
+        )
+    return pd.concat(frames, ignore_index=True)
+
+
 def cohort_us_asec(fetcher: CachedFetcher, since: int | None) -> pd.DataFrame:
     """CPS Annual Social and Economic Supplement (March), every year since 2003, by single
     year of age and education: typical earnings of earners (last calendar year; geometric
@@ -282,6 +319,9 @@ SCF_COLUMNS = [
     "WAGEINC",
     "BUSSEFARMINC",  # business, self-employment and farm income (pay of the self-employed)
     "TRANSFOTHINC",  # unemployment, welfare, disability and other transfers
+    "VEHIC",  # vehicles: durables, which the model does not hold as wealth
+    "VEH_INST",  # loans on them
+    "OTHNFIN",  # other non-financial assets (art, jewellery, collectibles)
     "EQUITY",
     "DEBT",
     "HDEBT",
@@ -522,6 +562,9 @@ SCF_DOLLARS = [
     "WAGEINC",
     "BUSSEFARMINC",
     "TRANSFOTHINC",
+    "VEHIC",
+    "VEH_INST",
+    "OTHNFIN",
     "EQUITY",
     "DEBT",
     "HDEBT",
